@@ -554,7 +554,7 @@ function row(label, hint, ctl, id = "") {
 }
 const sw = (id) => `<label class="switch"><input type="checkbox" id="${id}"><span></span></label>`;
 const sel = (id, opts, cls = "") => `<select id="${id}" class="${cls}">${opts.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("")}</select>`;
-const group = (title, rows) => `<div class="group-title">${esc(title)}</div><div class="group">${rows.join("")}</div>`;
+const group = (title, rows) => `<section class="sgroup"><div class="group-title">${esc(title)}</div><div class="group">${rows.join("")}</div></section>`;
 
 async function loadSettings() {
   const [cfg, devs, autostart, mons] = await Promise.all([

@@ -165,8 +165,11 @@ video { width: 100%; height: 100%; object-fit: contain; outline: none; }
 
 /* settings */
 .settings-scroll { flex: 1; overflow-y: auto; }
-.settings-inner { max-width: 760px; padding: 24px 28px 40px; }
-.group-title { margin: 28px 0 8px; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--text-3); }
+.settings-inner { padding: 24px 28px 40px; }
+/* As many columns (at least 480 px wide, at most 3) as the window fits, balanced by height. */
+#settings-groups { columns: 3 480px; column-gap: 24px; }
+.sgroup { break-inside: avoid; padding-top: 22px; }
+.group-title { margin: 0 0 8px; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--text-3); }
 .group { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
 .srow { display: flex; align-items: center; gap: 20px; min-height: 54px; padding: 10px 16px; }
 .srow + .srow { border-top: 1px solid var(--line); }
