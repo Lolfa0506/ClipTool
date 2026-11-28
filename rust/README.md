@@ -1,0 +1,59 @@
+# ClipTool 2 (Rust)
+
+Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), aber deutlich kleiner:
+
+| | Python 1.0 | Rust 2.0 |
+|---|---|---|
+| Installer | 106 MB | 64 MB |
+| App ohne FFmpeg | ca. 165 MB | 7,4 MB |
+
+Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
+
+## Neu in 2.1
+
+- **Spiele automatisch erkennen** (`games.rs`): Die Aufnahme startet, sobald ein Spiel im Vordergrund ist, und stoppt, wenn der Prozess endet. Erkannt werden bekannte Spiele (Liste nach Exe-Name), alles aus Launcher-Ordnern (Steam, Epic, Riot, Xbox, GOG, EA, Ubisoft, Battle.net) und Programme, die ihren Monitor ganz füllen (außer Browser, Player und andere Alltags-Apps). Stoppt man selbst, startet sie für dieses Spiel nicht wieder.
+- **Monitor automatisch:** Aufgenommen wird der Monitor, auf dem das Spiel läuft (`display.rs`, DXGI-Ausgaben wie bei ddagrab).
+- **Bitrate automatisch:** Obergrenze aus Bildrate und Auflösung, z. B. 1080p60 = 40, 1080p144 = 80, 1440p60 ≈ 60 Mbit/s.
+- **Sprache:** Deutsch, Englisch oder wie Windows (`i18n.rs` für Tray, Meldungen und Fehler, Tabelle in `ui/app.js` für die Oberfläche).
+- **Designs:** Wie Windows, Dunkel, Hell, OLED, Nord. Neues, ruhigeres Layout.
+- **Für Laptops:** Hängt der Bildschirm an einer anderen GPU als NVENC, nimmt die App automatisch den Umweg über den Arbeitsspeicher.
+
+## Aufbau
+
+- **Backend (Rust, `src-tauri/src`)**
+  - `recorder.rs`: ffmpeg mit `ddagrab` + NVENC, 2-s-Segmente, Clip speichern ohne Neu-Encoding, Encoder-Wahl mit Cache.
+  - `audio.rs`: Spiel-Sound (WASAPI-Loopback über `cpal`) + Mikrofon, gemischt nach Wanduhr-Takt, per Pipe an ffmpeg.
+  - `hotkey.rs`: globaler Hotkey über `RegisterHotKey`.
+  - `media.rs`: Dauer, Vorschaubild, bildgenauer Zuschnitt.
+  - `util.rs`: Spielname aus dem Vordergrundfenster, Job Object (ffmpeg endet mit der App), Papierkorb, Datei in die Zwischenablage.
+  - `main.rs`: Tauri-Befehle, Tray, Single-Instance, Benachrichtigungen, Autostart.
+- **Oberfläche (`ui/`)**: HTML/CSS/JS in WebView2 (in Windows eingebaut). Videos spielen über das Tauri-Asset-Protokoll direkt im `<video>`-Element.
+
+## Bauen
+
+Voraussetzungen (einmalig):
+
+```powershell
+winget install Rustlang.Rustup
+```
+```powershell
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+```powershell
+winget install Gyan.FFmpeg
+```
+```powershell
+winget install JRSoftware.InnoSetup
+```
+
+App und Installer bauen:
+
+```powershell
+.\rust\build.ps1
+```
+
+Ergebnis: `rust\dist\ClipTool-Setup-2.0.0.exe`. Die App selbst liegt in `rust\src-tauri\target\release\cliptool.exe` und sucht FFmpeg im Unterordner `ffmpeg\` neben der Exe, dann im PATH und bei winget.
+
+## Tests
+
+Die Oberfläche lässt sich automatisch steuern: Mit der Umgebungsvariable `CLIPTOOL_DEVTOOLS_PORT=9333` öffnet WebView2 einen lokalen DevTools-Port. Ohne diese Variable ist der Port zu.

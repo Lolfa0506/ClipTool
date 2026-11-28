@@ -1,0 +1,94 @@
+//! Texts shown by the Rust side (tray, notifications, errors) in German and English.
+//! The web interface has its own table in ui/app.js.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+static LANG: AtomicU8 = AtomicU8::new(0); // 0 = de, 1 = en
+
+/// Apply the "language" setting: "de", "en" or "auto" (Windows display language).
+pub fn set(setting: &str) {
+    let en = match setting {
+        "de" => false,
+        "en" => true,
+        _ => !system_is_german(),
+    };
+    LANG.store(en as u8, Ordering::Relaxed);
+}
+
+fn system_is_german() -> bool {
+    // Primary language id 0x07 = German (de-DE, de-AT, de-CH, ...).
+    unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 0x07 }
+}
+
+/// "de" or "en".
+pub fn current() -> &'static str {
+    if LANG.load(Ordering::Relaxed) == 1 { "en" } else { "de" }
+}
+
+/// Text for `key` in the current language (the key itself if unknown).
+pub fn t(key: &'static str) -> &'static str {
+    let en = LANG.load(Ordering::Relaxed) == 1;
+    TEXTS.iter().find(|(k, _, _)| *k == key).map(|(_, de, e)| if en { *e } else { *de }).unwrap_or(key)
+}
+
+/// `t` with `{name}` placeholders filled in.
+pub fn tf(key: &'static str, vars: &[(&str, &str)]) -> String {
+    let mut s = t(key).to_string();
+    for (k, v) in vars {
+        s = s.replace(&format!("{{{k}}}"), v);
+    }
+    s
+}
+
+const TEXTS: &[(&str, &str, &str)] = &[
+    ("status_off", "Aufnahme ist aus", "Recording is off"),
+    ("status_starting", "Starte Aufnahme …", "Starting recording …"),
+    ("status_restarting", "Starte Aufnahme neu …", "Restarting recording …"),
+    ("tray_open", "Öffnen", "Open"),
+    ("tray_save", "Clip speichern", "Save clip"),
+    ("tray_start", "Aufnahme starten", "Start recording"),
+    ("tray_stop", "Aufnahme stoppen", "Stop recording"),
+    ("tray_folder", "Clip-Ordner öffnen", "Open clip folder"),
+    ("tray_quit", "Beenden", "Quit"),
+    ("tip_running", "Aufnahme läuft", "Recording"),
+    ("tip_starting", "Startet …", "Starting …"),
+    ("tip_error", "Fehler", "Error"),
+    ("tip_off", "Aufnahme aus", "Recording off"),
+    ("err_title", "ClipTool – Fehler", "ClipTool – Error"),
+    ("hotkey_taken_title", "Hotkey belegt", "Hotkey in use"),
+    ("hotkey_taken", "Hotkey „{hk}“ ist schon von einem anderen Programm belegt.",
+     "Hotkey “{hk}” is already used by another program."),
+    ("hotkey_choose", "Bitte in den Einstellungen einen anderen wählen.", "Please pick another one in the settings."),
+    ("hotkey_empty", "leerer Hotkey", "empty hotkey"),
+    ("hotkey_bad_mod", "unbekannte Modifier-Taste: {k}", "unknown modifier key: {k}"),
+    ("hotkey_bad_key", "unbekannte Taste: {k}", "unknown key: {k}"),
+    ("no_clip_title", "Kein Clip gespeichert", "No clip saved"),
+    ("no_clip", "Aufnahme ist aus – erst „Aufnahme starten“ klicken, dann speichert der Hotkey Clips.",
+     "Recording is off – click “Start recording” first, then the hotkey saves clips."),
+    ("saved_title", "Clip gespeichert", "Clip saved"),
+    ("saved", "Clip gespeichert: {name}", "Clip saved: {name}"),
+    ("save_failed_title", "Clip fehlgeschlagen", "Clip failed"),
+    ("copied", "Clip kopiert – in Discord oder im Explorer mit Strg+V einfügen",
+     "Clip copied – paste it into Discord or Explorer with Ctrl+V"),
+    ("delete_failed", "Datei konnte nicht gelöscht werden (noch geöffnet?).", "Could not delete the file (still open?)."),
+    ("invalid_name", "Ungültiger Name", "Invalid name"),
+    ("name_exists", "Es gibt schon eine Datei mit diesem Namen.", "A file with this name already exists."),
+    ("file_missing", "Datei fehlt", "File is missing"),
+    ("tray_hint_title", "ClipTool läuft weiter", "ClipTool keeps running"),
+    ("tray_hint", "Clips weiter mit {hk}. Beenden über das Tray-Icon.", "Keep saving clips with {hk}. Quit from the tray icon."),
+    ("ffmpeg_missing", "ffmpeg.exe nicht gefunden. Installieren: winget install Gyan.FFmpeg",
+     "ffmpeg.exe not found. Install it: winget install Gyan.FFmpeg"),
+    ("no_encoder", "Kein funktionierender Video-Encoder gefunden.", "No working video encoder found."),
+    ("encoder_broken", "Encoder {enc} funktioniert auf diesem PC nicht.", "Encoder {enc} does not work on this PC."),
+    ("ffmpeg_start", "ffmpeg konnte nicht starten: {e}", "ffmpeg could not start: {e}"),
+    ("ffmpeg_died", "ffmpeg ist sofort beendet: {e}", "ffmpeg stopped right away: {e}"),
+    ("rec_aborted", "Aufnahme abgebrochen: {e}", "Recording stopped: {e}"),
+    ("unknown_error", "unbekannter Fehler", "unknown error"),
+    ("buffer_empty", "Buffer ist leer. Läuft die Aufnahme?", "The buffer is empty. Is recording on?"),
+    ("save_failed", "Clip speichern fehlgeschlagen: {e}", "Saving the clip failed: {e}"),
+    ("monitor_missing", "Monitor {n} nicht gefunden.", "Monitor {n} not found."),
+    ("ffmpeg_error", "ffmpeg Fehler", "ffmpeg error"),
+    ("trim_suffix", "schnitt", "trim"),
+    ("game_started", "{game} erkannt – Aufnahme läuft", "{game} detected – recording"),
+    ("game_ended", "{game} beendet – Aufnahme gestoppt", "{game} closed – recording stopped"),
+];

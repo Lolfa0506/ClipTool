@@ -1,0 +1,7 @@
+PyAudioWPatch>=0.2.12
+numpy>=1.26
+soxr>=0.5
+psutil>=5.9
+Pillow>=10
+PySide6-Essentials>=6.8
+PySide6-Addons>=6.8

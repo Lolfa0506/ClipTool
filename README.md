@@ -1,0 +1,43 @@
+# ClipTool
+
+Clipping-App für Games unter Windows. ClipTool nimmt im Hintergrund auf, während du spielst. Mit einem Hotkey (Standard **Alt + F8**) speicherst du die letzten 30 Sekunden als MP4.
+
+*English below.*
+
+## Download
+
+**[Neueste Version herunterladen](../../releases/latest)**: `ClipTool-Setup-2.1.0.exe` aus den Releases starten.
+
+- Windows zeigt vermutlich „Der Computer wurde durch Windows geschützt", weil die App nicht kostenpflichtig signiert ist. Klick auf **Weitere Informationen** und dann auf **Trotzdem ausführen**.
+- Im Installer „Nur für mich installieren" wählen, dann ist kein Admin nötig. FFmpeg ist enthalten. Fehlt WebView2, lädt der Installer es nach.
+- Voraussetzungen: Windows 10 oder 11, 64 Bit.
+
+## Funktionen
+
+- **Spiele automatisch erkennen:** Die Aufnahme startet mit dem Spiel und stoppt, wenn es beendet wird. Erkannt werden bekannte Spiele, alles aus Steam, Epic, Riot, Xbox, GOG, EA, Ubisoft und Battle.net, und Programme im Vollbild.
+- **Replay-Buffer:** Aufgenommen wird auf der Grafikkarte (NVIDIA NVENC, AMD AMF, Intel Quick Sync, sonst Prozessor). Das kostet kaum FPS. Ein Clip ist nach etwa 1 s gespeichert, ohne Neu-Kodierung.
+- **Ton:** Spiel-Sound und Mikrofon, gemischt, mit eigener Lautstärke pro Quelle.
+- **Automatisch:** Aufgenommen wird der Monitor, auf dem das Spiel läuft. Die Bitrate passt sich an Bildrate und Auflösung an. Clips heißen nach dem Spiel, z. B. `VALORANT_2026-11-28_21-40-12.mp4`.
+- **Galerie und Player:** Vorschaubilder, Suche, Filter nach Spiel. Bildgenauer Zuschnitt, Kopieren zum Einfügen in Discord.
+- **Sprachen:** Deutsch und Englisch. **Designs:** Wie Windows, Dunkel, Hell, OLED, Nord.
+
+## Projekt
+
+| Ordner | Inhalt |
+|---|---|
+| [`rust/`](rust/README.md) | **Version 2**: Rust + Tauri, aktuell |
+| `cliptool/`, `main.py` | Version 1: Python + Qt, nicht mehr weiterentwickelt ([Doku](PYTHON-V1.md)) |
+
+Bauen (Version 2): siehe [rust/README.md](rust/README.md), kurz `.\rust\build.ps1`.
+
+Das mitgelieferte FFmpeg steht unter GPLv3 (siehe `rust/packaging/LIZENZEN.txt`).
+
+---
+
+## English
+
+ClipTool records in the background while you play. Press a hotkey (default **Alt + F8**) to save the last 30 seconds as an MP4.
+
+**[Download the latest version](../../releases/latest)** and run `ClipTool-Setup-2.1.0.exe`. If Windows says "Windows protected your PC", click **More info** → **Run anyway** (the app is not signed with a paid certificate). Choose "Install for me only", so no admin rights are needed. Requires Windows 10 or 11, 64-bit.
+
+Features: automatic game detection (recording starts and stops with the game), GPU encoding, game sound and microphone, automatic monitor and bitrate, clip gallery with player and frame-accurate trimming, copy-to-Discord, German and English, five themes.

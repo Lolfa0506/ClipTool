@@ -1,0 +1,64 @@
+//! Monitors as ffmpeg's ddagrab sees them (DXGI outputs of the first graphics adapter)
+//! and the automatic bitrate.
+
+use serde::Serialize;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Output {
+    /// ddagrab output_idx
+    pub index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+    #[serde(skip)]
+    monitor: isize,
+}
+
+/// ddagrab enumerates the outputs of the adapter its D3D11 device runs on (adapter 0).
+pub fn outputs() -> Vec<Output> {
+    let mut list = Vec::new();
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return list };
+        let Ok(adapter) = factory.EnumAdapters1(0) else { return list };
+        let mut i = 0;
+        while let Ok(out) = adapter.EnumOutputs(i) {
+            if let Ok(d) = out.GetDesc() {
+                let r = d.DesktopCoordinates;
+                list.push(Output {
+                    index: i,
+                    width: (r.right - r.left).max(0) as u32,
+                    height: (r.bottom - r.top).max(0) as u32,
+                    primary: r.left == 0 && r.top == 0,
+                    monitor: d.Monitor.0 as isize,
+                });
+            }
+            i += 1;
+        }
+    }
+    list
+}
+
+/// ddagrab index of the monitor that shows `hwnd`.
+pub fn output_for_window(hwnd: isize) -> Option<u32> {
+    let mon = unsafe { MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST) };
+    outputs().into_iter().find(|o| o.monitor == mon.0 as isize).map(|o| o.index)
+}
+
+pub fn primary_output() -> Option<u32> {
+    outputs().into_iter().find(|o| o.primary).map(|o| o.index)
+}
+
+pub fn size_of(index: u32) -> (u32, u32) {
+    outputs().into_iter().find(|o| o.index == index).map(|o| (o.width, o.height)).unwrap_or((1920, 1080))
+}
+
+/// Bitrate cap in Mbit/s for a frame rate and resolution: 1080p60 = 40, 1440p60 ≈ 60,
+/// 1080p144 ≈ 80, 4K60 ≈ 115. Same formula as autoBitrate() in ui/app.js.
+pub fn auto_bitrate(fps: u32, width: u32, height: u32) -> u32 {
+    let pixels = (width.max(1) * height.max(1)) as f64 / (1920.0 * 1080.0);
+    let mbit = 40.0 * (fps.max(1) as f64 / 60.0).powf(0.8) * pixels.powf(0.75);
+    ((mbit / 5.0).round() * 5.0).clamp(10.0, 200.0) as u32
+}

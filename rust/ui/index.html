@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="de" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <title>ClipTool</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Texts come from the table in app.js: data-i18n = text, data-i18n-title = tooltip,
+       data-i18n-ph = placeholder. -->
+  <aside id="sidebar">
+    <div class="brand"><img src="icon.png" alt=""><span>ClipTool</span></div>
+    <nav>
+      <button class="nav active" data-view="clips"><i>&#xE8B9;</i><span data-i18n="nav_clips"></span></button>
+      <button class="nav" data-view="settings"><i>&#xE713;</i><span data-i18n="nav_settings"></span></button>
+    </nav>
+    <div class="spacer"></div>
+    <section class="status">
+      <div class="status-line"><span id="dot" class="dot"></span><span id="status-title"></span></div>
+      <div id="status-detail" class="status-detail"></div>
+      <div id="buffer" class="buffer hidden"><div id="buffer-fill"></div></div>
+      <button id="main-btn" class="primary block"></button>
+      <div class="status-foot">
+        <span id="hotkey-chip" class="kbd"></span>
+        <button id="stop-btn" class="link hidden" data-i18n="btn_stop"></button>
+      </div>
+    </section>
+  </aside>
+
+  <main>
+    <!-- Clips -->
+    <section id="view-clips" class="view active">
+      <header class="page-head">
+        <div class="title-block">
+          <h1 data-i18n="nav_clips"></h1>
+          <span id="clips-count" class="count"></span>
+        </div>
+        <div class="spacer"></div>
+        <label class="search"><i>&#xE721;</i><input id="search" data-i18n-ph="search"></label>
+        <select id="game-filter"></select>
+        <button id="open-folder" class="icon-btn" data-i18n-title="open_folder"><i>&#xE838;</i></button>
+      </header>
+      <div id="grid" class="grid"></div>
+      <div id="empty" class="empty hidden">
+        <h2 data-i18n="empty_title"></h2>
+        <p id="empty-hint"></p>
+      </div>
+    </section>
+
+    <!-- Player -->
+    <section id="view-player" class="view">
+      <header class="player-head">
+        <button id="back" class="ghost" data-i18n-title="tip_back"><i>&#xE72B;</i><span data-i18n="nav_clips"></span></button>
+        <h2 id="player-title"></h2>
+        <div class="spacer"></div>
+        <button data-act="copy" class="icon-btn" data-i18n-title="tip_copy"><i>&#xE8C8;</i></button>
+        <button data-act="reveal" class="icon-btn" data-i18n-title="p_reveal"><i>&#xE838;</i></button>
+        <button data-act="rename" class="icon-btn" data-i18n-title="p_rename"><i>&#xE8AC;</i></button>
+        <button data-act="delete" class="icon-btn danger" data-i18n-title="tip_delete"><i>&#xE74D;</i></button>
+      </header>
+      <div class="video-wrap"><video id="video" preload="auto"></video></div>
+      <div id="timeline" class="timeline">
+        <div class="track"></div>
+        <div id="sel" class="sel"></div>
+        <div id="played" class="played"></div>
+        <div id="handle-a" class="handle"></div>
+        <div id="handle-b" class="handle"></div>
+        <div id="playhead" class="playhead"></div>
+      </div>
+      <div class="controls">
+        <button id="play" class="icon-btn" data-i18n-title="tip_play"><i>&#xE768;</i></button>
+        <span id="time" class="time">0:00 / 0:00</span>
+        <span class="sep"></span>
+        <button id="set-in" class="ghost" data-i18n-title="tip_in"><span data-i18n="set_in"></span><span class="kbd">I</span></button>
+        <button id="set-out" class="ghost" data-i18n-title="tip_out"><span data-i18n="set_out"></span><span class="kbd">O</span></button>
+        <button id="reset" class="icon-btn hidden" data-i18n-title="tip_reset"><i>&#xE72C;</i></button>
+        <span id="sel-label" class="muted"></span>
+        <div class="spacer"></div>
+        <i class="muted vol-icon">&#xE767;</i>
+        <input id="volume" type="range" min="0" max="100" value="80">
+        <button id="export" class="primary" disabled><span data-i18n="export"></span></button>
+      </div>
+    </section>
+
+    <!-- Settings -->
+    <section id="view-settings" class="view">
+      <div class="settings-scroll">
+        <div class="settings-inner">
+          <h1 data-i18n="nav_settings"></h1>
+          <div id="settings-groups"></div>
+        </div>
+      </div>
+      <footer class="apply-bar">
+        <span id="dirty" class="muted"></span>
+        <div class="spacer"></div>
+        <button id="revert" class="ghost hidden" data-i18n="revert"></button>
+        <button id="apply" class="primary" disabled data-i18n="apply"></button>
+      </footer>
+    </section>
+  </main>
+
+  <div id="menu" class="menu hidden"></div>
+  <div id="modal" class="modal hidden"><div class="dialog">
+    <h2 id="modal-title"></h2><div id="modal-body"></div>
+    <div class="dialog-buttons"><button id="modal-cancel" class="ghost"></button><button id="modal-ok" class="primary"></button></div>
+  </div></div>
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>

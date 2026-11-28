@@ -1,0 +1,18 @@
+ClipTool – Lizenzen der enthaltenen Software
+============================================
+
+ClipTool enthält Programme und Bibliotheken anderer Projekte:
+
+FFmpeg (ffmpeg\ffmpeg.exe)
+  Build von gyan.dev, Lizenz: GNU General Public License Version 3 (GPLv3).
+  Quellcode: https://ffmpeg.org/download.html
+  Build und Quellangaben: https://www.gyan.dev/ffmpeg/builds/
+  Lizenztext: https://www.gnu.org/licenses/gpl-3.0.html
+
+Tauri (Oberfläche), Rust-Bibliotheken (u. a. cpal, serde, windows-rs, winreg)
+  Lizenz: MIT bzw. Apache 2.0.
+  https://tauri.app  ·  https://crates.io
+
+Microsoft Edge WebView2 Runtime
+  Wird von Windows bereitgestellt bzw. bei Bedarf von Microsoft installiert.
+  Es gelten die Lizenzbedingungen von Microsoft.

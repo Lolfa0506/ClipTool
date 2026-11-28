@@ -1,0 +1,31 @@
+ClipTool – save your best gaming moments
+=========================================
+
+ClipTool records in the background while you play.
+Press a hotkey (default: Alt + F8) to save the last 30 seconds as a video.
+
+INSTALL
+1. Run ClipTool-Setup-2.1.0.exe.
+2. Windows will probably say "Windows protected your PC".
+   That is because the app is not signed with a paid certificate.
+   Click "More info", then "Run anyway".
+3. In the installer choose "Install for me only" (no admin needed) and click through.
+   If Microsoft WebView2 is missing, the installer downloads it automatically.
+
+USE
+1. Keep ClipTool running (when you close the window it stays in the notification area).
+2. Start a game. ClipTool detects it and starts recording on its own.
+   When the game closes, recording stops again.
+3. After a great moment press Alt + F8. A short sound confirms it.
+4. Your clips are under "Clips" in ClipTool and in the folder Videos\Clips.
+   You can play them, trim them, and use "Copy" to paste them straight into Discord.
+
+TIPS
+- In "Settings" you can change the language (English / Deutsch), theme, hotkey, clip length, quality and microphone.
+- If a game is not detected: click "Start recording" at the bottom left.
+- If a game records as a black screen: switch the game to "Borderless window" instead of fullscreen.
+- Quit: right-click the ClipTool icon in the notification area > Quit.
+- Uninstall: Windows Settings > Apps > ClipTool. Your clips are kept.
+
+Requirements: Windows 10 or 11, 64-bit.
+Works best with NVIDIA, AMD or Intel graphics. Without a supported graphics card ClipTool records on the processor (slower).
