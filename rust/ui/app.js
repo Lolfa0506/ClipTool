@@ -131,7 +131,8 @@ Object.assign(STR.de, {
   export_menu: "Exportieren", exp_discord: "Für Discord (unter 10 MB)", exp_vertical: "Hochformat 9:16 (TikTok, Shorts)",
   exp_gif: "GIF (max. 15 s)", exp_send: "An Discord senden", exporting: "Exportiere …", discord_ready: "Kopiert – in Discord mit Strg+V einfügen",
   sending: "Sende an Discord …", sent: "An Discord gesendet", crop_hint: "Ausschnitt mit der Maus verschieben", crop_save: "Hochformat speichern",
-  g_auto: "Automatische Clips", s_autoclips: "Kills automatisch clippen", h_autoclips: "CS2 und League of Legends: Kill, Multikill, Ace",
+  g_auto: "Automatische Clips", s_autoclips: "Kills automatisch clippen", h_autoclips: "Nur die angehakten Momente werden gespeichert",
+  h_auto_valo: "VALORANT gibt keine Kill-Ereignisse heraus – dort per Hotkey clippen", not_possible: "Nicht möglich",
   cs2_ok: "CS2 eingerichtet – aktiv ab dem nächsten CS2-Start", cs2_missing: "CS2 nicht gefunden", cs2_error: "CS2: {e}",
   g_share: "Teilen", s_webhook: "Discord-Webhook", h_webhook: "Server-Einstellungen → Integrationen → Webhooks → URL kopieren",
   g_storage: "Speicher", s_cleanup_days: "Alte Clips löschen", s_cleanup_gb: "Ordner höchstens", h_cleanup: "Favoriten werden nie gelöscht, alles landet im Papierkorb",
@@ -152,7 +153,8 @@ Object.assign(STR.en, {
   export_menu: "Export", exp_discord: "For Discord (below 10 MB)", exp_vertical: "Vertical 9:16 (TikTok, Shorts)",
   exp_gif: "GIF (max. 15 s)", exp_send: "Send to Discord", exporting: "Exporting …", discord_ready: "Copied – paste into Discord with Ctrl+V",
   sending: "Sending to Discord …", sent: "Sent to Discord", crop_hint: "Drag the frame to choose the cut-out", crop_save: "Save vertical",
-  g_auto: "Automatic clips", s_autoclips: "Clip kills automatically", h_autoclips: "CS2 and League of Legends: kill, multikill, ace",
+  g_auto: "Automatic clips", s_autoclips: "Clip kills automatically", h_autoclips: "Only the moments you pick are saved",
+  h_auto_valo: "VALORANT does not expose kill events – use the hotkey there", not_possible: "Not possible",
   cs2_ok: "CS2 set up – active from the next CS2 start", cs2_missing: "CS2 not found", cs2_error: "CS2: {e}",
   g_share: "Sharing", s_webhook: "Discord webhook", h_webhook: "Server settings → Integrations → Webhooks → Copy URL",
   g_storage: "Storage", s_cleanup_days: "Delete old clips", s_cleanup_gb: "Folder at most", h_cleanup: "Favorites are never deleted; everything goes to the recycle bin",
@@ -892,6 +894,9 @@ function row(label, hint, ctl, id = "") {
 }
 const sw = (id) => `<label class="switch"><input type="checkbox" id="${id}"><span></span></label>`;
 const sel = (id, opts, cls = "") => `<select id="${id}" class="${cls}">${opts.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("")}</select>`;
+/** Toggle chips for the auto-clip categories of one game. */
+const chips = (game, opts) => `<div class="chips" data-game="${game}">${opts.map(([v, l]) =>
+  `<button class="chip-opt" data-cat="${v}">${esc(l)}</button>`).join("")}</div>`;
 const group = (title, rows) => `<section class="sgroup"><div class="group-title">${esc(title)}</div><div class="group">${rows.join("")}</div></section>`;
 
 async function loadSettings() {
@@ -951,7 +956,10 @@ function buildSettings() {
       row(t("s_folder"), "", `<input id="output_dir" class="path">`),
     ]) +
     group(t("g_auto"), [
-      row(t("s_autoclips"), cs2Text || t("h_autoclips"), sw("auto_clips")),
+      row(t("s_autoclips"), t("h_autoclips"), sw("auto_clips")),
+      row("Counter-Strike 2", cs2Text, chips("cs2", [["knife", "Knife"], ["1k", "1K"], ["2k", "2K"], ["3k", "3K"], ["4k", "4K"], ["ace", "Ace"]])),
+      row("League of Legends", "", chips("lol", [["1k", "Kill"], ["2k", "Double"], ["3k", "Triple"], ["4k", "Quadra"], ["ace", "Penta"]])),
+      row("VALORANT", t("h_auto_valo"), `<span class="muted">${esc(t("not_possible"))}</span>`),
     ]) +
     group(t("g_video"), [
       row(t("s_monitor"), "", `${sel("monitor", monOpts)}<button id="preview" class="ghost">${esc(t("preview"))}</button>`),
@@ -992,6 +1000,7 @@ function buildSettings() {
   $("#preview").onclick = previewMonitor;
   $("#logs").onclick = () => invoke("clip_action", { action: "logs", path: "" });
   for (const id of ["hotkey", "hotkey_long", "hotkey_screenshot"]) $(`#${id}`).onclick = () => captureHotkey(id);
+  $$(".chip-opt").forEach((b) => (b.onclick = () => { b.classList.toggle("on"); setDirty(true); }));
   $("#cleanup-now").onclick = async () => {
     const [n, bytes] = await invoke("cleanup_now");
     $("#cleanup-result").textContent = t("cleanup_done", { n, size: fmtSize(bytes) });
@@ -1019,6 +1028,9 @@ function fillSettings() {
   for (const k of ["draw_mouse", "game_audio", "mic", "start_buffer_on_launch", "sound_feedback", "auto_game", "bitrate_auto",
     "update_check", "overlay", "auto_clips", "capture_window", "separate_tracks"]) $(`#${k}`).checked = c[k];
   $("#monitor").value = c.monitor_auto ? "auto" : String(c.monitor);
+  for (const [game, list] of [["cs2", c.auto_cs2 || []], ["lol", c.auto_lol || []]]) {
+    $$(`.chips[data-game="${game}"] .chip-opt`).forEach((b) => b.classList.toggle("on", list.includes(b.dataset.cat)));
+  }
   $("#autostart").checked = autostartSaved;
   $("#game_volume").value = Math.round(c.game_volume * 100);
   $("#mic_volume").value = Math.round(c.mic_volume * 100);
@@ -1098,6 +1110,8 @@ function collect() {
     sound_feedback: $("#sound_feedback").checked,
     overlay: $("#overlay").checked,
     auto_clips: $("#auto_clips").checked,
+    auto_cs2: $$('.chips[data-game="cs2"] .chip-opt.on').map((b) => b.dataset.cat),
+    auto_lol: $$('.chips[data-game="lol"] .chip-opt.on').map((b) => b.dataset.cat),
     discord_webhook: $("#discord_webhook").value.trim(),
     cleanup_days: n("cleanup_days"),
     cleanup_max_gb: n("cleanup_max_gb"),

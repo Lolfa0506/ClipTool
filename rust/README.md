@@ -13,6 +13,8 @@ Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gle
 
 - **Hotkeys:** Alt+F8 Clip, Alt+F6 langer Clip (Länge einstellbar), Alt+F7 Screenshot (`Clips\Screenshots`).
 - **Automatische Kill-Clips** (`events.rs`): CS2 über Game State Integration (ClipTool legt `gamestate_integration_cliptool.cfg` im CS2-cfg-Ordner an, Port 27532), League of Legends über die Live Client Data API (Port 2999). Kills kurz hintereinander werden ein Clip mit dem besten Namen (z. B. „Ace“, „Pentakill“).
+- **Auswahl pro Spiel**, welche Momente ein Auto-Clip werden: CS2 Knife/1K/2K/3K/4K/Ace, LoL Kill/Double/Triple/Quadra/Penta. Kills einer Runde (CS2) bzw. eines Multikill-Fensters (LoL) zählen zusammen; der Clip beginnt 6 s vor dem ersten Kill. VALORANT gibt keine Kill-Ereignisse heraus (auch nicht im Log), dort nur per Hotkey.
+- **Numpad-Tasten als Hotkey**, unabhängig von NumLock (Low-Level-Hook per Scancode).
 - **Nur das Spielfenster** aufnehmen (`gfxcapture`, Windows Graphics Capture); fällt bei Problemen auf den Monitor zurück.
 - **Getrennte Tonspuren:** Spur 1 Mix, Spur 2 Spiel, Spur 3 Mikrofon.
 - **Overlay im Spiel** (`overlay.rs`): kleine Meldung oben rechts, nimmt nie den Fokus.

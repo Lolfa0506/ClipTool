@@ -86,6 +86,9 @@ pub struct Config {
     pub overlay: bool,
     /// Save clips by themselves on kills (CS2, League of Legends).
     pub auto_clips: bool,
+    /// Kill moments that become clips, per game: "knife", "1k", "2k", "3k", "4k", "ace".
+    pub auto_cs2: Vec<String>,
+    pub auto_lol: Vec<String>,
     // sharing and storage
     /// Discord webhook URL for "send to Discord" (empty = off).
     pub discord_webhook: String,
@@ -132,6 +135,8 @@ impl Default for Config {
             capture_window: true,
             overlay: true,
             auto_clips: true,
+            auto_cs2: ["3k", "4k", "ace", "knife"].map(String::from).to_vec(),
+            auto_lol: ["3k", "4k", "ace"].map(String::from).to_vec(),
             discord_webhook: String::new(),
             cleanup_days: 0,
             cleanup_max_gb: 0,

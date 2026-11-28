@@ -1058,16 +1058,18 @@ fn main() {
             if cfg.lock().unwrap().auto_clips {
                 *state(&handle).cs2_status.lock().unwrap() = events::install_cs2();
             }
-            let (hs, ha) = (handle.clone(), handle.clone());
+            let (hs, ha, hr) = (handle.clone(), handle.clone(), handle.clone());
             events::start(
-                Arc::new(move |label: String, span: u32| {
-                    let secs = state(&hs).cfg.lock().unwrap().clip_seconds + span;
-                    save_clip_flow(hs.clone(), Some(secs), Some(label));
-                }),
+                // `secs` covers the whole group of kills plus a few seconds before the first one.
+                Arc::new(move |label: String, secs: u32| save_clip_flow(hs.clone(), Some(secs.max(10)), Some(label))),
                 Arc::new(move || {
                     let st = state(&ha);
                     let on = st.cfg.lock().unwrap().auto_clips;
                     on && st.recorder.running()
+                }),
+                Arc::new(move |game: &str| {
+                    let cfg = state(&hr).cfg.lock().unwrap().clone();
+                    if game == "lol" { cfg.auto_lol } else { cfg.auto_cs2 }
                 }),
             );
             let watcher = handle.clone();
