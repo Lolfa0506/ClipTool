@@ -57,9 +57,11 @@ const STR = {
     upd_available: "Version <b>{v}</b> ist verfügbar", upd_now: "Jetzt aktualisieren",
     upd_loading: "Lade Update … {p} %", upd_installing: "Update wird installiert …",
     g_updates: "Updates", s_upd_check: "Automatisch nach Updates suchen", h_upd_check: "Beim Start und alle 6 Stunden",
-    s_upd_auto: "Updates automatisch installieren", h_upd_auto: "Nur wenn gerade nicht aufgenommen wird",
     upd_check_now: "Jetzt suchen", upd_checking: "Suche …", upd_none: "Neueste Version", upd_found: "Version {v} gefunden",
     upd_failed: "Update fehlgeschlagen: {e}", upd_ready: "Update geprüft und bereit",
+    upd_confirm_title: "Update auf Version {v}", upd_later: "Später", upd_whats_new: "Neu",
+    upd_confirm_body: "Eine neue Version von ClipTool ist da. Jetzt installieren? ClipTool startet danach neu.",
+    upd_recording_warn: "Die laufende Aufnahme wird dafür beendet.",
   },
   en: {
     nav_clips: "Clips", nav_settings: "Settings",
@@ -108,9 +110,11 @@ const STR = {
     upd_available: "Version <b>{v}</b> is available", upd_now: "Update now",
     upd_loading: "Downloading update … {p} %", upd_installing: "Installing update …",
     g_updates: "Updates", s_upd_check: "Check for updates automatically", h_upd_check: "At start and every 6 hours",
-    s_upd_auto: "Install updates automatically", h_upd_auto: "Only while nothing is being recorded",
     upd_check_now: "Check now", upd_checking: "Checking …", upd_none: "Latest version", upd_found: "Found version {v}",
     upd_failed: "Update failed: {e}", upd_ready: "Update verified and ready",
+    upd_confirm_title: "Update to version {v}", upd_later: "Later", upd_whats_new: "What's new",
+    upd_confirm_body: "A new version of ClipTool is available. Install it now? ClipTool restarts afterwards.",
+    upd_recording_warn: "The running recording will be stopped for this.",
   },
 };
 
@@ -271,7 +275,56 @@ function renderUpdate() {
   btn.textContent = t("upd_now");
   btn.title = i.update.page;
 }
-$("#update-btn").onclick = () => { state.updatePct = 0; renderUpdate(); invoke("install_update"); };
+$("#update-btn").onclick = () => confirmUpdate();
+
+/** "What's new" lines ("- ...") from the release notes. */
+function releaseLines(notes) {
+  const out = [];
+  for (const line of (notes || "").split(/\r?\n/)) {
+    if (/^\s*[-*]\s+/.test(line)) out.push(line.replace(/^\s*[-*]\s+/, "").replace(/\*\*/g, ""));
+    else if (out.length && /^\s*(#|\*\*)/.test(line)) break; // end of the first list
+  }
+  return out.slice(0, 8);
+}
+
+/** Ask before installing. Nothing is installed without this OK. */
+async function confirmUpdate() {
+  const u = state.info && state.info.update;
+  if (!u || state.info.updating || state.updatePct != null) return;
+  const body = document.createElement("div");
+  const intro = document.createElement("p");
+  intro.textContent = t("upd_confirm_body");
+  body.append(intro);
+  const lines = releaseLines(u.notes);
+  if (lines.length) {
+    const head = document.createElement("div");
+    head.className = "upd-new";
+    head.textContent = t("upd_whats_new");
+    const ul = document.createElement("ul");
+    for (const l of lines) { const li = document.createElement("li"); li.textContent = l; ul.append(li); }
+    body.append(head, ul);
+  }
+  if (state.info.running) {
+    const warn = document.createElement("p");
+    warn.className = "upd-warn";
+    warn.textContent = t("upd_recording_warn");
+    body.append(warn);
+  }
+  const ok = await modal({ title: t("upd_confirm_title", { v: u.version }), body, ok: t("upd_now"), cancel: t("upd_later") });
+  if (!ok) return;
+  state.updatePct = 0;
+  renderUpdate();
+  invoke("install_update");
+}
+
+/** Open the dialog once per new version, as soon as the window shows it. */
+function maybePromptUpdate() {
+  const u = state.info && state.info.update;
+  if (!u || state.promptedFor === u.version || document.hidden) return;
+  if (!$("#modal").classList.contains("hidden")) return; // another dialog is open; try again later
+  state.promptedFor = u.version;
+  confirmUpdate();
+}
 
 async function refreshInfo() {
   state.info = await invoke("get_info");
@@ -282,6 +335,7 @@ async function refreshInfo() {
     applyStaticTexts();
   }
   renderStatus();
+  maybePromptUpdate();
 }
 setInterval(refreshInfo, 1000);
 
@@ -624,7 +678,6 @@ function buildSettings() {
       row(t("version", { v: state.info ? state.info.version : "" }), "",
         `<span class="muted" id="upd-result"></span><button id="upd-check" class="ghost">${esc(t("upd_check_now"))}</button>`),
       row(t("s_upd_check"), t("h_upd_check"), sw("update_check")),
-      row(t("s_upd_auto"), t("h_upd_auto"), sw("update_auto")),
     ]) +
     group(t("s_debug"), [
       row("cliptool.log", "", `<button id="logs" class="ghost">${esc(t("logs"))}</button>`),
@@ -652,7 +705,7 @@ function markTheme() {
 function fillSettings() {
   const c = state.cfg;
   for (const k of ["language", "clip_seconds", "buffer_seconds", "output_dir", "fps", "codec", "encoder", "quality", "max_bitrate_mbps", "game_audio_device", "mic_device"]) $(`#${k}`).value = c[k];
-  for (const k of ["draw_mouse", "game_audio", "mic", "start_buffer_on_launch", "sound_feedback", "auto_game", "bitrate_auto", "update_check", "update_auto"]) $(`#${k}`).checked = c[k];
+  for (const k of ["draw_mouse", "game_audio", "mic", "start_buffer_on_launch", "sound_feedback", "auto_game", "bitrate_auto", "update_check"]) $(`#${k}`).checked = c[k];
   $("#monitor").value = c.monitor_auto ? "auto" : String(c.monitor);
   $("#autostart").checked = autostartSaved;
   $("#game_volume").value = Math.round(c.game_volume * 100);
@@ -725,7 +778,6 @@ function collect() {
     start_buffer_on_launch: $("#start_buffer_on_launch").checked,
     sound_feedback: $("#sound_feedback").checked,
     update_check: $("#update_check").checked,
-    update_auto: $("#update_auto").checked,
   };
 }
 
@@ -737,6 +789,7 @@ async function checkUpdateNow() {
     const v = await invoke("check_update");
     out.textContent = v ? t("upd_found", { v }) : t("upd_none");
     await refreshInfo();
+    if (v) confirmUpdate();
   } catch (e) {
     out.textContent = t("upd_failed", { e });
   }

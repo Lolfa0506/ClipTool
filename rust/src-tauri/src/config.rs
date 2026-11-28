@@ -71,8 +71,6 @@ pub struct Config {
     pub auto_game: bool,
     /// Look for new releases on GitHub (at start and every 6 hours).
     pub update_check: bool,
-    /// Install found updates by itself while nothing is being recorded.
-    pub update_auto: bool,
 }
 
 impl Default for Config {
@@ -105,7 +103,6 @@ impl Default for Config {
             monitor_auto: true,
             auto_game: true,
             update_check: true,
-            update_auto: true,
         }
     }
 }

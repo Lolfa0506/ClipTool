@@ -66,7 +66,7 @@ Installierte ClipTools (ab 2.2.0) sehen das Release beim nächsten Start bzw. in
 
 - `updater.rs` fragt `api.github.com/repos/Lolfa0506/ClipTool/releases/latest` ab und vergleicht die Version.
 - Der Installer wird nach `%TEMP%\ClipTool-Update` geladen und nur gestartet, wenn seine SHA-256 zur Angabe von GitHub passt.
-- Ist „Updates automatisch installieren" an, passiert das von selbst, sobald nichts aufgenommen wird und kein Spiel läuft. Sonst gibt es den Knopf „Jetzt aktualisieren".
+- Installiert wird erst nach Bestätigung: Die App zeigt einen Dialog „Update auf Version X" mit den Neuerungen (Jetzt aktualisieren / Später). Nach „Später" bleibt der Hinweis unten links.
 - Der Installer läuft still mit `/UPDATE=1`, ersetzt die App und startet sie mit `--updated` neu. Bei einer Installation unter `Program Files` fragt Windows einmal per UAC.
 
 ## Tests

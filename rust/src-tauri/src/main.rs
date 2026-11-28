@@ -112,13 +112,15 @@ fn show_window(app: &AppHandle) {
     }
 }
 
+fn window_focused(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .map(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false))
+        .unwrap_or(false)
+}
+
 /// In-app toast when the window is in front, Windows notification otherwise.
 fn notify(app: &AppHandle, title: &str, body: &str) {
-    let focused = app
-        .get_webview_window("main")
-        .map(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false))
-        .unwrap_or(false);
-    if focused {
+    if window_focused(app) {
         let _ = app.emit("toast", body.to_string());
     } else {
         let _ = app.notification().builder().title(title).body(body).show();
@@ -232,7 +234,7 @@ fn game_watch(app: AppHandle) {
 }
 
 /// Look on GitHub for a newer release and remember it. Returns the new version, if any.
-fn check_and_store(app: &AppHandle, manual: bool) -> Result<Option<String>, String> {
+fn check_and_store(app: &AppHandle) -> Result<Option<String>, String> {
     let info = match updater::check() {
         Ok(Some(info)) => info,
         Ok(None) => return Ok(None),
@@ -247,9 +249,9 @@ fn check_and_store(app: &AppHandle, manual: bool) -> Result<Option<String>, Stri
     *st.update.lock().unwrap() = Some(info);
     if is_new {
         log::info!("update available: {version}");
+        // The app asks before installing (dialog in the window, see ui/app.js).
         let _ = app.emit("update", version.clone());
-        let auto = st.cfg.lock().unwrap().update_auto && updater::is_installed();
-        if manual || !auto {
+        if !window_focused(app) {
             notify(app, t("update_title"), &tf("update_available", &[("v", &version)]));
         }
     }
@@ -309,9 +311,8 @@ fn update_flow(app: AppHandle) {
     });
 }
 
-/// Check at start (after 15 s) and every 6 hours. A found update is installed by itself
-/// once nothing is recorded and no game runs (if "install automatically" is on and this
-/// is an installed copy, not a build folder).
+/// Check at start (after 15 s) and every 6 hours. Nothing is installed without the
+/// user's OK: a found update shows a dialog and a box in the window.
 fn update_watch(app: AppHandle) {
     std::thread::sleep(std::time::Duration::from_secs(15));
     let mut last_check: Option<std::time::Instant> = None;
@@ -320,14 +321,7 @@ fn update_watch(app: AppHandle) {
         let cfg = st.cfg.lock().unwrap().clone();
         if cfg.update_check && last_check.map_or(true, |c| c.elapsed() >= std::time::Duration::from_secs(6 * 3600)) {
             last_check = Some(std::time::Instant::now());
-            let _ = check_and_store(&app, false);
-        }
-        let pending = st.update.lock().unwrap().is_some();
-        let busy = st.recorder.running()
-            || st.game.lock().unwrap().is_some()
-            || st.status.lock().unwrap().0 == "starting";
-        if pending && cfg.update_auto && updater::is_installed() && !busy && !st.updating.load(Ordering::SeqCst) {
-            update_flow(app.clone());
+            let _ = check_and_store(&app);
         }
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
@@ -335,7 +329,7 @@ fn update_watch(app: AppHandle) {
 
 #[tauri::command]
 async fn check_update(app: AppHandle) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || check_and_store(&app, true))
+    tauri::async_runtime::spawn_blocking(move || check_and_store(&app))
         .await
         .map_err(|e| e.to_string())?
 }

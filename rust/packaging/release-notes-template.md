@@ -2,7 +2,7 @@
 
 {CHANGES}
 
-**Schon installiert?** ClipTool aktualisiert sich von selbst, oder in der App auf „Jetzt aktualisieren" klicken.
+**Schon installiert?** ClipTool meldet das Update von selbst. Bestätigen, fertig.
 
 ## Installieren
 
@@ -16,6 +16,6 @@ Danach ein Spiel starten. ClipTool beginnt von selbst aufzunehmen. **Alt + F8** 
 
 ## Install (English)
 
-Download **`ClipTool-Setup-{VERSION}.exe`** below and run it. If Windows says "Windows protected your PC": **More info** → **Run anyway**. Choose "Install for me only". Already installed? ClipTool updates itself.
+Download **`ClipTool-Setup-{VERSION}.exe`** below and run it. If Windows says "Windows protected your PC": **More info** → **Run anyway**. Choose "Install for me only". Already installed? ClipTool shows the update; confirm it and you are done.
 
 Requires Windows 10 or 11, 64-bit. The bundled FFmpeg is licensed under GPLv3.

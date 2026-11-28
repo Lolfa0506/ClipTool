@@ -138,11 +138,6 @@ pub fn download(info: &UpdateInfo, mut progress: impl FnMut(u64, u64)) -> Result
     Ok(path)
 }
 
-/// True when running from an installation (not from a build folder).
-pub fn is_installed() -> bool {
-    exe_dir().join("unins000.exe").is_file()
-}
-
 fn installed_for_all_users() -> bool {
     let exe = exe_dir().to_string_lossy().to_lowercase();
     ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
