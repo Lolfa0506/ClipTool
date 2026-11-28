@@ -1,7 +1,9 @@
 # Builds the Rust/Tauri ClipTool and its installer: rust\dist\ClipTool-Setup-<version>.exe
 # Needs: Rust (winget install Rustlang.Rustup), VS 2022 Build Tools with C++,
 #        FFmpeg (winget install Gyan.FFmpeg), Inno Setup 6 (winget install JRSoftware.InnoSetup).
-$ErrorActionPreference = "Stop"
+# "Continue": cargo writes progress to stderr, which PowerShell 5.1 would turn into a
+# terminating error when output is redirected. Failures are checked via $LASTEXITCODE.
+$ErrorActionPreference = "Continue"
 Set-Location $PSScriptRoot
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 

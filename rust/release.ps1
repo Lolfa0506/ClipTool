@@ -12,7 +12,9 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
     [string[]]$Notes = @()
 )
-$ErrorActionPreference = "Stop"
+# "Continue": git/gh/cargo write progress to stderr; failures are checked via $LASTEXITCODE.
+$ErrorActionPreference = "Continue"
+function Assert-Ok($what) { if ($LASTEXITCODE -ne 0) { throw "$what failed (exit $LASTEXITCODE)" } }
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 
@@ -37,22 +39,26 @@ Set-InFile "$PSScriptRoot\packaging\ClipTool.iss" '#define AppVersion "[^"]+"' "
 
 # --- build (app + installer)
 & "$PSScriptRoot\build.ps1"
+Assert-Ok "build"
 $setup = "$PSScriptRoot\dist\ClipTool-Setup-$Version.exe"
 if (-not (Test-Path $setup)) { throw "installer missing: $setup" }
 
 # --- share ZIP: installer + guides
 $share = "$PSScriptRoot\dist\ClipTool zum Teilen"
 Remove-Item $share -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory $share | Out-Null
-Copy-Item $setup, "$PSScriptRoot\packaging\So installierst du ClipTool.txt", "$PSScriptRoot\packaging\How to install ClipTool.txt" $share
+New-Item -ItemType Directory $share -ErrorAction Stop | Out-Null
+Copy-Item $setup, "$PSScriptRoot\packaging\So installierst du ClipTool.txt", "$PSScriptRoot\packaging\How to install ClipTool.txt" $share -ErrorAction Stop
 $zip = "$PSScriptRoot\dist\ClipTool-$Version.zip"
-Compress-Archive -Path "$share\*" -DestinationPath $zip -CompressionLevel Optimal -Force
+Compress-Archive -Path "$share\*" -DestinationPath $zip -CompressionLevel Optimal -Force -ErrorAction Stop
 
 # --- git
 git add -A
 git commit -m "Release v$Version"
+Assert-Ok "git commit"
 git tag "v$Version"
+Assert-Ok "git tag"
 git push origin main --tags
+Assert-Ok "git push"
 
 # --- GitHub release
 $changes = if ($Notes.Count) { ($Notes | ForEach-Object { "- $_" }) -join "`n" } else { "- Verbesserungen und Fehlerbehebungen" }
@@ -60,6 +66,7 @@ $body = [IO.File]::ReadAllText("$PSScriptRoot\packaging\release-notes-template.m
 $notesFile = Join-Path $env:TEMP "cliptool-release-notes.md"
 [IO.File]::WriteAllText($notesFile, $body)
 gh release create "v$Version" $setup $zip --repo Lolfa0506/ClipTool --title "ClipTool $Version" --notes-file $notesFile --latest
+Assert-Ok "gh release create"
 Remove-Item $notesFile
 
 Write-Host "Released ClipTool ${Version}: https://github.com/Lolfa0506/ClipTool/releases/tag/v$Version"
