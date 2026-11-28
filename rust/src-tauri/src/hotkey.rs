@@ -1,19 +1,54 @@
-//! Global hotkey via Win32 RegisterHotKey (no keyboard hook, works while a game has focus).
+//! Global hotkeys.
+//!
+//! - Normal keys: Win32 RegisterHotKey (no keyboard hook, works while a game has focus).
+//! - Numpad keys: a low-level keyboard hook that matches the physical key by scan code.
+//!   RegisterHotKey only sees VK_NUMPAD1 while NumLock is on (with NumLock off the same key
+//!   reports as VK_END); the scan code is the same either way, and the dedicated End key
+//!   (an "extended" key) does not match.
 
-use std::sync::mpsc;
-
-use crate::i18n::{t, tf};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, PostThreadMessageW, MSG, WM_HOTKEY, WM_QUIT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, GetMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
+    LLKHF_EXTENDED, MSG, WH_KEYBOARD_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+};
 
-/// "ctrl+alt+f8" -> (modifiers, virtual key)
-pub fn parse(hotkey: &str) -> Result<(HOT_KEY_MODIFIERS, u32), String> {
+use crate::i18n::{t, tf};
+
+pub type Callback = Arc<dyn Fn() + Send + Sync>;
+
+/// Physical numpad key: (scan code, extended flag).
+fn numpad_key(key: &str) -> Option<(u32, bool)> {
+    Some(match key {
+        "num0" => (0x52, false),
+        "num1" => (0x4F, false),
+        "num2" => (0x50, false),
+        "num3" => (0x51, false),
+        "num4" => (0x4B, false),
+        "num5" => (0x4C, false),
+        "num6" => (0x4D, false),
+        "num7" => (0x47, false),
+        "num8" => (0x48, false),
+        "num9" => (0x49, false),
+        "numadd" => (0x4E, false),
+        "numsub" => (0x4A, false),
+        "nummul" => (0x37, false),
+        "numdec" => (0x53, false),
+        "numdiv" => (0x35, true),
+        "numenter" => (0x1C, true),
+        _ => return None,
+    })
+}
+
+fn split(hotkey: &str) -> Result<(HOT_KEY_MODIFIERS, String), String> {
     let parts: Vec<String> =
         hotkey.split('+').map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()).collect();
     let (key, mods_part) = parts.split_last().ok_or_else(|| t("hotkey_empty").to_string())?;
@@ -27,6 +62,13 @@ pub fn parse(hotkey: &str) -> Result<(HOT_KEY_MODIFIERS, u32), String> {
             other => return Err(tf("hotkey_bad_mod", &[("k", other)])),
         };
     }
+    Ok((mods, key.clone()))
+}
+
+/// "ctrl+alt+f8" -> (modifiers, virtual key). Also checks numpad names ("num1", "numadd", ...).
+pub fn parse(hotkey: &str) -> Result<(HOT_KEY_MODIFIERS, u32), String> {
+    let (mods, key) = split(hotkey)?;
+    let key = key.as_str();
     let named = |k: &str| -> Option<u32> {
         Some(match k {
             "space" => 0x20,
@@ -44,8 +86,13 @@ pub fn parse(hotkey: &str) -> Result<(HOT_KEY_MODIFIERS, u32), String> {
             "pause" => 0x13,
             "scrolllock" => 0x91,
             "tab" => 0x09,
-            "enter" => 0x0D,
+            "enter" | "numenter" => 0x0D,
             "backspace" => 0x08,
+            "numadd" => 0x6B,
+            "numsub" => 0x6D,
+            "nummul" => 0x6A,
+            "numdiv" => 0x6F,
+            "numdec" => 0x6E,
             _ => return None,
         })
     };
@@ -63,15 +110,148 @@ pub fn parse(hotkey: &str) -> Result<(HOT_KEY_MODIFIERS, u32), String> {
     Ok((mods, vk))
 }
 
-pub struct HotkeyListener {
+// ------------------------------------------------------------ numpad hook
+struct HookEntry {
+    id: u64,
+    mods: u32,
+    scan: u32,
+    extended: bool,
+    down: bool, // no repeats while held (like MOD_NOREPEAT)
+    callback: Callback,
+}
+
+struct HookState {
+    entries: Vec<HookEntry>,
+    next_id: u64,
     thread_id: u32,
-    handle: Option<JoinHandle<()>>,
+}
+
+static HOOK: OnceLock<Mutex<HookState>> = OnceLock::new();
+
+fn hook_state() -> &'static Mutex<HookState> {
+    HOOK.get_or_init(|| Mutex::new(HookState { entries: Vec::new(), next_id: 1, thread_id: 0 }))
+}
+
+fn held_mods() -> u32 {
+    let down = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
+    let mut m = 0;
+    if down(VK_MENU.0) {
+        m |= MOD_ALT.0;
+    }
+    if down(VK_CONTROL.0) {
+        m |= MOD_CONTROL.0;
+    }
+    if down(VK_SHIFT.0) {
+        m |= MOD_SHIFT.0;
+    }
+    if down(VK_LWIN.0) || down(VK_RWIN.0) {
+        m |= MOD_WIN.0;
+    }
+    m
+}
+
+unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let extended = kb.flags.0 & LLKHF_EXTENDED.0 != 0;
+        let msg = wparam.0 as u32;
+        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+        if is_down || is_up {
+            let mut fire: Vec<Callback> = Vec::new();
+            let mut swallow = false;
+            if let Ok(mut st) = hook_state().lock() {
+                let mods = if is_down { held_mods() } else { 0 };
+                for e in st.entries.iter_mut().filter(|e| e.scan == kb.scanCode && e.extended == extended) {
+                    if is_up {
+                        e.down = false;
+                    } else if e.mods == mods {
+                        swallow = true; // the game does not get the key, like with RegisterHotKey
+                        if !e.down {
+                            e.down = true;
+                            fire.push(e.callback.clone());
+                        }
+                    }
+                }
+            }
+            for cb in fire {
+                // Keep the hook fast: Windows drops hooks that take too long.
+                std::thread::spawn(move || cb());
+            }
+            if swallow {
+                return LRESULT(1);
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+/// Start the hook thread if it is not running. Returns false if the hook could not be set.
+fn ensure_hook_thread() -> bool {
+    if hook_state().lock().unwrap().thread_id != 0 {
+        return true;
+    }
+    let (tx, rx) = mpsc::channel::<bool>();
+    let spawned = std::thread::Builder::new().name("numpad-hook".into()).spawn(move || unsafe {
+        let module = GetModuleHandleW(None).ok();
+        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), module.map(HINSTANCE::from).unwrap_or_default(), 0);
+        let Ok(hook) = hook else {
+            let _ = tx.send(false);
+            return;
+        };
+        hook_state().lock().unwrap().thread_id = GetCurrentThreadId();
+        let _ = tx.send(true);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+        let _ = UnhookWindowsHookEx(hook);
+    });
+    spawned.is_ok() && rx.recv().unwrap_or(false)
+}
+
+fn remove_hook_entry(id: u64) {
+    let mut st = hook_state().lock().unwrap();
+    st.entries.retain(|e| e.id != id);
+    if st.entries.is_empty() && st.thread_id != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(st.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        st.thread_id = 0;
+    }
+}
+
+// ---------------------------------------------------------------- listener
+enum Kind {
+    Registered { thread_id: u32, handle: Option<JoinHandle<()>> },
+    Numpad { id: u64 },
+}
+
+pub struct HotkeyListener {
+    kind: Kind,
 }
 
 impl HotkeyListener {
-    /// Register `hotkey`; `callback` runs on the hotkey thread for every press.
-    pub fn start(hotkey: &str, callback: impl Fn() + Send + 'static) -> Result<Self, String> {
+    /// Register `hotkey`; `callback` runs for every press (not for key repeats).
+    pub fn start(hotkey: &str, callback: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
         let (mods, vk) = parse(hotkey)?;
+        let (_, key) = split(hotkey)?;
+        let name = hotkey.to_string();
+        let callback: Callback = Arc::new(move || {
+            log::info!("hotkey pressed: {name}");
+            callback()
+        });
+
+        if let Some((scan, extended)) = numpad_key(&key) {
+            if !ensure_hook_thread() {
+                return Err(tf("hotkey_taken", &[("hk", hotkey)]));
+            }
+            let mut st = hook_state().lock().unwrap();
+            let id = st.next_id;
+            st.next_id += 1;
+            st.entries.push(HookEntry { id, mods: mods.0, scan, extended, down: false, callback });
+            log::info!("hotkey registered (numpad): {hotkey}");
+            return Ok(Self { kind: Kind::Numpad { id } });
+        }
+
         let (tx, rx) = mpsc::channel::<Result<u32, String>>();
         let name = hotkey.to_string();
         let handle = std::thread::Builder::new()
@@ -95,7 +275,7 @@ impl HotkeyListener {
         match rx.recv() {
             Ok(Ok(thread_id)) => {
                 log::info!("hotkey registered: {hotkey}");
-                Ok(Self { thread_id, handle: Some(handle) })
+                Ok(Self { kind: Kind::Registered { thread_id, handle: Some(handle) } })
             }
             Ok(Err(e)) => {
                 let _ = handle.join();
@@ -108,11 +288,16 @@ impl HotkeyListener {
 
 impl Drop for HotkeyListener {
     fn drop(&mut self) {
-        unsafe {
-            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        match &mut self.kind {
+            Kind::Registered { thread_id, handle } => {
+                unsafe {
+                    let _ = PostThreadMessageW(*thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+                if let Some(h) = handle.take() {
+                    let _ = h.join();
+                }
+            }
+            Kind::Numpad { id } => remove_hook_entry(*id),
         }
     }
 }

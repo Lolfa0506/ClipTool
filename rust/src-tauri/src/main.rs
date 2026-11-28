@@ -375,7 +375,7 @@ fn register_hotkey(app: &AppHandle) {
     let cfg = st.cfg.lock().unwrap().clone();
     let (a, b, c) = (app.clone(), app.clone(), app.clone());
     let long = cfg.clip_seconds_long;
-    let list: Vec<(String, Box<dyn Fn() + Send>)> = vec![
+    let list: Vec<(String, Box<dyn Fn() + Send + Sync>)> = vec![
         (cfg.hotkey.clone(), Box::new(move || save_clip_flow(a.clone(), None, None))),
         (cfg.hotkey_long.clone(), Box::new(move || save_clip_flow(b.clone(), Some(long), None))),
         (cfg.hotkey_screenshot.clone(), Box::new(move || screenshot_flow(c.clone()))),

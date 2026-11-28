@@ -195,7 +195,9 @@ systemDark.addEventListener("change", () => state.info && applyTheme(state.info.
 // ------------------------------------------------------------------ helpers
 const fmtTime = (s) => { s = Math.max(0, Math.floor(s || 0)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 // Non-breaking spaces keep "Alt + F8" on one line.
-const fmtHotkey = (hk) => hk.split("+").map((p) => (p.length > 1 ? p[0].toUpperCase() + p.slice(1) : p.toUpperCase())).join(" + ");
+const NUMPAD_NAMES = { numadd: "Num +", numsub: "Num −", nummul: "Num *", numdiv: "Num /", numdec: "Num ,", numenter: "Num Enter" };
+const fmtKey = (p) => NUMPAD_NAMES[p] || (/^num\d$/.test(p) ? `Num ${p.slice(3)}` : p.length > 1 ? p[0].toUpperCase() + p.slice(1) : p.toUpperCase());
+const fmtHotkey = (hk) => hk.split("+").map(fmtKey).join("\u00a0+\u00a0");
 const fmtSize = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${Math.round(b / 1e6)} MB` : `${Math.round(b / 1e3)} KB`);
 const locale = () => (state.lang === "en" ? "en-GB" : "de-DE");
 function niceDate(unix) {
@@ -1141,6 +1143,8 @@ async function captureHotkey(id) {
   const named = { " ": "space", pageup: "pageup", pagedown: "pagedown", home: "home", end: "end", insert: "insert",
     delete: "delete", printscreen: "print", pause: "pause", scrolllock: "scrolllock", arrowleft: "left",
     arrowright: "right", arrowup: "up", arrowdown: "down" };
+  const numpadCodes = { NumpadAdd: "numadd", NumpadSubtract: "numsub", NumpadMultiply: "nummul",
+    NumpadDivide: "numdiv", NumpadDecimal: "numdec", NumpadComma: "numdec", NumpadEnter: "numenter" };
   const onKey = async (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -1148,10 +1152,12 @@ async function captureHotkey(id) {
     if (["shift", "control", "alt", "meta", "altgraph"].includes(k)) return;
     let name = null;
     if (k === "escape") name = "";
+    // Numpad by physical key (e.code), so it works the same with NumLock on or off.
+    else if (/^Numpad\d$/.test(e.code)) name = "num" + e.code.slice(6);
+    else if (numpadCodes[e.code]) name = numpadCodes[e.code];
     else if (/^f([1-9]|1\d|2[0-4])$/.test(k)) name = k;
     else if (/^Key[A-Z]$/.test(e.code)) name = e.code.slice(3).toLowerCase();
     else if (/^Digit\d$/.test(e.code)) name = e.code.slice(5);
-    else if (/^Numpad\d$/.test(e.code)) name = "num" + e.code.slice(6);
     else if (named[k]) name = named[k];
     if (name === null) return;
     document.removeEventListener("keydown", onKey, true);
