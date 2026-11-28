@@ -9,6 +9,7 @@ mod hotkey;
 mod i18n;
 mod media;
 mod recorder;
+mod updater;
 mod util;
 
 use std::path::{Path, PathBuf};
@@ -43,6 +44,10 @@ struct AppState {
     suppress_pid: Mutex<Option<u32>>,
     /// The running recording was started by game detection.
     auto_started: AtomicBool,
+    /// Newer release found on GitHub.
+    update: Mutex<Option<updater::UpdateInfo>>,
+    /// An update is being downloaded or installed.
+    updating: AtomicBool,
 }
 
 #[derive(Serialize, Clone)]
@@ -66,6 +71,8 @@ struct AppInfo {
     lang: String,
     game: Option<String>,
     theme: String,
+    update: Option<updater::UpdateInfo>,
+    updating: bool,
 }
 
 #[derive(Serialize)]
@@ -224,6 +231,120 @@ fn game_watch(app: AppHandle) {
     }
 }
 
+/// Look on GitHub for a newer release and remember it. Returns the new version, if any.
+fn check_and_store(app: &AppHandle, manual: bool) -> Result<Option<String>, String> {
+    let info = match updater::check() {
+        Ok(Some(info)) => info,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            log::warn!("update check failed: {e}");
+            return Err(e);
+        }
+    };
+    let st = state(app);
+    let version = info.version.clone();
+    let is_new = st.update.lock().unwrap().as_ref().map(|u| u.version != version).unwrap_or(true);
+    *st.update.lock().unwrap() = Some(info);
+    if is_new {
+        log::info!("update available: {version}");
+        let _ = app.emit("update", version.clone());
+        let auto = st.cfg.lock().unwrap().update_auto && updater::is_installed();
+        if manual || !auto {
+            notify(app, t("update_title"), &tf("update_available", &[("v", &version)]));
+        }
+    }
+    Ok(Some(version))
+}
+
+/// Download the known update, verify it, start the installer and quit. The installer
+/// replaces the app and starts the new version.
+fn update_flow(app: AppHandle) {
+    let st = state(&app);
+    let Some(info) = st.update.lock().unwrap().clone() else { return };
+    if st.updating.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = app.emit("update-progress", 0u32);
+    std::thread::spawn(move || {
+        let st = state(&app);
+        let progress_app = app.clone();
+        let mut last = u32::MAX;
+        let result = updater::download(&info, move |done, total| {
+            let pct = if total > 0 { (done * 100 / total) as u32 } else { 0 };
+            if pct != last {
+                last = pct;
+                let _ = progress_app.emit("update-progress", pct);
+            }
+        });
+        let fail = |e: String| {
+            log::error!("update failed: {e}");
+            st.updating.store(false, Ordering::SeqCst);
+            notify(&app, t("update_title"), &tf("update_failed", &[("e", &e)]));
+            let _ = app.emit("update-failed", e);
+        };
+        match result {
+            Ok(path) if std::env::var("CLIPTOOL_UPDATE_DRYRUN").is_ok() => {
+                // Test mode: everything except starting the installer.
+                log::info!("update dry run, not starting {}", path.display());
+                st.updating.store(false, Ordering::SeqCst);
+                let _ = app.emit("update-done", path.to_string_lossy().into_owned());
+            }
+            Ok(path) => {
+                notify(&app, t("update_title"), &tf("updating", &[("v", &info.version)]));
+                *st.hotkey.lock().unwrap() = None;
+                st.recorder.stop();
+                match updater::launch_installer(&path) {
+                    Ok(()) => {
+                        std::thread::sleep(std::time::Duration::from_millis(800));
+                        app.exit(0);
+                    }
+                    Err(e) => {
+                        register_hotkey(&app);
+                        fail(e);
+                    }
+                }
+            }
+            Err(e) => fail(e),
+        }
+    });
+}
+
+/// Check at start (after 15 s) and every 6 hours. A found update is installed by itself
+/// once nothing is recorded and no game runs (if "install automatically" is on and this
+/// is an installed copy, not a build folder).
+fn update_watch(app: AppHandle) {
+    std::thread::sleep(std::time::Duration::from_secs(15));
+    let mut last_check: Option<std::time::Instant> = None;
+    loop {
+        let st = state(&app);
+        let cfg = st.cfg.lock().unwrap().clone();
+        if cfg.update_check && last_check.map_or(true, |c| c.elapsed() >= std::time::Duration::from_secs(6 * 3600)) {
+            last_check = Some(std::time::Instant::now());
+            let _ = check_and_store(&app, false);
+        }
+        let pending = st.update.lock().unwrap().is_some();
+        let busy = st.recorder.running()
+            || st.game.lock().unwrap().is_some()
+            || st.status.lock().unwrap().0 == "starting";
+        if pending && cfg.update_auto && updater::is_installed() && !busy && !st.updating.load(Ordering::SeqCst) {
+            update_flow(app.clone());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || check_and_store(&app, true))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn install_update(app: AppHandle) {
+    update_flow(app);
+}
+
 #[tauri::command]
 fn list_monitors() -> Vec<display::Output> {
     display::outputs()
@@ -362,6 +483,7 @@ fn get_info(app: AppHandle) -> AppInfo {
     let (s, m) = st.status.lock().unwrap().clone();
     let hotkey_error = st.hotkey_error.lock().unwrap().clone();
     let game = st.game.lock().unwrap().as_ref().map(|g| g.name.clone());
+    let update = st.update.lock().unwrap().clone();
     AppInfo {
         state: s,
         message: m,
@@ -376,6 +498,8 @@ fn get_info(app: AppHandle) -> AppInfo {
         lang: i18n::current().into(),
         game,
         theme: cfg.theme,
+        update,
+        updating: st.updating.load(Ordering::SeqCst),
     }
 }
 
@@ -679,6 +803,8 @@ fn main() {
                 game: Mutex::new(None),
                 suppress_pid: Mutex::new(None),
                 auto_started: AtomicBool::new(false),
+                update: Mutex::new(None),
+                updating: AtomicBool::new(false),
                 tray_hint_shown: AtomicBool::new(false),
             });
             // Main window from tauri.conf.json. CLIPTOOL_DEVTOOLS_PORT opens a local
@@ -697,6 +823,11 @@ fn main() {
             register_hotkey(&handle);
             let watcher = handle.clone();
             std::thread::spawn(move || game_watch(watcher));
+            let updates = handle.clone();
+            std::thread::spawn(move || update_watch(updates));
+            if std::env::args().any(|a| a == "--updated") {
+                notify(&handle, "ClipTool", &tf("updated", &[("v", env!("CARGO_PKG_VERSION"))]));
+            }
             let c = cfg.lock().unwrap().clone();
             allow_asset_dir(&handle, Path::new(&c.output_dir));
             allow_asset_dir(&handle, &config::thumb_dir());
@@ -725,7 +856,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_info, get_config, get_encoder, list_devices, get_autostart, apply_settings, toggle_recording,
             save_clip, hotkey_capture, list_clips, clip_meta, clip_action, rename_clip, trim_clip,
-            preview_monitor, quit_app, list_monitors
+            preview_monitor, quit_app, list_monitors, check_update, install_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClipTool");

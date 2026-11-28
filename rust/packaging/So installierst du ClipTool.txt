@@ -5,7 +5,7 @@ ClipTool nimmt im Hintergrund auf, während du spielst.
 Mit einem Hotkey (Standard: Alt + F8) speicherst du die letzten 30 Sekunden als Video.
 
 INSTALLIEREN
-1. ClipTool-Setup-2.1.0.exe starten.
+1. ClipTool-Setup-….exe starten.
 2. Windows zeigt vermutlich "Der Computer wurde durch Windows geschützt".
    Das kommt, weil die App nicht kostenpflichtig signiert ist.
    Klick auf "Weitere Informationen" und dann auf "Trotzdem ausführen".

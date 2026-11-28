@@ -6,7 +6,7 @@ Clipping-App für Games unter Windows. ClipTool nimmt im Hintergrund auf, währe
 
 ## Download
 
-**[Neueste Version herunterladen](../../releases/latest)**: `ClipTool-Setup-2.1.0.exe` aus den Releases starten.
+**[Neueste Version herunterladen](../../releases/latest)**: `ClipTool-Setup-….exe` aus den Releases starten.
 
 - Windows zeigt vermutlich „Der Computer wurde durch Windows geschützt", weil die App nicht kostenpflichtig signiert ist. Klick auf **Weitere Informationen** und dann auf **Trotzdem ausführen**.
 - Im Installer „Nur für mich installieren" wählen, dann ist kein Admin nötig. FFmpeg ist enthalten. Fehlt WebView2, lädt der Installer es nach.
@@ -38,6 +38,6 @@ Das mitgelieferte FFmpeg steht unter GPLv3 (siehe `rust/packaging/LIZENZEN.txt`)
 
 ClipTool records in the background while you play. Press a hotkey (default **Alt + F8**) to save the last 30 seconds as an MP4.
 
-**[Download the latest version](../../releases/latest)** and run `ClipTool-Setup-2.1.0.exe`. If Windows says "Windows protected your PC", click **More info** → **Run anyway** (the app is not signed with a paid certificate). Choose "Install for me only", so no admin rights are needed. Requires Windows 10 or 11, 64-bit.
+**[Download the latest version](../../releases/latest)** and run `ClipTool-Setup-….exe`. If Windows says "Windows protected your PC", click **More info** → **Run anyway** (the app is not signed with a paid certificate). Choose "Install for me only", so no admin rights are needed. Requires Windows 10 or 11, 64-bit.
 
 Features: automatic game detection (recording starts and stops with the game), GPU encoding, game sound and microphone, automatic monitor and bitrate, clip gallery with player and frame-accurate trimming, copy-to-Discord, German and English, five themes.

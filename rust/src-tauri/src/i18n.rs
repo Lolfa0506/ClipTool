@@ -89,6 +89,13 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("monitor_missing", "Monitor {n} nicht gefunden.", "Monitor {n} not found."),
     ("ffmpeg_error", "ffmpeg Fehler", "ffmpeg error"),
     ("trim_suffix", "schnitt", "trim"),
+    ("update_title", "ClipTool-Update", "ClipTool update"),
+    ("update_available", "Version {v} ist da – in ClipTool auf „Jetzt aktualisieren“ klicken.",
+     "Version {v} is out – click “Update now” in ClipTool."),
+    ("updating", "ClipTool wird auf {v} aktualisiert …", "Updating ClipTool to {v} …"),
+    ("update_failed", "Update fehlgeschlagen: {e}", "Update failed: {e}"),
+    ("update_hash", "Download beschädigt (Prüfsumme stimmt nicht).", "Download is damaged (checksum does not match)."),
+    ("updated", "ClipTool wurde auf {v} aktualisiert.", "ClipTool was updated to {v}."),
     ("game_started", "{game} erkannt – Aufnahme läuft", "{game} detected – recording"),
     ("game_ended", "{game} beendet – Aufnahme gestoppt", "{game} closed – recording stopped"),
 ];

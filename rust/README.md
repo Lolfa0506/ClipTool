@@ -54,6 +54,23 @@ App und Installer bauen:
 
 Ergebnis: `rust\dist\ClipTool-Setup-2.0.0.exe`. Die App selbst liegt in `rust\src-tauri\target\release\cliptool.exe` und sucht FFmpeg im Unterordner `ffmpeg\` neben der Exe, dann im PATH und bei winget.
 
+## Neue Version veröffentlichen (Update für alle)
+
+```powershell
+.\rust\release.ps1 -Version 2.3.0 -Notes "Was neu ist", "Was behoben ist"
+```
+
+Das Skript erhöht die Versionsnummer, baut App und Installer, committet, setzt den Tag, pusht und legt das GitHub-Release an (Installer + ZIP). GitHub veröffentlicht für jede Datei eine SHA-256-Prüfsumme.
+
+Installierte ClipTools (ab 2.2.0) sehen das Release beim nächsten Start bzw. innerhalb von 6 Stunden:
+
+- `updater.rs` fragt `api.github.com/repos/Lolfa0506/ClipTool/releases/latest` ab und vergleicht die Version.
+- Der Installer wird nach `%TEMP%\ClipTool-Update` geladen und nur gestartet, wenn seine SHA-256 zur Angabe von GitHub passt.
+- Ist „Updates automatisch installieren" an, passiert das von selbst, sobald nichts aufgenommen wird und kein Spiel läuft. Sonst gibt es den Knopf „Jetzt aktualisieren".
+- Der Installer läuft still mit `/UPDATE=1`, ersetzt die App und startet sie mit `--updated` neu. Bei einer Installation unter `Program Files` fragt Windows einmal per UAC.
+
 ## Tests
 
 Die Oberfläche lässt sich automatisch steuern: Mit der Umgebungsvariable `CLIPTOOL_DEVTOOLS_PORT=9333` öffnet WebView2 einen lokalen DevTools-Port. Ohne diese Variable ist der Port zu.
+
+Updater testen: `CLIPTOOL_FAKE_VERSION=2.0.0` lässt die App sich für älter halten. `CLIPTOOL_UPDATE_DRYRUN=1` lädt und prüft das Update, startet den Installer aber nicht.

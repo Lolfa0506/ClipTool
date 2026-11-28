@@ -1,0 +1,65 @@
+<#
+Publishes a new ClipTool version on GitHub. Installed copies find it within 6 hours
+(or at their next start) and update themselves.
+
+  .\rust\release.ps1 -Version 2.2.0 -Notes "Neuer Hotkey für ...", "Fehler beim ... behoben"
+
+Steps: set the version in Cargo.toml, tauri.conf.json and the installer script, build app
+and installer, pack the share ZIP, commit + tag + push, create the GitHub release with
+the installer (GitHub publishes its SHA-256; the in-app updater checks it).
+#>
+param(
+    [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
+    [string[]]$Notes = @()
+)
+$ErrorActionPreference = "Stop"
+$root = Split-Path $PSScriptRoot -Parent
+Set-Location $root
+
+# --- checks
+$latest = (gh release view --repo Lolfa0506/ClipTool --json tagName --jq .tagName 2>$null) -replace '^v', ''
+if ($latest) {
+    $cmp = [version]$Version -gt [version]$latest
+    if (-not $cmp) { throw "Version $Version is not newer than the latest release $latest." }
+}
+if (git tag --list "v$Version") { throw "Tag v$Version already exists." }
+
+# --- version numbers
+function Set-InFile($path, $pattern, $replacement) {
+    $text = [IO.File]::ReadAllText($path)
+    $new = [regex]::new($pattern, 'Multiline').Replace($text, $replacement, 1)
+    if ($new -eq $text -and -not $text.Contains($replacement)) { throw "version not found in $path" }
+    [IO.File]::WriteAllText($path, $new)
+}
+Set-InFile "$PSScriptRoot\src-tauri\Cargo.toml" '^version = "[^"]+"' "version = `"$Version`""
+Set-InFile "$PSScriptRoot\src-tauri\tauri.conf.json" '"version": "[^"]+"' "`"version`": `"$Version`""
+Set-InFile "$PSScriptRoot\packaging\ClipTool.iss" '#define AppVersion "[^"]+"' "#define AppVersion `"$Version`""
+
+# --- build (app + installer)
+& "$PSScriptRoot\build.ps1"
+$setup = "$PSScriptRoot\dist\ClipTool-Setup-$Version.exe"
+if (-not (Test-Path $setup)) { throw "installer missing: $setup" }
+
+# --- share ZIP: installer + guides
+$share = "$PSScriptRoot\dist\ClipTool zum Teilen"
+Remove-Item $share -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory $share | Out-Null
+Copy-Item $setup, "$PSScriptRoot\packaging\So installierst du ClipTool.txt", "$PSScriptRoot\packaging\How to install ClipTool.txt" $share
+$zip = "$PSScriptRoot\dist\ClipTool-$Version.zip"
+Compress-Archive -Path "$share\*" -DestinationPath $zip -CompressionLevel Optimal -Force
+
+# --- git
+git add -A
+git commit -m "Release v$Version"
+git tag "v$Version"
+git push origin main --tags
+
+# --- GitHub release
+$changes = if ($Notes.Count) { ($Notes | ForEach-Object { "- $_" }) -join "`n" } else { "- Verbesserungen und Fehlerbehebungen" }
+$body = [IO.File]::ReadAllText("$PSScriptRoot\packaging\release-notes-template.md").Replace("{VERSION}", $Version).Replace("{CHANGES}", $changes)
+$notesFile = Join-Path $env:TEMP "cliptool-release-notes.md"
+[IO.File]::WriteAllText($notesFile, $body)
+gh release create "v$Version" $setup $zip --repo Lolfa0506/ClipTool --title "ClipTool $Version" --notes-file $notesFile --latest
+Remove-Item $notesFile
+
+Write-Host "Released ClipTool ${Version}: https://github.com/Lolfa0506/ClipTool/releases/tag/v$Version"

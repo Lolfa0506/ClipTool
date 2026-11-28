@@ -54,6 +54,12 @@ const STR = {
     s_mic: "Mikrofon", s_mic_dev: "Mikrofon-Gerät",
     dev_default: "Windows-Standard", dev_missing: "{d} (nicht gefunden)",
     s_debug: "Logs", logs: "Öffnen", version: "Version {v}",
+    upd_available: "Version <b>{v}</b> ist verfügbar", upd_now: "Jetzt aktualisieren",
+    upd_loading: "Lade Update … {p} %", upd_installing: "Update wird installiert …",
+    g_updates: "Updates", s_upd_check: "Automatisch nach Updates suchen", h_upd_check: "Beim Start und alle 6 Stunden",
+    s_upd_auto: "Updates automatisch installieren", h_upd_auto: "Nur wenn gerade nicht aufgenommen wird",
+    upd_check_now: "Jetzt suchen", upd_checking: "Suche …", upd_none: "Neueste Version", upd_found: "Version {v} gefunden",
+    upd_failed: "Update fehlgeschlagen: {e}", upd_ready: "Update geprüft und bereit",
   },
   en: {
     nav_clips: "Clips", nav_settings: "Settings",
@@ -99,6 +105,12 @@ const STR = {
     s_mic: "Microphone", s_mic_dev: "Microphone device",
     dev_default: "Windows default", dev_missing: "{d} (not found)",
     s_debug: "Logs", logs: "Open", version: "Version {v}",
+    upd_available: "Version <b>{v}</b> is available", upd_now: "Update now",
+    upd_loading: "Downloading update … {p} %", upd_installing: "Installing update …",
+    g_updates: "Updates", s_upd_check: "Check for updates automatically", h_upd_check: "At start and every 6 hours",
+    s_upd_auto: "Install updates automatically", h_upd_auto: "Only while nothing is being recorded",
+    upd_check_now: "Check now", upd_checking: "Checking …", upd_none: "Latest version", upd_found: "Found version {v}",
+    upd_failed: "Update failed: {e}", upd_ready: "Update verified and ready",
   },
 };
 
@@ -239,7 +251,27 @@ function renderStatus() {
   $("#hotkey-chip").textContent = `${fmtHotkey(i.hotkey)}`;
   $("#hotkey-chip").title = t("chip_secs", { s: i.clip_seconds });
   $("#empty-hint").textContent = t("empty_hint", { hk: fmtHotkey(i.hotkey), s: i.clip_seconds });
+  renderUpdate();
 }
+
+/** Sidebar box for a newer release: "Update now", then download progress. */
+function renderUpdate() {
+  const i = state.info, box = $("#update-box");
+  box.classList.toggle("hidden", !(i && i.update));
+  if (!i || !i.update) return;
+  const busy = i.updating || state.updatePct != null;
+  const pct = state.updatePct ?? 0;
+  $("#update-text").innerHTML = busy
+    ? esc(pct >= 100 ? t("upd_installing") : t("upd_loading", { p: pct }))
+    : t("upd_available", { v: esc(i.update.version) });
+  $("#update-bar").classList.toggle("hidden", !busy);
+  $("#update-fill").style.width = `${pct}%`;
+  const btn = $("#update-btn");
+  btn.classList.toggle("hidden", busy);
+  btn.textContent = t("upd_now");
+  btn.title = i.update.page;
+}
+$("#update-btn").onclick = () => { state.updatePct = 0; renderUpdate(); invoke("install_update"); };
 
 async function refreshInfo() {
   state.info = await invoke("get_info");
@@ -263,6 +295,10 @@ T.event.listen("status", refreshInfo);
 T.event.listen("game", refreshInfo);
 T.event.listen("toast", (e) => toast(e.payload));
 T.event.listen("saving", () => { state.saving = true; renderStatus(); });
+T.event.listen("update", refreshInfo);
+T.event.listen("update-progress", (e) => { state.updatePct = e.payload; renderUpdate(); });
+T.event.listen("update-failed", (e) => { state.updatePct = null; renderUpdate(); toast(t("upd_failed", { e: e.payload })); });
+T.event.listen("update-done", () => { state.updatePct = null; renderUpdate(); toast(t("upd_ready")); });
 T.event.listen("clip-saved", (e) => {
   state.saving = false;
   renderStatus();
@@ -584,9 +620,16 @@ function buildSettings() {
       row(t("s_mic_dev"), "", sel("mic_device", dev(ins, cfg.mic_device))),
       row(t("s_vol"), "", `<span class="muted" id="mic_volume-label"></span><input type="range" id="mic_volume" min="0" max="200">`),
     ]) +
+    group(t("g_updates"), [
+      row(t("version", { v: state.info ? state.info.version : "" }), "",
+        `<span class="muted" id="upd-result"></span><button id="upd-check" class="ghost">${esc(t("upd_check_now"))}</button>`),
+      row(t("s_upd_check"), t("h_upd_check"), sw("update_check")),
+      row(t("s_upd_auto"), t("h_upd_auto"), sw("update_auto")),
+    ]) +
     group(t("s_debug"), [
-      row(t("version", { v: state.info ? state.info.version : "" }), "", `<button id="logs" class="ghost">${esc(t("logs"))}</button>`),
+      row("cliptool.log", "", `<button id="logs" class="ghost">${esc(t("logs"))}</button>`),
     ]);
+  $("#upd-check").onclick = checkUpdateNow;
 
   $("#preview").onclick = previewMonitor;
   $("#logs").onclick = () => invoke("clip_action", { action: "logs", path: "" });
@@ -609,7 +652,7 @@ function markTheme() {
 function fillSettings() {
   const c = state.cfg;
   for (const k of ["language", "clip_seconds", "buffer_seconds", "output_dir", "fps", "codec", "encoder", "quality", "max_bitrate_mbps", "game_audio_device", "mic_device"]) $(`#${k}`).value = c[k];
-  for (const k of ["draw_mouse", "game_audio", "mic", "start_buffer_on_launch", "sound_feedback", "auto_game", "bitrate_auto"]) $(`#${k}`).checked = c[k];
+  for (const k of ["draw_mouse", "game_audio", "mic", "start_buffer_on_launch", "sound_feedback", "auto_game", "bitrate_auto", "update_check", "update_auto"]) $(`#${k}`).checked = c[k];
   $("#monitor").value = c.monitor_auto ? "auto" : String(c.monitor);
   $("#autostart").checked = autostartSaved;
   $("#game_volume").value = Math.round(c.game_volume * 100);
@@ -681,7 +724,23 @@ function collect() {
     mic_volume: n("mic_volume") / 100,
     start_buffer_on_launch: $("#start_buffer_on_launch").checked,
     sound_feedback: $("#sound_feedback").checked,
+    update_check: $("#update_check").checked,
+    update_auto: $("#update_auto").checked,
   };
+}
+
+async function checkUpdateNow() {
+  const btn = $("#upd-check"), out = $("#upd-result");
+  btn.disabled = true;
+  out.textContent = t("upd_checking");
+  try {
+    const v = await invoke("check_update");
+    out.textContent = v ? t("upd_found", { v }) : t("upd_none");
+    await refreshInfo();
+  } catch (e) {
+    out.textContent = t("upd_failed", { e });
+  }
+  btn.disabled = false;
 }
 
 $("#apply").onclick = async () => {

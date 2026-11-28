@@ -5,7 +5,7 @@ ClipTool records in the background while you play.
 Press a hotkey (default: Alt + F8) to save the last 30 seconds as a video.
 
 INSTALL
-1. Run ClipTool-Setup-2.1.0.exe.
+1. Run ClipTool-Setup-….exe.
 2. Windows will probably say "Windows protected your PC".
    That is because the app is not signed with a paid certificate.
    Click "More info", then "Run anyway".

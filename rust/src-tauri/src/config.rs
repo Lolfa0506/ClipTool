@@ -69,6 +69,10 @@ pub struct Config {
     pub monitor_auto: bool,
     /// Start recording when a game is in the foreground, stop when it closes.
     pub auto_game: bool,
+    /// Look for new releases on GitHub (at start and every 6 hours).
+    pub update_check: bool,
+    /// Install found updates by itself while nothing is being recorded.
+    pub update_auto: bool,
 }
 
 impl Default for Config {
@@ -100,6 +104,8 @@ impl Default for Config {
             bitrate_auto: true,
             monitor_auto: true,
             auto_game: true,
+            update_check: true,
+            update_auto: true,
         }
     }
 }
