@@ -4,7 +4,9 @@
 use serde::Serialize;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
-use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindow};
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Output {
@@ -61,4 +63,31 @@ pub fn auto_bitrate(fps: u32, width: u32, height: u32) -> u32 {
     let pixels = (width.max(1) * height.max(1)) as f64 / (1920.0 * 1080.0);
     let mbit = 40.0 * (fps.max(1) as f64 / 60.0).powf(0.8) * pixels.powf(0.75);
     ((mbit / 5.0).round() * 5.0).clamp(10.0, 200.0) as u32
+}
+
+pub fn window_alive(hwnd: isize) -> bool {
+    unsafe { IsWindow(HWND(hwnd as *mut _)).as_bool() }
+}
+
+/// Size of the window's content area.
+pub fn window_size(hwnd: isize) -> Option<(u32, u32)> {
+    let mut r = RECT::default();
+    unsafe { GetClientRect(HWND(hwnd as *mut _), &mut r).ok()? };
+    let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Screen rectangle (left, top, right, bottom) of the monitor showing `hwnd`, or of the main monitor.
+pub fn monitor_rect(hwnd: Option<isize>) -> (i32, i32, i32, i32) {
+    unsafe {
+        let h = HWND(hwnd.unwrap_or(0) as *mut _);
+        let mon = MonitorFromWindow(h, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            let r = mi.rcMonitor;
+            (r.left, r.top, r.right, r.bottom)
+        } else {
+            (0, 0, 1920, 1080)
+        }
+    }
 }

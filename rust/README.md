@@ -9,6 +9,18 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.3
+
+- **Hotkeys:** Alt+F8 Clip, Alt+F6 langer Clip (Länge einstellbar), Alt+F7 Screenshot (`Clips\Screenshots`).
+- **Automatische Kill-Clips** (`events.rs`): CS2 über Game State Integration (ClipTool legt `gamestate_integration_cliptool.cfg` im CS2-cfg-Ordner an, Port 27532), League of Legends über die Live Client Data API (Port 2999). Kills kurz hintereinander werden ein Clip mit dem besten Namen (z. B. „Ace“, „Pentakill“).
+- **Nur das Spielfenster** aufnehmen (`gfxcapture`, Windows Graphics Capture); fällt bei Problemen auf den Monitor zurück.
+- **Getrennte Tonspuren:** Spur 1 Mix, Spur 2 Spiel, Spur 3 Mikrofon.
+- **Overlay im Spiel** (`overlay.rs`): kleine Meldung oben rechts, nimmt nie den Fokus.
+- **Exporte** (`exports.rs`): für Discord unter 10 MB (wird gleich kopiert), Hochformat 9:16 mit wählbarem Ausschnitt, GIF, Montage mit Überblendungen.
+- **An Discord senden** über einen Webhook (`share.rs`).
+- **Bibliothek** (`library.rs`): Favoriten, Tags, Sortierung, Mehrfachauswahl, Hover-Vorschau; automatisches Aufräumen nach Alter oder Ordnergröße (Favoriten bleiben, alles in den Papierkorb).
+- **Download-Seite** in `docs/` für GitHub Pages; das Release enthält den Installer zusätzlich als `ClipTool-Setup.exe` (fester Link).
+
 ## Neu in 2.1
 
 - **Spiele automatisch erkennen** (`games.rs`): Die Aufnahme startet, sobald ein Spiel im Vordergrund ist, und stoppt, wenn der Prozess endet. Erkannt werden bekannte Spiele (Liste nach Exe-Name), alles aus Launcher-Ordnern (Steam, Epic, Riot, Xbox, GOG, EA, Ubisoft, Battle.net) und Programme, die ihren Monitor ganz füllen (außer Browser, Player und andere Alltags-Apps). Stoppt man selbst, startet sie für dieses Spiel nicht wieder.

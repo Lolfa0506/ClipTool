@@ -71,6 +71,28 @@ pub struct Config {
     pub auto_game: bool,
     /// Look for new releases on GitHub (at start and every 6 hours).
     pub update_check: bool,
+    // more hotkeys
+    /// Second hotkey that saves a longer clip.
+    pub hotkey_long: String,
+    pub clip_seconds_long: u32,
+    /// Hotkey for a screenshot of the game (saved to <output_dir>\Screenshots).
+    pub hotkey_screenshot: String,
+    // capture
+    /// Game sound and microphone also as their own audio tracks (track 1 stays the mix).
+    pub separate_tracks: bool,
+    /// Record only the game window (Windows Graphics Capture) instead of the whole monitor.
+    pub capture_window: bool,
+    /// Small "clip saved" box on top of the game.
+    pub overlay: bool,
+    /// Save clips by themselves on kills (CS2, League of Legends).
+    pub auto_clips: bool,
+    // sharing and storage
+    /// Discord webhook URL for "send to Discord" (empty = off).
+    pub discord_webhook: String,
+    /// Delete clips older than this many days (0 = never). Favorites are kept.
+    pub cleanup_days: u32,
+    /// Keep the clip folder below this size in GB (0 = no limit). Favorites are kept.
+    pub cleanup_max_gb: u32,
 }
 
 impl Default for Config {
@@ -103,11 +125,29 @@ impl Default for Config {
             monitor_auto: true,
             auto_game: true,
             update_check: true,
+            hotkey_long: "alt+f6".into(), // Alt+F9/F10 belong to the NVIDIA app
+            clip_seconds_long: 120,
+            hotkey_screenshot: "alt+f7".into(),
+            separate_tracks: true,
+            capture_window: true,
+            overlay: true,
+            auto_clips: true,
+            discord_webhook: String::new(),
+            cleanup_days: 0,
+            cleanup_max_gb: 0,
         }
     }
 }
 
 impl Config {
+    /// Buffer length that fits both clip lengths.
+    pub fn fix_buffer(&mut self) {
+        let need = self.clip_seconds.max(self.clip_seconds_long);
+        if self.buffer_seconds < need {
+            self.buffer_seconds = need;
+        }
+    }
+
     pub fn load() -> Self {
         std::fs::read_to_string(config_file())
             .ok()
@@ -141,5 +181,7 @@ impl Config {
             || self.mic_volume != other.mic_volume
             || self.audio_bitrate_kbps != other.audio_bitrate_kbps
             || self.ffmpeg_path != other.ffmpeg_path
+            || self.separate_tracks != other.separate_tracks
+            || self.capture_window != other.capture_window
     }
 }

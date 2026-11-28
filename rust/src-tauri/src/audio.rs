@@ -70,6 +70,7 @@ type Ring = Arc<Mutex<VecDeque<[f32; 2]>>>;
 struct Source {
     ring: Ring,
     volume: f32,
+    is_mic: bool,
     _stream: cpal::Stream,
 }
 
@@ -127,7 +128,7 @@ fn open_source(device: &Device, loopback: bool, volume: f32, label: &str) -> Res
         "audio source {label}: {} ({channels} ch, {rate} Hz)",
         device.name().unwrap_or_default()
     );
-    Ok(Source { ring, volume, _stream: stream })
+    Ok(Source { ring, volume, is_mic: label == "mic", _stream: stream })
 }
 
 fn find_device(name: &str, output: bool) -> Option<Device> {
@@ -148,9 +149,20 @@ pub fn enabled(cfg: &Config) -> bool {
     cfg.game_audio || cfg.mic
 }
 
+/// Extra tracks for game sound and microphone only make sense when both are recorded.
+pub fn separate_tracks(cfg: &Config) -> bool {
+    cfg.separate_tracks && cfg.game_audio && cfg.mic
+}
+
+/// Channels sent to ffmpeg: 2 (mix) or 6 (mix L/R, game L/R, mic L/R).
+pub fn channels(cfg: &Config) -> u32 {
+    if separate_tracks(cfg) { 6 } else { 2 }
+}
+
 pub type Sink = Box<dyn FnMut(&[u8]) -> io::Result<()> + Send>;
 
-/// Captures the configured sources and hands mixed PCM (f32le, 48 kHz, stereo) to a sink.
+/// Captures the configured sources and hands PCM (f32le, 48 kHz) to a sink: the stereo mix,
+/// followed by game and microphone as their own stereo pairs when `separate_tracks` is on.
 pub struct AudioMixer {
     running: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -186,6 +198,7 @@ impl AudioMixer {
                         Err(e) => log::error!("mic: {e}"),
                     }
                 }
+                let separate = separate_tracks(&cfg);
                 let start = Instant::now();
                 let mut produced: u64 = 0;
                 while run.load(Ordering::Relaxed) {
@@ -195,19 +208,27 @@ impl AudioMixer {
                         std::thread::sleep(Duration::from_millis(5));
                         continue;
                     }
-                    let mut mix = vec![[0f32; 2]; n];
+                    let mut game = vec![[0f32; 2]; n];
+                    let mut mic = vec![[0f32; 2]; n];
                     for s in &sources {
+                        let dst = if s.is_mic { &mut mic } else { &mut game };
                         let mut q = s.ring.lock().unwrap();
                         let take = n.min(q.len());
-                        for (m, f) in mix.iter_mut().zip(q.drain(..take)) {
+                        for (m, f) in dst.iter_mut().zip(q.drain(..take)) {
                             m[0] += f[0] * s.volume;
                             m[1] += f[1] * s.volume;
                         }
                     }
-                    let mut bytes = Vec::with_capacity(n * 8);
-                    for f in mix {
-                        for v in f {
-                            bytes.extend_from_slice(&v.clamp(-1.0, 1.0).to_le_bytes());
+                    let mut bytes = Vec::with_capacity(n * if separate { 24 } else { 8 });
+                    let mut put = |v: f32| bytes.extend_from_slice(&v.clamp(-1.0, 1.0).to_le_bytes());
+                    for i in 0..n {
+                        put(game[i][0] + mic[i][0]);
+                        put(game[i][1] + mic[i][1]);
+                        if separate {
+                            put(game[i][0]);
+                            put(game[i][1]);
+                            put(mic[i][0]);
+                            put(mic[i][1]);
                         }
                     }
                     if tx.send((Instant::now(), bytes)).is_err() {

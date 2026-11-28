@@ -6,7 +6,7 @@ Clipping-App für Games unter Windows. ClipTool nimmt im Hintergrund auf, währe
 
 ## Download
 
-**[Neueste Version herunterladen](../../releases/latest)**: `ClipTool-Setup-….exe` aus den Releases starten.
+**[Download-Seite](https://lolfa0506.github.io/ClipTool/)** · **[Neueste Version herunterladen](../../releases/latest)**: `ClipTool-Setup-….exe` aus den Releases starten.
 
 - Windows zeigt vermutlich „Der Computer wurde durch Windows geschützt", weil die App nicht kostenpflichtig signiert ist. Klick auf **Weitere Informationen** und dann auf **Trotzdem ausführen**.
 - Im Installer „Nur für mich installieren" wählen, dann ist kein Admin nötig. FFmpeg ist enthalten. Fehlt WebView2, lädt der Installer es nach.
@@ -20,6 +20,9 @@ Clipping-App für Games unter Windows. ClipTool nimmt im Hintergrund auf, währe
 - **Automatisch:** Aufgenommen wird der Monitor, auf dem das Spiel läuft. Die Bitrate passt sich an Bildrate und Auflösung an. Clips heißen nach dem Spiel, z. B. `VALORANT_2026-11-28_21-40-12.mp4`.
 - **Galerie und Player:** Vorschaubilder, Suche, Filter nach Spiel. Bildgenauer Zuschnitt, Kopieren zum Einfügen in Discord.
 - **Sprachen:** Deutsch und Englisch. **Designs:** Wie Windows, Dunkel, Hell, OLED, Nord.
+- **Automatische Kill-Clips** in CS2 und League of Legends, **Screenshot-Hotkey**, **zweiter Hotkey** für lange Clips.
+- **Exporte:** für Discord unter 10 MB, Hochformat 9:16, GIF, Montage. **An Discord senden** per Webhook.
+- **Favoriten, Tags, Sortierung**, automatisches Aufräumen alter Clips, Hinweis im Spiel beim Speichern.
 
 ## Projekt
 

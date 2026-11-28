@@ -4,11 +4,16 @@
 mod audio;
 mod config;
 mod display;
+mod events;
+mod exports;
 mod games;
 mod hotkey;
 mod i18n;
+mod library;
 mod media;
+mod overlay;
 mod recorder;
+mod share;
 mod updater;
 mod util;
 
@@ -32,7 +37,7 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 struct AppState {
     cfg: Arc<Mutex<Config>>,
     recorder: Arc<Recorder>,
-    hotkey: Mutex<Option<hotkey::HotkeyListener>>,
+    hotkeys: Mutex<Vec<hotkey::HotkeyListener>>,
     hotkey_error: Mutex<Option<String>>,
     status: Mutex<(String, String)>,
     tray_toggle: Mutex<Option<MenuItem<Wry>>>,
@@ -48,6 +53,8 @@ struct AppState {
     update: Mutex<Option<updater::UpdateInfo>>,
     /// An update is being downloaded or installed.
     updating: AtomicBool,
+    /// CS2 game state integration: "ok", "missing" or an error text.
+    cs2_status: Mutex<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -73,6 +80,10 @@ struct AppInfo {
     theme: String,
     update: Option<updater::UpdateInfo>,
     updating: bool,
+    hotkey_long: String,
+    hotkey_screenshot: String,
+    clip_seconds_long: u32,
+    cs2: String,
 }
 
 #[derive(Serialize)]
@@ -85,6 +96,10 @@ struct ClipInfo {
     size: u64,
     thumb: Option<String>,
     duration: Option<f64>,
+    /// "video" or "image" (screenshot)
+    kind: String,
+    favorite: bool,
+    tags: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -190,6 +205,7 @@ fn game_watch(app: AppHandle) {
                     let _ = app.emit("game", g.name.clone());
                 }
                 *st.game.lock().unwrap() = Some(g.clone());
+                *st.recorder.window_override.lock().unwrap() = Some(g.hwnd);
                 let monitor = if cfg.monitor_auto { display::output_for_window(g.hwnd) } else { None };
                 if monitor.is_some() {
                     *st.recorder.monitor_override.lock().unwrap() = monitor;
@@ -200,10 +216,17 @@ fn game_watch(app: AppHandle) {
                     st.auto_started.store(true, Ordering::SeqCst);
                     notify(&app, "ClipTool", &tf("game_started", &[("game", &g.name)]));
                     start_recording(&app);
-                } else if cfg.monitor_auto && st.recorder.running() && !starting && monitor.is_some()
-                    && *st.recorder.current_monitor.lock().unwrap() != monitor
-                {
-                    log::info!("game is on monitor {monitor:?}, restarting recording there");
+                } else if st.recorder.running() && !starting && {
+                    // Record the game window itself, or follow the game to its monitor.
+                    let window_ok = cfg.capture_window && display::window_alive(g.hwnd)
+                        && *st.recorder.window_failed.lock().unwrap() != Some(g.hwnd);
+                    if window_ok {
+                        *st.recorder.current_window.lock().unwrap() != Some(g.hwnd)
+                    } else {
+                        cfg.monitor_auto && monitor.is_some() && *st.recorder.current_monitor.lock().unwrap() != monitor
+                    }
+                } {
+                    log::info!("game window or monitor changed, restarting recording");
                     set_status(&app, "starting", t("status_restarting"));
                     let rec = st.recorder.clone();
                     std::thread::spawn(move || {
@@ -220,6 +243,7 @@ fn game_watch(app: AppHandle) {
                 *st.game.lock().unwrap() = None;
                 *st.recorder.game_name.lock().unwrap() = None;
                 *st.recorder.monitor_override.lock().unwrap() = None;
+                *st.recorder.window_override.lock().unwrap() = None;
                 *st.suppress_pid.lock().unwrap() = None;
                 if st.auto_started.swap(false, Ordering::SeqCst) && st.recorder.running() {
                     notify(&app, "ClipTool", &tf("game_ended", &[("game", &prev.name)]));
@@ -293,7 +317,7 @@ fn update_flow(app: AppHandle) {
             }
             Ok(path) => {
                 notify(&app, t("update_title"), &tf("updating", &[("v", &info.version)]));
-                *st.hotkey.lock().unwrap() = None;
+                st.hotkeys.lock().unwrap().clear();
                 st.recorder.stop();
                 match updater::launch_installer(&path) {
                     Ok(()) => {
@@ -316,12 +340,17 @@ fn update_flow(app: AppHandle) {
 fn update_watch(app: AppHandle) {
     std::thread::sleep(std::time::Duration::from_secs(15));
     let mut last_check: Option<std::time::Instant> = None;
+    let mut last_cleanup: Option<std::time::Instant> = None;
     loop {
         let st = state(&app);
         let cfg = st.cfg.lock().unwrap().clone();
         if cfg.update_check && last_check.map_or(true, |c| c.elapsed() >= std::time::Duration::from_secs(6 * 3600)) {
             last_check = Some(std::time::Instant::now());
             let _ = check_and_store(&app);
+        }
+        if last_cleanup.map_or(true, |c| c.elapsed() >= std::time::Duration::from_secs(6 * 3600)) {
+            last_cleanup = Some(std::time::Instant::now());
+            library::cleanup(&cfg);
         }
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
@@ -339,27 +368,209 @@ fn install_update(app: AppHandle) {
     update_flow(app);
 }
 
+/// Register all hotkeys: clip, long clip, screenshot.
+fn register_hotkey(app: &AppHandle) {
+    let st = state(app);
+    st.hotkeys.lock().unwrap().clear(); // unregister the old ones first
+    let cfg = st.cfg.lock().unwrap().clone();
+    let (a, b, c) = (app.clone(), app.clone(), app.clone());
+    let long = cfg.clip_seconds_long;
+    let list: Vec<(String, Box<dyn Fn() + Send>)> = vec![
+        (cfg.hotkey.clone(), Box::new(move || save_clip_flow(a.clone(), None, None))),
+        (cfg.hotkey_long.clone(), Box::new(move || save_clip_flow(b.clone(), Some(long), None))),
+        (cfg.hotkey_screenshot.clone(), Box::new(move || screenshot_flow(c.clone()))),
+    ];
+    let mut errors = Vec::new();
+    for (combo, callback) in list {
+        if combo.trim().is_empty() {
+            continue;
+        }
+        match hotkey::HotkeyListener::start(&combo, callback) {
+            Ok(l) => st.hotkeys.lock().unwrap().push(l),
+            Err(e) => {
+                log::warn!("{e}");
+                errors.push(e);
+            }
+        }
+    }
+    if errors.is_empty() {
+        *st.hotkey_error.lock().unwrap() = None;
+    } else {
+        let msg = errors.join(" ");
+        *st.hotkey_error.lock().unwrap() = Some(msg.clone());
+        notify(app, t("hotkey_taken_title"), &format!("{msg} {}", t("hotkey_choose")));
+    }
+}
+
+fn game_window(app: &AppHandle) -> Option<isize> {
+    state(app).game.lock().unwrap().as_ref().map(|g| g.hwnd)
+}
+
+fn screenshot_flow(app: AppHandle) {
+    std::thread::spawn(move || {
+        let st = state(&app);
+        let cfg = st.cfg.lock().unwrap().clone();
+        let res = st.recorder.screenshot();
+        if cfg.sound_feedback {
+            util::beep(res.is_ok());
+        }
+        match &res {
+            Ok(p) => {
+                if cfg.overlay {
+                    overlay::show(&app, t("overlay_shot"), game_window(&app));
+                }
+                notify(&app, t("overlay_shot"), &p.file_name().unwrap_or_default().to_string_lossy());
+            }
+            Err(e) => notify(&app, t("save_failed_title"), e),
+        }
+        let _ = app.emit("clip-saved", ClipSaved {
+            path: res.as_ref().ok().map(|p| p.to_string_lossy().into_owned()),
+            error: res.err(),
+        });
+    });
+}
+
+/// Encoder settings for re-encoded exports (vertical, montage, trim).
+fn quality_args(app: &AppHandle) -> Result<Vec<String>, String> {
+    let st = state(app);
+    let quality = st.cfg.lock().unwrap().quality;
+    let (fam, enc) = st.recorder.pick_encoder()?;
+    Ok(media::encode_args(&fam, &enc, quality.saturating_sub(2).max(14)))
+}
+
+fn clip_root(app: &AppHandle) -> PathBuf {
+    PathBuf::from(&state(app).cfg.lock().unwrap().output_dir)
+}
+
+/// Copy of `src` below Discord's limit in a temp folder (or `src` itself if it is small enough).
+fn discord_sized(app: &AppHandle, src: &Path, start: f64, end: f64) -> Result<(PathBuf, bool), String> {
+    let st = state(app);
+    let ffmpeg = st.recorder.ensure_ffmpeg()?;
+    let (fam, _) = st.recorder.pick_encoder()?;
+    let full = start <= 0.05 && media::probe_duration(&ffmpeg, src).map(|d| end >= d - 0.05).unwrap_or(true);
+    if full && src.metadata().map(|m| m.len() <= share::DISCORD_LIMIT).unwrap_or(false) {
+        return Ok((src.to_path_buf(), false));
+    }
+    let dir = std::env::temp_dir().join("ClipTool-Export");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut input = src.to_path_buf();
+    if !full {
+        let cut = dir.join("cut.mp4");
+        media::export_trim(&ffmpeg, src, &cut, start, end, &quality_args(app)?)?;
+        input = cut;
+    }
+    let out = dir.join(src.file_name().unwrap_or_default());
+    exports::discord(&ffmpeg, &fam, &input, &out, share::DISCORD_LIMIT)?;
+    if !full {
+        let _ = std::fs::remove_file(&input);
+    }
+    Ok((out, true))
+}
+
+#[tauri::command]
+async fn export_clip(app: AppHandle, path: String, kind: String, start: f64, end: f64, x: f64) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let src = PathBuf::from(&path);
+        let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
+        let dst = match kind.as_str() {
+            "discord" => {
+                let (tmp, is_copy) = discord_sized(&app, &src, start, end)?;
+                let dst = exports::sibling(&src, "discord", "mp4");
+                if is_copy {
+                    std::fs::rename(&tmp, &dst).or_else(|_| std::fs::copy(&tmp, &dst).map(|_| ()))
+                        .map_err(|e| e.to_string())?;
+                    let _ = std::fs::remove_file(&tmp);
+                } else {
+                    std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+                }
+                dst
+            }
+            "vertical" => {
+                let dst = exports::sibling(&src, t("vertical_suffix"), "mp4");
+                exports::vertical(&ffmpeg, &quality_args(&app)?, &src, &dst, start, end, x)?;
+                dst
+            }
+            "gif" => {
+                let dst = exports::sibling(&src, "gif", "gif");
+                exports::gif(&ffmpeg, &src, &dst, start, end)?;
+                dst
+            }
+            other => return Err(format!("unknown export {other}")),
+        };
+        log::info!("export {kind}: {}", dst.display());
+        Ok(dst.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn make_montage(app: AppHandle, paths: Vec<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
+        let clips: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
+        let dst = clip_root(&app).join(format!("Montage_{stamp}.mp4"));
+        exports::montage(&ffmpeg, &quality_args(&app)?, &clips, &dst)?;
+        log::info!("montage of {} clips: {}", clips.len(), dst.display());
+        Ok(dst.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn share_discord(app: AppHandle, path: String, start: f64, end: f64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let webhook = state(&app).cfg.lock().unwrap().discord_webhook.clone();
+        if webhook.trim().is_empty() {
+            return Err(t("webhook_missing").to_string());
+        }
+        if !share::valid_webhook(&webhook) {
+            return Err(t("webhook_invalid").to_string());
+        }
+        let src = PathBuf::from(&path);
+        let (file, is_copy) = discord_sized(&app, &src, start, end)?;
+        let mtime = src.metadata().ok().and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let (game, _, title) = describe(&src, mtime);
+        let text = if game.is_empty() { title } else { format!("{title} – ClipTool") };
+        let res = share::send_file(&webhook, &file, &text);
+        if is_copy {
+            let _ = std::fs::remove_file(&file);
+        }
+        res?;
+        log::info!("sent to Discord: {}", src.display());
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn set_favorite(app: AppHandle, path: String, on: bool) {
+    library::set_favorite(&library::key(&clip_root(&app), Path::new(&path)), on);
+}
+
+#[tauri::command]
+fn set_tags(app: AppHandle, path: String, tags: Vec<String>) {
+    library::set_tags(&library::key(&clip_root(&app), Path::new(&path)), tags);
+}
+
+#[tauri::command]
+async fn cleanup_now(app: AppHandle) -> (usize, u64) {
+    let cfg = state(&app).cfg.lock().unwrap().clone();
+    tauri::async_runtime::spawn_blocking(move || library::cleanup(&cfg)).await.unwrap_or((0, 0))
+}
+
+#[tauri::command]
+fn take_screenshot(app: AppHandle) {
+    screenshot_flow(app);
+}
+
 #[tauri::command]
 fn list_monitors() -> Vec<display::Output> {
     display::outputs()
-}
-
-fn register_hotkey(app: &AppHandle) {
-    let st = state(app);
-    *st.hotkey.lock().unwrap() = None; // unregister the old one first
-    let combo = st.cfg.lock().unwrap().hotkey.clone();
-    let handle = app.clone();
-    match hotkey::HotkeyListener::start(&combo, move || save_clip_flow(handle.clone())) {
-        Ok(l) => {
-            *st.hotkey.lock().unwrap() = Some(l);
-            *st.hotkey_error.lock().unwrap() = None;
-        }
-        Err(e) => {
-            log::warn!("{e}");
-            *st.hotkey_error.lock().unwrap() = Some(e.clone());
-            notify(app, t("hotkey_taken_title"), &format!("{e} {}", t("hotkey_choose")));
-        }
-    }
 }
 
 fn start_recording(app: &AppHandle) {
@@ -383,7 +594,7 @@ fn toggle_recording_flow(app: &AppHandle) {
     }
 }
 
-fn save_clip_flow(app: AppHandle) {
+fn save_clip_flow(app: AppHandle, seconds: Option<u32>, label: Option<String>) {
     let (running, sound) = {
         let st = state(&app);
         let s = st.cfg.lock().unwrap().sound_feedback;
@@ -398,7 +609,15 @@ fn save_clip_flow(app: AppHandle) {
     }
     let _ = app.emit("saving", true);
     std::thread::spawn(move || {
-        let res = state(&app).recorder.save_clip();
+        let res = state(&app).recorder.save_clip(seconds, label.as_deref());
+        let cfg = state(&app).cfg.lock().unwrap().clone();
+        if res.is_ok() && cfg.overlay {
+            let text = match &label {
+                Some(l) => tf("overlay_auto", &[("l", l)]),
+                None => tf("overlay_saved", &[("s", &seconds.unwrap_or(cfg.clip_seconds).to_string())]),
+            };
+            overlay::show(&app, &text, game_window(&app));
+        }
         if sound {
             util::beep(res.is_ok());
         }
@@ -478,6 +697,7 @@ fn get_info(app: AppHandle) -> AppInfo {
     let hotkey_error = st.hotkey_error.lock().unwrap().clone();
     let game = st.game.lock().unwrap().as_ref().map(|g| g.name.clone());
     let update = st.update.lock().unwrap().clone();
+    let cs2 = st.cs2_status.lock().unwrap().clone();
     AppInfo {
         state: s,
         message: m,
@@ -494,6 +714,10 @@ fn get_info(app: AppHandle) -> AppInfo {
         theme: cfg.theme,
         update,
         updating: st.updating.load(Ordering::SeqCst),
+        hotkey_long: cfg.hotkey_long,
+        hotkey_screenshot: cfg.hotkey_screenshot,
+        clip_seconds_long: cfg.clip_seconds_long,
+        cs2,
     }
 }
 
@@ -522,10 +746,15 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     let st = state(&app);
     let old = st.cfg.lock().unwrap().clone();
     let mut new = cfg;
-    if new.clip_seconds > new.buffer_seconds {
-        new.buffer_seconds = new.clip_seconds;
+    new.fix_buffer();
+    let keys: Vec<&String> = [&new.hotkey, &new.hotkey_long, &new.hotkey_screenshot].into_iter()
+        .filter(|k| !k.trim().is_empty()).collect();
+    for k in &keys {
+        hotkey::parse(k)?;
     }
-    hotkey::parse(&new.hotkey)?;
+    if (1..keys.len()).any(|i| keys[..i].contains(&keys[i])) {
+        return Err(t("hotkey_duplicate").into());
+    }
     new.save().map_err(|e| e.to_string())?;
     *st.cfg.lock().unwrap() = new.clone();
     if new.theme != old.theme {
@@ -540,7 +769,11 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     if let Err(e) = set_autostart(autostart) {
         log::error!("autostart: {e}");
     }
-    if new.hotkey != old.hotkey || st.hotkey_error.lock().unwrap().is_some() {
+    if new.auto_clips && !old.auto_clips {
+        *st.cs2_status.lock().unwrap() = events::install_cs2();
+    }
+    if new.hotkey != old.hotkey || new.hotkey_long != old.hotkey_long || new.hotkey_screenshot != old.hotkey_screenshot
+        || new.clip_seconds_long != old.clip_seconds_long || st.hotkey_error.lock().unwrap().is_some() {
         register_hotkey(&app);
     }
     if new.output_dir != old.output_dir {
@@ -565,13 +798,13 @@ fn toggle_recording(app: AppHandle) {
 
 #[tauri::command]
 fn save_clip(app: AppHandle) {
-    save_clip_flow(app);
+    save_clip_flow(app, None, None);
 }
 
 #[tauri::command]
 fn hotkey_capture(app: AppHandle, active: bool) {
     if active {
-        *state(&app).hotkey.lock().unwrap() = None; // otherwise the hotkey fires instead of reaching the page
+        state(&app).hotkeys.lock().unwrap().clear(); // otherwise the hotkey fires instead of reaching the page
     } else {
         register_hotkey(&app);
     }
@@ -579,32 +812,30 @@ fn hotkey_capture(app: AppHandle, active: bool) {
 
 #[tauri::command]
 fn list_clips(app: AppHandle) -> Vec<ClipInfo> {
-    let dir = PathBuf::from(&state(&app).cfg.lock().unwrap().output_dir);
-    let _ = std::fs::create_dir_all(&dir);
-    let mut clips: Vec<ClipInfo> = std::fs::read_dir(&dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| e.path().extension().map(|x| x.eq_ignore_ascii_case("mp4")).unwrap_or(false))
-                .filter_map(|e| {
-                    let p = e.path();
-                    let m = e.metadata().ok()?;
-                    let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
-                    let (game, date, title) = describe(&p, mtime);
-                    let (thumb, duration) = cached_meta(&p);
-                    Some(ClipInfo {
-                        path: p.to_string_lossy().into_owned(),
-                        file: p.file_name()?.to_string_lossy().into_owned(),
-                        title,
-                        game,
-                        date,
-                        size: m.len(),
-                        thumb: thumb.map(|t| t.to_string_lossy().into_owned()),
-                        duration,
-                    })
-                })
-                .collect()
+    let root = clip_root(&app);
+    let _ = std::fs::create_dir_all(&root);
+    let mut clips: Vec<ClipInfo> = library::files(&root)
+        .into_iter()
+        .filter_map(|(p, size, mtime)| {
+            let image = p.extension().map(|x| x.eq_ignore_ascii_case("png")).unwrap_or(false);
+            let (game, date, title) = describe(&p, mtime);
+            let (thumb, duration) = if image { (Some(p.clone()), None) } else { cached_meta(&p) };
+            let k = library::key(&root, &p);
+            Some(ClipInfo {
+                path: p.to_string_lossy().into_owned(),
+                file: p.file_name()?.to_string_lossy().into_owned(),
+                title,
+                game,
+                date,
+                size,
+                thumb: thumb.map(|t| t.to_string_lossy().into_owned()),
+                duration,
+                kind: if image { "image" } else { "video" }.into(),
+                favorite: library::is_favorite(&k),
+                tags: library::tags(&k),
+            })
         })
-        .unwrap_or_default();
+        .collect();
     clips.sort_by(|a, b| b.date.cmp(&a.date));
     clips
 }
@@ -645,6 +876,7 @@ fn clip_action(app: AppHandle, action: String, path: String) -> Result<(), Strin
             if !util::move_to_recycle_bin(&p) {
                 return Err(t("delete_failed").into());
             }
+            library::removed(&library::key(&clip_root(&app), &p));
         }
         "folder" => {
             let d = PathBuf::from(&state(&app).cfg.lock().unwrap().output_dir);
@@ -658,13 +890,14 @@ fn clip_action(app: AppHandle, action: String, path: String) -> Result<(), Strin
 }
 
 #[tauri::command]
-fn rename_clip(path: String, name: String) -> Result<String, String> {
+fn rename_clip(app: AppHandle, path: String, name: String) -> Result<String, String> {
     let p = PathBuf::from(&path);
     let name = util::safe_filename(&name);
     if name.is_empty() {
         return Err(t("invalid_name").into());
     }
-    let target = p.with_file_name(format!("{name}.mp4"));
+    let ext = p.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "mp4".into());
+    let target = p.with_file_name(format!("{name}.{ext}"));
     if target == p {
         return Ok(path);
     }
@@ -672,6 +905,8 @@ fn rename_clip(path: String, name: String) -> Result<String, String> {
         return Err(t("name_exists").into());
     }
     std::fs::rename(&p, &target).map_err(|e| e.to_string())?;
+    let root = clip_root(&app);
+    library::renamed(&library::key(&root, &p), &library::key(&root, &target));
     Ok(target.to_string_lossy().into_owned())
 }
 
@@ -717,7 +952,7 @@ fn quit_app(app: AppHandle) {
 
 fn quit(app: &AppHandle) {
     let st = state(app);
-    *st.hotkey.lock().unwrap() = None;
+    st.hotkeys.lock().unwrap().clear();
     st.recorder.stop();
     app.exit(0);
 }
@@ -757,7 +992,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, ev| match ev.id().as_ref() {
             "open" => show_window(app),
-            "save" => save_clip_flow(app.clone()),
+            "save" => save_clip_flow(app.clone(), None, None),
             "toggle" => toggle_recording_flow(app),
             "folder" => {
                 let _ = clip_action(app.clone(), "folder".into(), String::new());
@@ -789,7 +1024,7 @@ fn main() {
             app.manage(AppState {
                 cfg: cfg.clone(),
                 recorder,
-                hotkey: Mutex::new(None),
+                hotkeys: Mutex::new(Vec::new()),
                 hotkey_error: Mutex::new(None),
                 status: Mutex::new(("stopped".into(), t("status_off").into())),
                 tray_toggle: Mutex::new(None),
@@ -799,6 +1034,7 @@ fn main() {
                 auto_started: AtomicBool::new(false),
                 update: Mutex::new(None),
                 updating: AtomicBool::new(false),
+                cs2_status: Mutex::new(String::new()),
                 tray_hint_shown: AtomicBool::new(false),
             });
             // Main window from tauri.conf.json. CLIPTOOL_DEVTOOLS_PORT opens a local
@@ -813,8 +1049,27 @@ fn main() {
                 }
             }
             tauri::WebviewWindowBuilder::from_config(&handle, &win)?.build()?;
+            let browser_args = win.additional_browser_args.clone();
             build_tray(&handle)?;
+            if let Err(e) = overlay::create(&handle, browser_args) {
+                log::warn!("overlay: {e}");
+            }
             register_hotkey(&handle);
+            if cfg.lock().unwrap().auto_clips {
+                *state(&handle).cs2_status.lock().unwrap() = events::install_cs2();
+            }
+            let (hs, ha) = (handle.clone(), handle.clone());
+            events::start(
+                Arc::new(move |label: String, span: u32| {
+                    let secs = state(&hs).cfg.lock().unwrap().clip_seconds + span;
+                    save_clip_flow(hs.clone(), Some(secs), Some(label));
+                }),
+                Arc::new(move || {
+                    let st = state(&ha);
+                    let on = st.cfg.lock().unwrap().auto_clips;
+                    on && st.recorder.running()
+                }),
+            );
             let watcher = handle.clone();
             std::thread::spawn(move || game_watch(watcher));
             let updates = handle.clone();
@@ -850,7 +1105,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_info, get_config, get_encoder, list_devices, get_autostart, apply_settings, toggle_recording,
             save_clip, hotkey_capture, list_clips, clip_meta, clip_action, rename_clip, trim_clip,
-            preview_monitor, quit_app, list_monitors, check_update, install_update
+            preview_monitor, quit_app, list_monitors, check_update, install_update, export_clip, make_montage,
+            share_discord, set_favorite, set_tags, cleanup_now, take_screenshot
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClipTool");

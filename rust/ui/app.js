@@ -5,7 +5,8 @@ const fileUrl = (p) => T.core.convertFileSrc(p);
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 
-const state = { info: null, cfg: null, clips: [], view: "clips", current: null, selected: null, saving: false, lang: "de" };
+const state = { info: null, cfg: null, clips: [], view: "clips", current: null, selected: null, saving: false, lang: "de",
+  checked: new Set(), favOnly: false, sort: "new" };
 
 // ---------------------------------------------------------------- language
 // Texts of the interface. The Rust side (tray, notifications, errors) has its own table in i18n.rs.
@@ -118,6 +119,51 @@ const STR = {
   },
 };
 
+
+// Texts added in 2.3.
+Object.assign(STR.de, {
+  screenshot: "Screenshot", view: "Ansehen", favorite: "Favorit", only_favs: "Nur Favoriten",
+  fav_add: "Zu Favoriten", fav_remove: "Aus Favoriten entfernen",
+  edit_tags: "Tags bearbeiten", tags_hint: "Mit Komma trennen, z. B. Ace, Ranked",
+  sort_new: "Neueste zuerst", sort_old: "Älteste zuerst", sort_size: "Größte zuerst", sort_length: "Längste zuerst", sort_game: "Nach Spiel",
+  selected: "{n} ausgewählt", make_montage: "Montage erstellen", montage_busy: "Montage wird erstellt …", montage_done: "Montage gespeichert",
+  delete_many: "{n} Dateien in den Papierkorb verschieben?",
+  export_menu: "Exportieren", exp_discord: "Für Discord (unter 10 MB)", exp_vertical: "Hochformat 9:16 (TikTok, Shorts)",
+  exp_gif: "GIF (max. 15 s)", exp_send: "An Discord senden", exporting: "Exportiere …", discord_ready: "Kopiert – in Discord mit Strg+V einfügen",
+  sending: "Sende an Discord …", sent: "An Discord gesendet", crop_hint: "Ausschnitt mit der Maus verschieben", crop_save: "Hochformat speichern",
+  g_auto: "Automatische Clips", s_autoclips: "Kills automatisch clippen", h_autoclips: "CS2 und League of Legends: Kill, Multikill, Ace",
+  cs2_ok: "CS2 eingerichtet – aktiv ab dem nächsten CS2-Start", cs2_missing: "CS2 nicht gefunden", cs2_error: "CS2: {e}",
+  g_share: "Teilen", s_webhook: "Discord-Webhook", h_webhook: "Server-Einstellungen → Integrationen → Webhooks → URL kopieren",
+  g_storage: "Speicher", s_cleanup_days: "Alte Clips löschen", s_cleanup_gb: "Ordner höchstens", h_cleanup: "Favoriten werden nie gelöscht, alles landet im Papierkorb",
+  never: "Nie", after_days: "nach {n} Tagen", unlimited: "Unbegrenzt", cleanup_now: "Jetzt aufräumen", cleanup_done: "{n} Dateien entfernt ({size})",
+  s_hotkey_long: "Langer Clip", h_hotkey_long: "Zweiter Hotkey für längere Clips", s_long_len: "Länge langer Clip",
+  s_hotkey_shot: "Screenshot", h_hotkey_shot: "Bild vom Spiel in Clips\\Screenshots",
+  s_window: "Nur das Spielfenster aufnehmen", h_window: "Benachrichtigungen und andere Fenster bleiben draußen",
+  s_tracks: "Getrennte Tonspuren", h_tracks: "Spiel und Mikrofon zusätzlich einzeln, zum Nachbearbeiten",
+  s_overlay: "Hinweis im Spiel", h_overlay: "Kleine Meldung oben rechts, wenn ein Clip gespeichert wurde",
+});
+Object.assign(STR.en, {
+  screenshot: "Screenshot", view: "View", favorite: "Favorite", only_favs: "Favorites only",
+  fav_add: "Add to favorites", fav_remove: "Remove from favorites",
+  edit_tags: "Edit tags", tags_hint: "Separate with commas, e.g. Ace, Ranked",
+  sort_new: "Newest first", sort_old: "Oldest first", sort_size: "Largest first", sort_length: "Longest first", sort_game: "By game",
+  selected: "{n} selected", make_montage: "Create montage", montage_busy: "Creating montage …", montage_done: "Montage saved",
+  delete_many: "Move {n} files to the recycle bin?",
+  export_menu: "Export", exp_discord: "For Discord (below 10 MB)", exp_vertical: "Vertical 9:16 (TikTok, Shorts)",
+  exp_gif: "GIF (max. 15 s)", exp_send: "Send to Discord", exporting: "Exporting …", discord_ready: "Copied – paste into Discord with Ctrl+V",
+  sending: "Sending to Discord …", sent: "Sent to Discord", crop_hint: "Drag the frame to choose the cut-out", crop_save: "Save vertical",
+  g_auto: "Automatic clips", s_autoclips: "Clip kills automatically", h_autoclips: "CS2 and League of Legends: kill, multikill, ace",
+  cs2_ok: "CS2 set up – active from the next CS2 start", cs2_missing: "CS2 not found", cs2_error: "CS2: {e}",
+  g_share: "Sharing", s_webhook: "Discord webhook", h_webhook: "Server settings → Integrations → Webhooks → Copy URL",
+  g_storage: "Storage", s_cleanup_days: "Delete old clips", s_cleanup_gb: "Folder at most", h_cleanup: "Favorites are never deleted; everything goes to the recycle bin",
+  never: "Never", after_days: "after {n} days", unlimited: "Unlimited", cleanup_now: "Clean up now", cleanup_done: "{n} files removed ({size})",
+  s_hotkey_long: "Long clip", h_hotkey_long: "Second hotkey for longer clips", s_long_len: "Long clip length",
+  s_hotkey_shot: "Screenshot", h_hotkey_shot: "Picture of the game in Clips\\Screenshots",
+  s_window: "Record only the game window", h_window: "Notifications and other windows stay out",
+  s_tracks: "Separate audio tracks", h_tracks: "Game and microphone also on their own, for editing",
+  s_overlay: "In-game notice", h_overlay: "Small message top right when a clip was saved",
+});
+
 /** Text for `key` in the current language, `{name}` placeholders filled from `vars`. */
 function t(key, vars = {}) {
   let s = (STR[state.lang] || STR.de)[key] ?? STR.de[key] ?? key;
@@ -172,12 +218,12 @@ function autoBitrate(fps, w, h) {
 }
 
 let toastTimer;
-function toast(text) {
+function toast(text, sticky = false) {
   const el = $("#toast");
   el.textContent = text;
   el.classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
+  if (!sticky) toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
 }
 
 function modal({ title, body = "", input = null, ok = t("ok"), cancel = t("cancel") }) {
@@ -222,7 +268,8 @@ async function run(cmd, args) {
 
 // -------------------------------------------------------------- navigation
 function go(view) {
-  if (view !== "player") releaseVideo();
+  if (view !== "player") { releaseVideo(); exitCrop(); }
+  stopHover();
   state.view = view;
   $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${view}`));
   $$(".nav").forEach((n) => n.classList.toggle("active", n.dataset.view === (view === "player" ? "clips" : view)));
@@ -387,18 +434,86 @@ function pumpMeta() {
 
 function clipCard(c) {
   const el = document.createElement("div");
-  el.className = "clip" + (state.selected === c.path ? " selected" : "");
+  const image = c.kind === "image";
+  el.className = "clip" + (state.selected === c.path ? " selected" : "") + (state.checked.has(c.path) ? " checked" : "");
   el.dataset.path = c.path;
   el.title = c.file;
   el.innerHTML = `
     <div class="thumb" ${c.thumb ? `style="background-image:url('${fileUrl(c.thumb)}')"` : ""}>
       ${c.duration ? `<span class="dur">${fmtTime(c.duration)}</span>` : ""}
+      ${image ? `<span class="badge">${esc(t("screenshot"))}</span>` : ""}
     </div>
+    <button class="fav${c.favorite ? " on" : ""}" title="${esc(t("favorite"))}"><i>${c.favorite ? "&#xE735;" : "&#xE734;"}</i></button>
+    <span class="check"><i>&#xE73E;</i></span>
     <div class="title">${esc(clipTitle(c))}</div>
-    <div class="sub">${niceDate(c.date)} · ${fmtSize(c.size)}</div>`;
-  el.onclick = () => openClip(c.path);
+    <div class="sub">${niceDate(c.date)} · ${fmtSize(c.size)}</div>
+    ${c.tags && c.tags.length ? `<div class="tags">${c.tags.map((x) => `<span class="tag">${esc(x)}</span>`).join("")}</div>` : ""}`;
+  el.onclick = (e) => {
+    if (e.target.closest(".fav")) return toggleFavorite(c);
+    if (e.ctrlKey || e.shiftKey || state.checked.size) return toggleCheck(c);
+    openItem(c);
+  };
   el.oncontextmenu = (e) => { e.preventDefault(); select(c.path); clipMenu(e.clientX, e.clientY, c.path); };
+  if (!image) {
+    // Hover preview: the clip plays muted in its tile.
+    let timer;
+    el.onmouseenter = () => {
+      timer = setTimeout(() => {
+        const th = el.querySelector(".thumb");
+        if (th.querySelector("video")) return;
+        const v = document.createElement("video");
+        v.muted = true; v.loop = true; v.playsInline = true;
+        v.src = fileUrl(c.path);
+        th.append(v);
+        v.play().catch(() => {});
+      }, 350);
+    };
+    el.onmouseleave = () => { clearTimeout(timer); stopHover(el); };
+  }
   return el;
+}
+
+/** Stop hover previews (they keep the file open, which blocks rename and delete). */
+function stopHover(root = document) {
+  root.querySelectorAll(".thumb video").forEach((v) => { v.pause(); v.removeAttribute("src"); v.load(); v.remove(); });
+}
+
+const findClip = (path) => state.clips.find((c) => c.path === path) || { path, favorite: false, tags: [], kind: "video" };
+
+async function toggleFavorite(c) {
+  c.favorite = !c.favorite;
+  await invoke("set_favorite", { path: c.path, on: c.favorite });
+  renderGrid();
+  if (state.view === "player" && state.current === c.path) markFavButton();
+}
+
+function toggleCheck(c) {
+  if (state.checked.has(c.path)) state.checked.delete(c.path); else state.checked.add(c.path);
+  const el = document.querySelector(`.clip[data-path="${CSS.escape(c.path)}"]`);
+  if (el) el.classList.toggle("checked", state.checked.has(c.path));
+  renderSelectBar();
+}
+
+function renderSelectBar() {
+  const n = state.checked.size;
+  $("#select-bar").classList.toggle("hidden", n === 0);
+  $("#select-count").textContent = t("selected", { n });
+  const videos = [...state.checked].filter((p) => findClip(p).kind !== "image").length;
+  $("#sel-montage").disabled = videos < 2;
+}
+
+function openItem(c) {
+  if (c.kind === "image") return viewImage(c);
+  openClip(c.path);
+}
+
+function viewImage(c) {
+  const box = document.createElement("div");
+  box.className = "viewer";
+  const img = document.createElement("img");
+  img.src = fileUrl(c.path);
+  box.append(img);
+  modal({ title: clipTitle(c), body: box, ok: t("close"), cancel: null });
 }
 
 function select(path) {
@@ -407,7 +522,10 @@ function select(path) {
 }
 
 async function loadClips() {
+  stopHover();
   state.clips = await invoke("list_clips");
+  const exists = new Set(state.clips.map((c) => c.path));
+  [...state.checked].forEach((p) => exists.has(p) || state.checked.delete(p));
   const games = {};
   state.clips.forEach((c) => (games[c.game] = (games[c.game] || 0) + 1));
   const gf = $("#game-filter"), chosen = gf.value;
@@ -416,54 +534,117 @@ async function loadClips() {
     Object.keys(games).sort((a, b) => gameName(a).localeCompare(gameName(b)))
       .map((g) => `<option value="${esc(g)}">${esc(gameName(g))} (${games[g]})</option>`).join("");
   gf.value = chosen in games ? chosen : "*";
+  $("#sort").innerHTML = ["new", "old", "size", "length", "game"].map((k) => `<option value="${k}">${esc(t("sort_" + k))}</option>`).join("");
+  $("#sort").value = state.sort;
   const total = state.clips.reduce((s, c) => s + c.size, 0), n = state.clips.length;
   $("#clips-count").textContent = n ? t(n === 1 ? "clips_count_one" : "clips_count", { n, size: fmtSize(total) }) : "";
   $("#clips-count").title = state.info ? state.info.output_dir : "";
   renderGrid();
-  state.clips.filter((c) => !c.thumb || !c.duration).forEach(queueMeta);
+  renderSelectBar();
+  state.clips.filter((c) => c.kind !== "image" && (!c.thumb || !c.duration)).forEach(queueMeta);
 }
 
 function renderGrid() {
+  stopHover();
   const q = $("#search").value.trim().toLowerCase(), game = $("#game-filter").value;
-  const shown = state.clips.filter((c) => (!q || `${clipTitle(c)} ${c.file}`.toLowerCase().includes(q)) && (game === "*" || c.game === game));
+  const sorters = {
+    new: (a, b) => b.date - a.date,
+    old: (a, b) => a.date - b.date,
+    size: (a, b) => b.size - a.size,
+    length: (a, b) => (b.duration || 0) - (a.duration || 0),
+    game: (a, b) => gameName(a.game).localeCompare(gameName(b.game)) || b.date - a.date,
+  };
+  const shown = state.clips
+    .filter((c) => (!q || `${clipTitle(c)} ${c.file} ${(c.tags || []).join(" ")}`.toLowerCase().includes(q))
+      && (game === "*" || c.game === game) && (!state.favOnly || c.favorite))
+    .sort(sorters[state.sort] || sorters.new);
   const grid = $("#grid");
   grid.replaceChildren(...shown.map(clipCard));
-  $("#empty").classList.toggle("hidden", state.clips.length > 0);
-  grid.classList.toggle("hidden", state.clips.length === 0);
-  $(".page-head .search").classList.toggle("hidden", state.clips.length === 0);
-  $("#game-filter").classList.toggle("hidden", state.clips.length === 0);
+  $("#fav-filter").classList.toggle("on", state.favOnly);
+  $("#fav-filter i").innerHTML = state.favOnly ? "&#xE735;" : "&#xE734;";
+  const none = state.clips.length === 0;
+  $("#empty").classList.toggle("hidden", !none);
+  grid.classList.toggle("hidden", none);
+  for (const id of [".page-head .search", "#game-filter", "#sort", "#fav-filter"]) $(id).classList.toggle("hidden", none);
 }
 $("#search").oninput = renderGrid;
 $("#game-filter").onchange = renderGrid;
+$("#sort").onchange = (e) => { state.sort = e.target.value; renderGrid(); };
+$("#fav-filter").onclick = () => { state.favOnly = !state.favOnly; renderGrid(); };
+$("#sel-clear").onclick = () => { state.checked.clear(); renderGrid(); renderSelectBar(); };
+$("#sel-delete").onclick = async () => {
+  const paths = [...state.checked];
+  if (!(await modal({ title: t("p_delete"), body: t("delete_many", { n: paths.length }), ok: t("delete_ok") }))) return;
+  stopHover();
+  for (const path of paths) await invoke("clip_action", { action: "delete", path }).catch(() => {});
+  state.checked.clear();
+  loadClips();
+};
+$("#sel-montage").onclick = async () => {
+  const paths = state.clips.filter((c) => state.checked.has(c.path) && c.kind !== "image")
+    .sort((a, b) => a.date - b.date).map((c) => c.path); // oldest first = story order
+  toast(t("montage_busy"), true);
+  $("#select-bar").classList.add("busy");
+  try {
+    const out = await run("make_montage", { paths });
+    state.checked.clear();
+    toast(t("montage_done"));
+    await loadClips();
+    openClip(out);
+  } catch { $("#toast").classList.add("hidden"); }
+  $("#select-bar").classList.remove("busy");
+};
 $("#open-folder").onclick = () => invoke("clip_action", { action: "folder", path: "" });
 
-function clipMenu(x, y, path) {
+function clipMenu(x, y, path, items = null) {
+  const c = findClip(path), video = c.kind !== "image";
+  const webhook = state.cfg && state.cfg.discord_webhook;
+  const list = items || [
+    ["open", "&#xE768;", video ? t("menu_play") : t("view")],
+    ["favorite", c.favorite ? "&#xE735;" : "&#xE734;", c.favorite ? t("fav_remove") : t("fav_add")],
+    ["tags", "&#xE8EC;", t("edit_tags")],
+    ["copy", "&#xE8C8;", t("menu_copy")],
+    ...(video ? [["discord", "&#xE724;", t("exp_discord")]] : []),
+    ...(video && webhook ? [["send", "&#xE725;", t("exp_send")]] : []),
+    ["reveal", "&#xE838;", t("menu_reveal")],
+    ["rename", "&#xE8AC;", t("p_rename")],
+    "-",
+    ["delete", "&#xE74D;", t("p_delete"), "danger"],
+  ];
   const m = $("#menu");
-  m.innerHTML = `
-    <button data-a="open"><i>&#xE768;</i>${esc(t("menu_play"))}</button>
-    <button data-a="copy"><i>&#xE8C8;</i>${esc(t("menu_copy"))}</button>
-    <button data-a="reveal"><i>&#xE838;</i>${esc(t("menu_reveal"))}</button>
-    <button data-a="rename"><i>&#xE8AC;</i>${esc(t("p_rename"))}</button><hr>
-    <button data-a="delete" class="danger"><i>&#xE74D;</i>${esc(t("p_delete"))}</button>`;
+  m.innerHTML = list.map((it) => it === "-" ? "<hr>"
+    : `<button data-a="${it[0]}" class="${it[3] || ""}"><i>${it[1]}</i>${esc(it[2])}</button>`).join("");
   m.classList.remove("hidden");
   m.style.left = `${Math.min(x, innerWidth - m.offsetWidth - 8)}px`;
   m.style.top = `${Math.min(y, innerHeight - m.offsetHeight - 8)}px`;
   m.onclick = (e) => {
     const a = e.target.closest("button")?.dataset.a;
     m.classList.add("hidden");
-    if (a === "open") openClip(path); else if (a) clipAction(a, path);
+    if (a === "open") openItem(c); else if (a) clipAction(a, path);
   };
 }
 document.addEventListener("click", (e) => { if (!e.target.closest("#menu")) $("#menu").classList.add("hidden"); });
 document.addEventListener("contextmenu", (e) => { if (!e.target.closest(".clip")) e.preventDefault(); });
 
 async function clipAction(act, path) {
+  stopHover();
   const name = path.split("\\").pop();
+  const c = findClip(path);
+  const inPlayer = state.view === "player" && state.current === path;
+  if (act === "favorite") return toggleFavorite(c);
+  if (act === "tags") {
+    const v = await modal({ title: t("edit_tags"), body: t("tags_hint"), input: (c.tags || []).join(", ") });
+    if (v === null) return;
+    c.tags = v.split(",").map((x) => x.trim()).filter(Boolean);
+    await invoke("set_tags", { path, tags: c.tags });
+    return renderGrid();
+  }
+  if (act === "discord" || act === "vertical" || act === "gif") return exportClip(path, act);
+  if (act === "send") return shareDiscord(path);
   if (act === "rename") {
-    const stem = name.replace(/\.mp4$/i, "");
+    const stem = name.replace(/\.(mp4|png)$/i, "");
     const v = await modal({ title: t("p_rename"), body: t("rename_body"), input: stem, ok: t("p_rename") });
     if (!v || v === stem) return;
-    const inPlayer = state.view === "player";
     if (inPlayer) releaseVideo();
     try {
       const np = await run("rename_clip", { path, name: v });
@@ -474,7 +655,6 @@ async function clipAction(act, path) {
   if (act === "delete") {
     const ok = await modal({ title: t("p_delete"), body: t("delete_body", { f: name }), ok: t("delete_ok") });
     if (!ok) return;
-    const inPlayer = state.view === "player";
     if (inPlayer) releaseVideo();
     try { await run("clip_action", { action: "delete", path }); } catch { return; }
     if (inPlayer) go("clips"); else loadClips();
@@ -483,12 +663,50 @@ async function clipAction(act, path) {
   await run("clip_action", { action: act, path });
 }
 
+/** Range for exports: the trim selection in the player, else the whole clip. */
+function exportRange(path) {
+  if (state.view === "player" && state.current === path && tl.dur) return trimmed() ? [tl.a, tl.b] : [0, tl.dur];
+  return [0, 1e9];
+}
+
+async function exportClip(path, kind, x = 0.5) {
+  const [start, end] = exportRange(path);
+  toast(t("exporting"), true);
+  try {
+    const out = await run("export_clip", { path, kind, start, end, x });
+    const file = out.split("\\").pop();
+    if (kind === "discord") {
+      await invoke("clip_action", { action: "copy", path: out });
+      toast(t("discord_ready"));
+    } else if (kind === "gif") {
+      invoke("clip_action", { action: "reveal", path: out });
+      toast(t("exported", { f: file }));
+    } else {
+      toast(t("exported", { f: file }));
+      await loadClips();
+      openClip(out);
+      return;
+    }
+    loadClips();
+  } catch { $("#toast").classList.add("hidden"); }
+}
+
+async function shareDiscord(path) {
+  const [start, end] = exportRange(path);
+  toast(t("sending"), true);
+  try {
+    await run("share_discord", { path, start, end });
+    toast(t("sent"));
+  } catch { $("#toast").classList.add("hidden"); }
+}
+
 // ----------------------------------------------------------------- player
 const video = $("#video");
 const tl = { a: 0, b: 0, dur: 0, drag: null };
 const MIN_RANGE = 0.5;
 
 function openClip(path) {
+  exitCrop();
   state.current = path;
   state.selected = path;
   go("player");
@@ -496,8 +714,72 @@ function openClip(path) {
   video.src = fileUrl(path);
   video.volume = $("#volume").value / 100;
   paintRange($("#volume"));
+  markFavButton();
   video.play().catch(() => {});
 }
+
+function markFavButton() {
+  const on = findClip(state.current).favorite;
+  $("#fav-btn").classList.toggle("on", on);
+  $("#fav-btn i").innerHTML = on ? "&#xE735;" : "&#xE734;";
+}
+
+// --- export menu and the 9:16 cut-out
+$("#export-menu").onclick = (e) => {
+  e.stopPropagation();
+  const r = e.currentTarget.getBoundingClientRect();
+  const webhook = state.cfg && state.cfg.discord_webhook;
+  clipMenu(r.left, r.bottom + 4, state.current, [
+    ["discord", "&#xE724;", t("exp_discord")],
+    ["vertical-crop", "&#xE8B3;", t("exp_vertical")],
+    ["gif", "&#xE8B9;", t("exp_gif")],
+    ...(webhook ? ["-", ["send", "&#xE725;", t("exp_send")]] : []),
+  ]);
+  $("#menu").onclick = (ev) => {
+    const a = ev.target.closest("button")?.dataset.a;
+    $("#menu").classList.add("hidden");
+    if (a === "vertical-crop") enterCrop(); else if (a) clipAction(a, state.current);
+  };
+};
+
+const crop = { on: false, x: 0.5, geo: null };
+function enterCrop() {
+  if (!video.videoWidth) return;
+  crop.on = true;
+  video.pause();
+  $("#crop-box").classList.remove("hidden");
+  $("#crop-bar").classList.remove("hidden");
+  layoutCrop();
+}
+function exitCrop() {
+  crop.on = false;
+  $("#crop-box").classList.add("hidden");
+  $("#crop-bar").classList.add("hidden");
+}
+function layoutCrop() {
+  if (!crop.on) return;
+  const wrap = $("#video-wrap"), box = $("#crop-box");
+  const W = wrap.clientWidth, H = wrap.clientHeight, vw = video.videoWidth, vh = video.videoHeight;
+  const sc = Math.min(W / vw, H / vh), dw = vw * sc, dh = vh * sc;
+  const left0 = (W - dw) / 2, top0 = (H - dh) / 2, bw = Math.min(dw, (dh * 9) / 16);
+  crop.geo = { dw, bw };
+  Object.assign(box.style, { width: `${bw}px`, height: `${dh}px`, top: `${top0}px`, left: `${left0 + (dw - bw) * crop.x}px` });
+}
+addEventListener("resize", layoutCrop);
+(() => {
+  const box = $("#crop-box");
+  let drag = null;
+  box.onpointerdown = (e) => { drag = { x: e.clientX, start: crop.x }; box.setPointerCapture(e.pointerId); };
+  box.onpointermove = (e) => {
+    if (!drag || !crop.geo) return;
+    const room = crop.geo.dw - crop.geo.bw;
+    crop.x = room > 0 ? Math.min(1, Math.max(0, drag.start + (e.clientX - drag.x) / room)) : 0.5;
+    layoutCrop();
+  };
+  box.onpointerup = () => (drag = null);
+})();
+$("#crop-cancel").onclick = exitCrop;
+$("#crop-save").onclick = () => { const x = crop.x; exitCrop(); exportClip(state.current, "vertical", x); };
 function releaseVideo() {
   video.pause();
   video.removeAttribute("src");
@@ -598,7 +880,7 @@ document.addEventListener("keydown", (e) => {
 // --------------------------------------------------------------- settings
 const paintRange = (el) => el.style.setProperty("--p", `${((el.value - el.min) / (el.max - el.min)) * 100}%`);
 let autostartSaved = false;
-let hotkeyValue = "";
+const hotkeys = { hotkey: "", hotkey_long: "", hotkey_screenshot: "" };
 let themeValue = "dark";
 let devices = [[], []];
 let monitors = [];
@@ -638,9 +920,14 @@ function buildSettings() {
     ...(cur && !list.includes(cur) ? [[cur, t("dev_missing", { d: cur })]] : [])];
   const secs = [15, 20, 30, 45, 60, 90, 120, 180, 300];
   if (!secs.includes(cfg.clip_seconds)) secs.push(cfg.clip_seconds);
+  const longSecs = [60, 90, 120, 180, 300, 600];
+  if (!longSecs.includes(cfg.clip_seconds_long)) longSecs.push(cfg.clip_seconds_long);
   const monOpts = [["auto", t("mon_auto")], ...monitors.map((m) =>
     [String(m.index), t("mon_label", { n: m.index + 1, w: m.width, h: m.height }) + (m.primary ? t("mon_primary") : "")])];
   if (!monitors.some((m) => m.index === cfg.monitor)) monOpts.push([String(cfg.monitor), `Monitor ${cfg.monitor + 1}`]);
+  const cs2 = state.info ? state.info.cs2 : "";
+  const cs2Text = cs2 === "ok" ? t("cs2_ok") : cs2 === "missing" ? t("cs2_missing") : cs2 ? t("cs2_error", { e: cs2 }) : "";
+  const hkBtn = (id) => `<button id="${id}" class="hotkey-btn"></button>`;
 
   $("#settings-groups").innerHTML =
     group(t("g_general"), [
@@ -649,16 +936,24 @@ function buildSettings() {
       row(t("s_autogame"), t("h_autogame"), sw("auto_game")),
       row(t("s_start"), t("h_start"), sw("start_buffer_on_launch")),
       row(t("s_sound"), t("h_sound"), sw("sound_feedback")),
+      row(t("s_overlay"), t("h_overlay"), sw("overlay")),
       row(t("s_autostart"), t("h_autostart"), sw("autostart")),
     ]) +
     group(t("g_capture"), [
-      row(t("s_hotkey"), t("h_hotkey"), `<button id="hotkey" class="hotkey-btn"></button>`),
+      row(t("s_hotkey"), t("h_hotkey"), hkBtn("hotkey")),
       row(t("s_clip_len"), "", sel("clip_seconds", secs.sort((a, b) => a - b).map((s) => [s, `${s} s`]), "narrow")),
+      row(t("s_hotkey_long"), t("h_hotkey_long"), hkBtn("hotkey_long")),
+      row(t("s_long_len"), "", sel("clip_seconds_long", longSecs.sort((a, b) => a - b).map((s) => [s, s >= 120 ? `${s / 60} min` : `${s} s`]), "narrow")),
+      row(t("s_hotkey_shot"), t("h_hotkey_shot"), hkBtn("hotkey_screenshot")),
       row(t("s_buffer"), t("h_buffer"), `<input id="buffer_seconds" type="number" min="30" max="1800" step="30" class="narrow"><span class="unit">s</span>`),
       row(t("s_folder"), "", `<input id="output_dir" class="path">`),
     ]) +
+    group(t("g_auto"), [
+      row(t("s_autoclips"), cs2Text || t("h_autoclips"), sw("auto_clips")),
+    ]) +
     group(t("g_video"), [
       row(t("s_monitor"), "", `${sel("monitor", monOpts)}<button id="preview" class="ghost">${esc(t("preview"))}</button>`),
+      row(t("s_window"), t("h_window"), sw("capture_window")),
       row(t("s_fps"), "", sel("fps", [30, 60, 120, 144, 165, 240].map((f) => [f, `${f} FPS`]), "narrow")),
       row(t("s_format"), "", sel("codec", [["h264", t("codec_h264")], ["hevc", t("codec_hevc")], ["av1", t("codec_av1")]])),
       row(t("s_encoder"), "", sel("encoder", [["auto", t("enc_auto")], ["nvenc", "NVIDIA NVENC"], ["amf", "AMD AMF"], ["qsv", "Intel Quick Sync"], ["cpu", t("enc_cpu")]])),
@@ -673,6 +968,15 @@ function buildSettings() {
       row(t("s_mic"), "", sw("mic")),
       row(t("s_mic_dev"), "", sel("mic_device", dev(ins, cfg.mic_device))),
       row(t("s_vol"), "", `<span class="muted" id="mic_volume-label"></span><input type="range" id="mic_volume" min="0" max="200">`),
+      row(t("s_tracks"), t("h_tracks"), sw("separate_tracks")),
+    ]) +
+    group(t("g_share"), [
+      row(t("s_webhook"), t("h_webhook"), `<input id="discord_webhook" class="path" placeholder="https://discord.com/api/webhooks/…" spellcheck="false">`),
+    ]) +
+    group(t("g_storage"), [
+      row(t("s_cleanup_days"), "", sel("cleanup_days", [[0, t("never")], ...[7, 14, 30, 60, 90].map((n) => [n, t("after_days", { n })])], "narrow")),
+      row(t("s_cleanup_gb"), t("h_cleanup"), sel("cleanup_max_gb", [[0, t("unlimited")], ...[10, 25, 50, 100, 250].map((n) => [n, `${n} GB`])], "narrow")),
+      row("", "", `<span class="muted" id="cleanup-result"></span><button id="cleanup-now" class="ghost">${esc(t("cleanup_now"))}</button>`),
     ]) +
     group(t("g_updates"), [
       row(t("version", { v: state.info ? state.info.version : "" }), "",
@@ -683,10 +987,14 @@ function buildSettings() {
       row("cliptool.log", "", `<button id="logs" class="ghost">${esc(t("logs"))}</button>`),
     ]);
   $("#upd-check").onclick = checkUpdateNow;
-
   $("#preview").onclick = previewMonitor;
   $("#logs").onclick = () => invoke("clip_action", { action: "logs", path: "" });
-  $("#hotkey").onclick = captureHotkey;
+  for (const id of ["hotkey", "hotkey_long", "hotkey_screenshot"]) $(`#${id}`).onclick = () => captureHotkey(id);
+  $("#cleanup-now").onclick = async () => {
+    const [n, bytes] = await invoke("cleanup_now");
+    $("#cleanup-result").textContent = t("cleanup_done", { n, size: fmtSize(bytes) });
+    loadClips();
+  };
   $$(".theme-opt").forEach((b) => (b.onclick = () => {
     themeValue = b.dataset.themeValue;
     state.previewTheme = themeValue; // live preview; "Discard" switches back
@@ -704,18 +1012,22 @@ function markTheme() {
 
 function fillSettings() {
   const c = state.cfg;
-  for (const k of ["language", "clip_seconds", "buffer_seconds", "output_dir", "fps", "codec", "encoder", "quality", "max_bitrate_mbps", "game_audio_device", "mic_device"]) $(`#${k}`).value = c[k];
-  for (const k of ["draw_mouse", "game_audio", "mic", "start_buffer_on_launch", "sound_feedback", "auto_game", "bitrate_auto", "update_check"]) $(`#${k}`).checked = c[k];
+  for (const k of ["language", "clip_seconds", "clip_seconds_long", "buffer_seconds", "output_dir", "fps", "codec", "encoder",
+    "quality", "max_bitrate_mbps", "game_audio_device", "mic_device", "discord_webhook", "cleanup_days", "cleanup_max_gb"]) $(`#${k}`).value = c[k];
+  for (const k of ["draw_mouse", "game_audio", "mic", "start_buffer_on_launch", "sound_feedback", "auto_game", "bitrate_auto",
+    "update_check", "overlay", "auto_clips", "capture_window", "separate_tracks"]) $(`#${k}`).checked = c[k];
   $("#monitor").value = c.monitor_auto ? "auto" : String(c.monitor);
   $("#autostart").checked = autostartSaved;
   $("#game_volume").value = Math.round(c.game_volume * 100);
   $("#mic_volume").value = Math.round(c.mic_volume * 100);
-  hotkeyValue = c.hotkey;
+  hotkeys.hotkey = c.hotkey;
+  hotkeys.hotkey_long = c.hotkey_long;
+  hotkeys.hotkey_screenshot = c.hotkey_screenshot;
+  for (const id of Object.keys(hotkeys)) $(`#${id}`).textContent = hotkeys[id] ? fmtHotkey(hotkeys[id]) : "–";
   themeValue = c.theme;
   state.previewTheme = null;
   applyTheme(themeValue);
   markTheme();
-  $("#hotkey").textContent = fmtHotkey(hotkeyValue);
   updateLabels();
   setDirty(false);
 }
@@ -756,12 +1068,16 @@ function collect() {
     language: $("#language").value,
     theme: themeValue,
     auto_game: $("#auto_game").checked,
-    hotkey: hotkeyValue,
+    hotkey: hotkeys.hotkey,
+    hotkey_long: hotkeys.hotkey_long,
+    hotkey_screenshot: hotkeys.hotkey_screenshot,
     clip_seconds: n("clip_seconds"),
+    clip_seconds_long: n("clip_seconds_long"),
     buffer_seconds: Math.max(30, n("buffer_seconds")),
     output_dir: $("#output_dir").value.trim() || state.cfg.output_dir,
     monitor_auto: mon === "auto",
     monitor: mon === "auto" ? state.cfg.monitor : parseInt(mon, 10) || 0,
+    capture_window: $("#capture_window").checked,
     fps: n("fps"),
     codec: $("#codec").value,
     encoder: $("#encoder").value,
@@ -775,8 +1091,14 @@ function collect() {
     mic: $("#mic").checked,
     mic_device: $("#mic_device").value,
     mic_volume: n("mic_volume") / 100,
+    separate_tracks: $("#separate_tracks").checked,
     start_buffer_on_launch: $("#start_buffer_on_launch").checked,
     sound_feedback: $("#sound_feedback").checked,
+    overlay: $("#overlay").checked,
+    auto_clips: $("#auto_clips").checked,
+    discord_webhook: $("#discord_webhook").value.trim(),
+    cleanup_days: n("cleanup_days"),
+    cleanup_max_gb: n("cleanup_max_gb"),
     update_check: $("#update_check").checked,
   };
 }
@@ -811,8 +1133,8 @@ $("#apply").onclick = async () => {
 };
 $("#revert").onclick = fillSettings;
 
-async function captureHotkey() {
-  const btn = $("#hotkey");
+async function captureHotkey(id) {
+  const btn = $(`#${id}`);
   btn.classList.add("capturing");
   btn.textContent = t("hotkey_press");
   await invoke("hotkey_capture", { active: true });
@@ -836,10 +1158,10 @@ async function captureHotkey() {
     if (name) {
       const mods = [e.ctrlKey && "ctrl", e.altKey && "alt", e.shiftKey && "shift", e.metaKey && "win"].filter(Boolean);
       const combo = [...mods, name].join("+");
-      if (combo !== hotkeyValue) { hotkeyValue = combo; setDirty(true); }
+      if (combo !== hotkeys[id]) { hotkeys[id] = combo; setDirty(true); }
     }
     btn.classList.remove("capturing");
-    btn.textContent = fmtHotkey(hotkeyValue);
+    btn.textContent = hotkeys[id] ? fmtHotkey(hotkeys[id]) : "–";
     await invoke("hotkey_capture", { active: false });
   };
   document.addEventListener("keydown", onKey, true);

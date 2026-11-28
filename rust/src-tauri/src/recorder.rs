@@ -63,6 +63,12 @@ pub struct Recorder {
     pub current_monitor: Mutex<Option<u32>>,
     /// Name of the detected game, used for clip file names.
     pub game_name: Mutex<Option<String>>,
+    /// Window of the detected game (recorded alone when capture_window is on).
+    pub window_override: Mutex<Option<isize>>,
+    /// Window of the running recording (None = whole monitor).
+    pub current_window: Mutex<Option<isize>>,
+    /// Window whose capture failed (recorded as monitor instead; not retried).
+    pub window_failed: Mutex<Option<isize>>,
 }
 
 impl Recorder {
@@ -81,6 +87,9 @@ impl Recorder {
             monitor_override: Mutex::new(None),
             current_monitor: Mutex::new(None),
             game_name: Mutex::new(None),
+            window_override: Mutex::new(None),
+            current_window: Mutex::new(None),
+            window_failed: Mutex::new(None),
         })
     }
 
@@ -206,14 +215,20 @@ impl Recorder {
             return;
         }
         self.stopping.store(false, Ordering::SeqCst);
-        let mut result = self.start_locked(&mut inner);
+        let mut result = self.start_locked(&mut inner, true);
+        if result.is_err() && self.current_window.lock().unwrap().is_some() {
+            log::warn!("window capture failed, recording the monitor instead");
+            *self.window_failed.lock().unwrap() = *self.current_window.lock().unwrap();
+            Self::cleanup(&mut inner);
+            result = self.start_locked(&mut inner, false);
+        }
         if result.is_err() && self.pick_encoder().map(|(f, _)| f == "nvenc").unwrap_or(false) {
             // Typical for laptops: the screen hangs on the Intel/AMD iGPU, so NVENC cannot
             // take the frames directly. Retry with a copy through RAM and keep that choice.
             log::warn!("NVENC direct failed, retrying with frame copy");
             Self::cleanup(&mut inner);
             self.remember_family("nvenc-dl");
-            result = self.start_locked(&mut inner);
+            result = self.start_locked(&mut inner, false);
         }
         if let Err(e) = result {
             log::error!("start failed: {e}");
@@ -235,7 +250,7 @@ impl Recorder {
         std::thread::spawn(move || me.cleanup_loop(gen));
     }
 
-    fn start_locked(&self, inner: &mut Inner) -> Result<(), String> {
+    fn start_locked(&self, inner: &mut Inner, allow_window: bool) -> Result<(), String> {
         let ffmpeg = self.ensure_ffmpeg()?;
         let (fam, enc) = self.pick_encoder()?;
         *self.encoder_name.lock().unwrap() = enc.clone();
@@ -251,27 +266,50 @@ impl Recorder {
             cfg.monitor
         };
         *self.current_monitor.lock().unwrap() = Some(monitor);
-        let bitrate = if cfg.bitrate_auto {
-            let (w, h) = display::size_of(monitor);
-            display::auto_bitrate(cfg.fps, w, h)
+        // Only the game window (Windows Graphics Capture): notifications and other windows stay out.
+        let window = if allow_window && cfg.capture_window {
+            self.window_override.lock().unwrap().filter(|h| display::window_alive(*h))
         } else {
-            cfg.max_bitrate_mbps
+            None
         };
-        log::info!("recording monitor {monitor}, bitrate cap {bitrate} Mbit/s");
-        let grab = format!("ddagrab=output_idx={}:framerate={}:draw_mouse={}", monitor, cfg.fps,
-                           if cfg.draw_mouse { 1 } else { 0 });
+        *self.current_window.lock().unwrap() = window;
+        let cursor = if cfg.draw_mouse { 1 } else { 0 };
+        let (grab, (w, h)) = match window {
+            Some(hwnd) => (
+                format!("gfxcapture=hwnd={hwnd}:max_framerate={}:capture_cursor={cursor}:width=-2:height=-2", cfg.fps),
+                display::window_size(hwnd).unwrap_or_else(|| display::size_of(monitor)),
+            ),
+            None => (
+                format!("ddagrab=output_idx={monitor}:framerate={}:draw_mouse={cursor}", cfg.fps),
+                display::size_of(monitor),
+            ),
+        };
+        let bitrate = if cfg.bitrate_auto { display::auto_bitrate(cfg.fps, w, h) } else { cfg.max_bitrate_mbps };
+        log::info!("recording {} ({w}x{h}), bitrate cap {bitrate} Mbit/s",
+                   if window.is_some() { "game window".to_string() } else { format!("monitor {monitor}") });
         let use_audio = audio::enabled(&cfg);
         let mut args: Vec<String> = ["-hide_banner", "-loglevel", "warning", "-nostats", "-y", "-f", "lavfi", "-i"]
             .iter().map(|s| s.to_string()).collect();
         args.push(grab);
+        let channels = audio::channels(&cfg);
         if use_audio {
+            let layout = if channels == 6 { "6.0" } else { "stereo" };
             args.extend(["-probesize", "32", "-analyzeduration", "0", "-f", "f32le", "-ar", &RATE.to_string(),
-                         "-ac", "2", "-ch_layout", "stereo", "-i", "pipe:0"].iter().map(|s| s.to_string()));
+                         "-ac", &channels.to_string(), "-ch_layout", layout, "-i", "pipe:0"].iter().map(|s| s.to_string()));
         }
         args.extend(["-map", "0:v"].iter().map(|s| s.to_string()));
         if use_audio {
-            args.extend(["-map", "1:a", "-c:a", "aac", "-b:a", &format!("{}k", cfg.audio_bitrate_kbps)]
-                .iter().map(|s| s.to_string()));
+            if channels == 6 {
+                // Track 1 = mix (what players play), track 2 = game only, track 3 = microphone only.
+                args.extend(["-filter_complex",
+                             "[1:a]asplit=3[a][b][c];[a]pan=stereo|c0=c0|c1=c1[mix];[b]pan=stereo|c0=c2|c1=c3[game];[c]pan=stereo|c0=c4|c1=c5[mic]",
+                             "-map", "[mix]", "-map", "[game]", "-map", "[mic]",
+                             "-metadata:s:a:0", "title=Mix", "-metadata:s:a:1", "title=Game", "-metadata:s:a:2", "title=Mic"]
+                    .iter().map(|s| s.to_string()));
+            } else {
+                args.extend(["-map", "1:a"].iter().map(|s| s.to_string()));
+            }
+            args.extend(["-c:a", "aac", "-b:a", &format!("{}k", cfg.audio_bitrate_kbps)].iter().map(|s| s.to_string()));
         }
         args.extend(Self::video_args(&cfg, &fam, &enc, bitrate));
         args.extend(["-fps_mode", "cfr", "-r", &cfg.fps.to_string(), "-f", "segment", "-segment_time",
@@ -412,7 +450,8 @@ impl Recorder {
 
     // ---------------------------------------------------------------- clip
     /// Save the last `clip_seconds` before this call as MP4. Blocks ~0-2 s.
-    pub fn save_clip(&self) -> Result<PathBuf, String> {
+    /// `seconds`: clip length (default: clip_seconds); `label`: appended to the file name (e.g. "Ace").
+    pub fn save_clip(&self, seconds: Option<u32>, label: Option<&str>) -> Result<PathBuf, String> {
         let cfg = self.cfg();
         let name = self.game_name.lock().unwrap().clone()
             .or_else(|| games::foreground_game().map(|g| g.name))
@@ -430,7 +469,7 @@ impl Recorder {
         {
             std::thread::sleep(Duration::from_millis(50));
         }
-        let count = (cfg.clip_seconds as f64 / SEGMENT_S as f64).ceil() as usize;
+        let count = (seconds.unwrap_or(cfg.clip_seconds) as f64 / SEGMENT_S as f64).ceil() as usize;
         // If ffmpeg stopped meanwhile, the last segment may be cut short; still usable.
         let all: Vec<(u64, PathBuf)> = Self::segments().into_iter().filter(|s| s.0 <= current).collect();
         let chosen = all[all.len().saturating_sub(count)..].to_vec();
@@ -439,10 +478,11 @@ impl Recorder {
         let result = (|| {
             let out_dir = PathBuf::from(&cfg.output_dir);
             std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-            let mut out = out_dir.join(format!("{name}_{stamp}.mp4"));
+            let base = match label { Some(l) => format!("{name}_{stamp}_{l}"), None => format!("{name}_{stamp}") };
+            let mut out = out_dir.join(format!("{base}.mp4"));
             let mut i = 2;
             while out.exists() {
-                out = out_dir.join(format!("{name}_{stamp}_{i}.mp4"));
+                out = out_dir.join(format!("{base}_{i}.mp4"));
                 i += 1;
             }
             let concat = format!(
@@ -478,6 +518,52 @@ impl Recorder {
             p.remove(&n);
         }
         result
+    }
+
+    /// Screenshot of the game window (or the recorded monitor) to <output_dir>\Screenshots.
+    pub fn screenshot(&self) -> Result<PathBuf, String> {
+        let ffmpeg = self.ensure_ffmpeg()?;
+        let cfg = self.cfg();
+        let name = self.game_name.lock().unwrap().clone()
+            .or_else(|| games::foreground_game().map(|g| g.name))
+            .unwrap_or_else(foreground_app_name);
+        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+        let dir = PathBuf::from(&cfg.output_dir).join("Screenshots");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut out = dir.join(format!("{name}_{stamp}.png"));
+        let mut i = 2;
+        while out.exists() {
+            out = dir.join(format!("{name}_{stamp}_{i}.png"));
+            i += 1;
+        }
+        let window = if cfg.capture_window {
+            self.window_override.lock().unwrap().filter(|h| display::window_alive(*h))
+        } else {
+            None
+        };
+        let monitor = self.current_monitor.lock().unwrap()
+            .or(*self.monitor_override.lock().unwrap())
+            .or_else(display::primary_output)
+            .unwrap_or(cfg.monitor);
+        let mut sources = Vec::new();
+        if let Some(hwnd) = window {
+            sources.push(format!("gfxcapture=hwnd={hwnd}:max_framerate=10:capture_cursor=0"));
+        }
+        sources.push(format!("ddagrab=output_idx={monitor}:framerate=10:draw_mouse=0"));
+        for src in sources {
+            let ok = hidden_command(&ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", &src,
+                       "-vf", "hwdownload,format=bgra", "-frames:v", "1"])
+                .arg(&out)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok && out.exists() {
+                log::info!("screenshot saved: {}", out.display());
+                return Ok(out);
+            }
+        }
+        Err(t("screenshot_failed").into())
     }
 
     // ------------------------------------------------------------- preview

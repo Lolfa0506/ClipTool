@@ -1,0 +1,145 @@
+//! Favorites and tags of clips (library.json in %APPDATA%\ClipTool) and automatic cleanup.
+//! Entries are keyed by the path relative to the clip folder, e.g. "VALORANT_....mp4" or
+//! "Screenshots\\VALORANT_....png".
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{self, Config};
+use crate::util;
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Library {
+    favorites: BTreeSet<String>,
+    tags: BTreeMap<String, Vec<String>>,
+}
+
+static LIB: OnceLock<Mutex<Library>> = OnceLock::new();
+
+fn file() -> PathBuf {
+    config::app_dir().join("library.json")
+}
+
+fn lib() -> &'static Mutex<Library> {
+    LIB.get_or_init(|| {
+        Mutex::new(std::fs::read_to_string(file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
+    })
+}
+
+fn save(l: &Library) {
+    let _ = std::fs::create_dir_all(config::app_dir());
+    let _ = std::fs::write(file(), serde_json::to_string_pretty(l).unwrap_or_default());
+}
+
+pub fn key(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned()
+}
+
+pub fn is_favorite(k: &str) -> bool {
+    lib().lock().unwrap().favorites.contains(k)
+}
+
+pub fn tags(k: &str) -> Vec<String> {
+    lib().lock().unwrap().tags.get(k).cloned().unwrap_or_default()
+}
+
+pub fn set_favorite(k: &str, on: bool) {
+    let mut l = lib().lock().unwrap();
+    if on {
+        l.favorites.insert(k.to_string());
+    } else {
+        l.favorites.remove(k);
+    }
+    save(&l);
+}
+
+pub fn set_tags(k: &str, tags: Vec<String>) {
+    let mut l = lib().lock().unwrap();
+    let clean: Vec<String> = tags.into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+    if clean.is_empty() {
+        l.tags.remove(k);
+    } else {
+        l.tags.insert(k.to_string(), clean);
+    }
+    save(&l);
+}
+
+/// Keep favorite and tags when a clip is renamed.
+pub fn renamed(old: &str, new: &str) {
+    let mut l = lib().lock().unwrap();
+    if l.favorites.remove(old) {
+        l.favorites.insert(new.to_string());
+    }
+    if let Some(t) = l.tags.remove(old) {
+        l.tags.insert(new.to_string(), t);
+    }
+    save(&l);
+}
+
+pub fn removed(k: &str) {
+    let mut l = lib().lock().unwrap();
+    l.favorites.remove(k);
+    l.tags.remove(k);
+    save(&l);
+}
+
+/// All clips and screenshots: (path, size, modified unix time).
+pub fn files(root: &Path) -> Vec<(PathBuf, u64, i64)> {
+    let mut out = Vec::new();
+    for (dir, ext) in [(root.to_path_buf(), "mp4"), (root.join("Screenshots"), "png")] {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if !p.extension().map(|x| x.eq_ignore_ascii_case(ext)).unwrap_or(false) {
+                    continue;
+                }
+                if let Ok(m) = e.metadata() {
+                    let mt = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64).unwrap_or(0);
+                    out.push((p, m.len(), mt));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Move old clips to the recycle bin: older than `cleanup_days`, then the oldest until the
+/// folder is below `cleanup_max_gb`. Favorites are never touched. Returns (count, bytes).
+pub fn cleanup(cfg: &Config) -> (usize, u64) {
+    if cfg.cleanup_days == 0 && cfg.cleanup_max_gb == 0 {
+        return (0, 0);
+    }
+    let root = PathBuf::from(&cfg.output_dir);
+    let mut all = files(&root);
+    all.sort_by_key(|f| f.2); // oldest first
+    let now = chrono::Local::now().timestamp();
+    let mut total: u64 = all.iter().map(|f| f.1).sum();
+    let limit = cfg.cleanup_max_gb as u64 * 1_000_000_000;
+    let (mut count, mut freed) = (0usize, 0u64);
+    for (path, size, mtime) in all {
+        let k = key(&root, &path);
+        if is_favorite(&k) {
+            continue;
+        }
+        let too_old = cfg.cleanup_days > 0 && now - mtime > cfg.cleanup_days as i64 * 86_400;
+        let too_big = limit > 0 && total > limit;
+        if !(too_old || too_big) {
+            continue;
+        }
+        if util::move_to_recycle_bin(&path) {
+            removed(&k);
+            total = total.saturating_sub(size);
+            count += 1;
+            freed += size;
+        }
+    }
+    if count > 0 {
+        log::info!("cleanup: {count} files, {freed} bytes to the recycle bin");
+    }
+    (count, freed)
+}

@@ -43,9 +43,18 @@
         <div class="spacer"></div>
         <label class="search"><i>&#xE721;</i><input id="search" data-i18n-ph="search"></label>
         <select id="game-filter"></select>
+        <select id="sort"></select>
+        <button id="fav-filter" class="icon-btn" data-i18n-title="only_favs"><i>&#xE734;</i></button>
         <button id="open-folder" class="icon-btn" data-i18n-title="open_folder"><i>&#xE838;</i></button>
       </header>
       <div id="grid" class="grid"></div>
+      <div id="select-bar" class="select-bar hidden">
+        <span id="select-count"></span>
+        <div class="spacer"></div>
+        <button id="sel-montage" class="primary"><span data-i18n="make_montage"></span></button>
+        <button id="sel-delete" class="ghost"><span data-i18n="p_delete"></span></button>
+        <button id="sel-clear" class="ghost"><span data-i18n="cancel"></span></button>
+      </div>
       <div id="empty" class="empty hidden">
         <h2 data-i18n="empty_title"></h2>
         <p id="empty-hint"></p>
@@ -58,12 +67,20 @@
         <button id="back" class="ghost" data-i18n-title="tip_back"><i>&#xE72B;</i><span data-i18n="nav_clips"></span></button>
         <h2 id="player-title"></h2>
         <div class="spacer"></div>
+        <button id="export-menu" class="ghost"><i>&#xEDE1;</i><span data-i18n="export_menu"></span></button>
+        <button data-act="favorite" id="fav-btn" class="icon-btn" data-i18n-title="favorite"><i>&#xE734;</i></button>
         <button data-act="copy" class="icon-btn" data-i18n-title="tip_copy"><i>&#xE8C8;</i></button>
         <button data-act="reveal" class="icon-btn" data-i18n-title="p_reveal"><i>&#xE838;</i></button>
         <button data-act="rename" class="icon-btn" data-i18n-title="p_rename"><i>&#xE8AC;</i></button>
         <button data-act="delete" class="icon-btn danger" data-i18n-title="tip_delete"><i>&#xE74D;</i></button>
       </header>
-      <div class="video-wrap"><video id="video" preload="auto"></video></div>
+      <div class="video-wrap" id="video-wrap"><video id="video" preload="auto"></video><div id="crop-box" class="crop-box hidden"></div></div>
+      <div id="crop-bar" class="crop-bar hidden">
+        <span data-i18n="crop_hint"></span>
+        <div class="spacer"></div>
+        <button id="crop-cancel" class="ghost"><span data-i18n="cancel"></span></button>
+        <button id="crop-save" class="primary"><span data-i18n="crop_save"></span></button>
+      </div>
       <div id="timeline" class="timeline">
         <div class="track"></div>
         <div id="sel" class="sel"></div>

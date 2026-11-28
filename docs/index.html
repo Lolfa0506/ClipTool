@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ClipTool – Clips von deinen besten Spielmomenten</title>
+  <meta name="description" content="ClipTool nimmt im Hintergrund auf, während du spielst. Ein Hotkey speichert die letzten 30 Sekunden. Kostenlos für Windows.">
+  <link rel="icon" href="icon.png">
+  <style>
+    :root { --bg: #111113; --surface: #1a1a1d; --line: #2b2b30; --text: #ededef; --text-2: #a0a0a8; --text-3: #6b6b74; --accent: #ef5a5f; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+    a { color: inherit; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 0 24px; }
+    header { display: flex; align-items: center; gap: 10px; padding: 22px 0; font-weight: 600; }
+    header img { width: 26px; height: 26px; }
+    header nav { margin-left: auto; display: flex; gap: 22px; font-weight: 400; font-size: 15px; }
+    header nav a { color: var(--text-2); text-decoration: none; }
+    header nav a:hover { color: var(--text); }
+    .hero { padding: 72px 0 56px; }
+    h1 { font: 650 clamp(34px, 6vw, 56px)/1.08 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; letter-spacing: -.02em; margin: 0 0 18px; max-width: 720px; }
+    .lead { color: var(--text-2); font-size: 19px; max-width: 600px; margin: 0 0 34px; }
+    .cta { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 22px; }
+    .btn { display: inline-flex; align-items: center; gap: 10px; padding: 13px 22px; border-radius: 8px; background: var(--accent); color: #fff;
+           text-decoration: none; font-weight: 600; transition: filter .15s; }
+    .btn:hover { filter: brightness(1.08); }
+    .meta { color: var(--text-3); font-size: 14px; }
+    .kbd { display: inline-block; padding: 0 6px; border: 1px solid #3a3a40; border-bottom-width: 2px; border-radius: 4px; font-size: 13px; color: var(--text-2); }
+    section { padding: 48px 0; border-top: 1px solid var(--line); }
+    h2 { font: 600 24px/1.25 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; margin: 0 0 26px; letter-spacing: -.01em; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 28px 32px; }
+    .grid h3 { font-size: 16px; margin: 0 0 6px; }
+    .grid p { margin: 0; color: var(--text-2); font-size: 15px; }
+    ol { margin: 0; padding-left: 22px; color: var(--text-2); }
+    ol li { margin: 0 0 10px; padding-left: 4px; }
+    ol b { color: var(--text); font-weight: 600; }
+    details { border-bottom: 1px solid var(--line); padding: 14px 0; }
+    summary { cursor: pointer; font-weight: 600; }
+    details p { color: var(--text-2); margin: 10px 0 0; }
+    footer { color: var(--text-3); font-size: 14px; padding: 36px 0 48px; border-top: 1px solid var(--line); }
+    footer a { color: var(--text-2); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <img src="icon.png" alt="">ClipTool
+      <nav><a href="#funktionen">Funktionen</a><a href="#faq">Fragen</a><a href="https://github.com/Lolfa0506/ClipTool">GitHub</a></nav>
+    </header>
+
+    <div class="hero">
+      <h1>Speicher deine besten Spielmomente mit einer Taste.</h1>
+      <p class="lead">ClipTool nimmt im Hintergrund auf, während du spielst. Drück <span class="kbd">Alt + F8</span> und die letzten 30 Sekunden liegen als Video bereit – zum Anschauen, Zuschneiden und Teilen.</p>
+      <div class="cta">
+        <a class="btn" id="download" href="https://github.com/Lolfa0506/ClipTool/releases/latest/download/ClipTool-Setup.exe">ClipTool herunterladen</a>
+        <span class="meta" id="version">Windows 10 und 11 · kostenlos</span>
+      </div>
+    </div>
+
+    <section id="funktionen">
+      <h2>Was ClipTool kann</h2>
+      <div class="grid">
+        <div><h3>Erkennt deine Spiele</h3><p>Die Aufnahme startet mit dem Spiel und stoppt, wenn du es beendest. Steam, Epic, Riot, Xbox und mehr.</p></div>
+        <div><h3>Clips von selbst</h3><p>In CS2 und League of Legends speichert ClipTool Kills, Multikills und Aces automatisch.</p></div>
+        <div><h3>Kaum FPS-Verlust</h3><p>Aufgenommen wird auf der Grafikkarte – NVIDIA, AMD oder Intel. Nur das Spielfenster, ohne Popups.</p></div>
+        <div><h3>Fertig für Discord</h3><p>Ein Klick macht den Clip kleiner als 10 MB und kopiert ihn. Oder direkt per Webhook in deinen Server.</p></div>
+        <div><h3>Hochformat und GIF</h3><p>9:16 für TikTok, Shorts und Reels mit frei wählbarem Ausschnitt. GIFs für kurze Momente.</p></div>
+        <div><h3>Zuschneiden und Montage</h3><p>Bildgenau zuschneiden, mehrere Clips mit Überblendungen zu einer Montage verbinden.</p></div>
+        <div><h3>Ordnung in den Clips</h3><p>Favoriten, Tags, Suche und Sortierung. Alte Clips räumt ClipTool auf Wunsch selbst auf.</p></div>
+        <div><h3>Updates mit einem Klick</h3><p>Neue Versionen meldet ClipTool selbst. Du bestätigst, den Rest macht die App.</p></div>
+      </div>
+    </section>
+
+    <section>
+      <h2>So startest du</h2>
+      <ol>
+        <li><b>Herunterladen und installieren.</b> Windows zeigt eventuell „Der Computer wurde durch Windows geschützt“ – dann auf „Weitere Informationen“ und „Trotzdem ausführen“ klicken.</li>
+        <li><b>Spiel starten.</b> ClipTool erkennt es und nimmt im Hintergrund auf.</li>
+        <li><b><span class="kbd">Alt + F8</span> drücken</b>, wenn etwas Gutes passiert. Ein kurzer Ton bestätigt, der Clip liegt in Videos\Clips.</li>
+      </ol>
+    </section>
+
+    <section id="faq">
+      <h2>Fragen</h2>
+      <details><summary>Warum warnt Windows beim Installieren?</summary><p>ClipTool ist nicht mit einem kostenpflichtigen Zertifikat signiert. Der Quellcode ist offen auf GitHub einsehbar.</p></details>
+      <details><summary>Nimmt ClipTool ständig auf?</summary><p>Nur während ein Spiel läuft (oder wenn du die Aufnahme selbst startest). Gespeichert wird erst, wenn du den Hotkey drückst. Alles bleibt auf deinem PC.</p></details>
+      <details><summary>Was brauche ich?</summary><p>Windows 10 oder 11 (64 Bit). Am besten eine Grafikkarte von NVIDIA, AMD oder Intel – sonst nimmt ClipTool über den Prozessor auf.</p></details>
+      <details><summary>Gibt es ClipTool auf Englisch?</summary><p>Ja. In den Einstellungen unter Sprache auf English umstellen. ClipTool is available in English, too.</p></details>
+    </section>
+
+    <footer>
+      ClipTool · <a href="https://github.com/Lolfa0506/ClipTool">Quellcode auf GitHub</a> · enthält FFmpeg (GPLv3)
+    </footer>
+  </div>
+  <script>
+    // Show the current version next to the download button.
+    fetch("https://api.github.com/repos/Lolfa0506/ClipTool/releases/latest")
+      .then((r) => r.json())
+      .then((r) => {
+        if (!r.tag_name) return;
+        const setup = (r.assets || []).find((a) => a.name === "ClipTool-Setup.exe");
+        const mb = setup ? ` · ${Math.round(setup.size / 1048576)} MB` : "";
+        document.getElementById("version").textContent = `Version ${r.tag_name.replace(/^v/, "")}${mb} · Windows 10 und 11 · kostenlos`;
+      })
+      .catch(() => {});
+  </script>
+</body>
+</html>

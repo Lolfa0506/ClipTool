@@ -65,7 +65,13 @@ $changes = if ($Notes.Count) { ($Notes | ForEach-Object { "- $_" }) -join "`n" }
 $body = [IO.File]::ReadAllText("$PSScriptRoot\packaging\release-notes-template.md").Replace("{VERSION}", $Version).Replace("{CHANGES}", $changes)
 $notesFile = Join-Path $env:TEMP "cliptool-release-notes.md"
 [IO.File]::WriteAllText($notesFile, $body)
-gh release create "v$Version" $setup $zip --repo Lolfa0506/ClipTool --title "ClipTool $Version" --notes-file $notesFile --latest
+# Same installer under a fixed name: the download page links releases/latest/download/ClipTool-Setup.exe.
+# (The in-app updater only looks at "ClipTool-Setup-<version>.exe".)
+$stableDir = "$PSScriptRoot\dist\stable"
+New-Item -ItemType Directory $stableDir -Force | Out-Null
+$stable = "$stableDir\ClipTool-Setup.exe"
+Copy-Item $setup $stable -Force -ErrorAction Stop
+gh release create "v$Version" $setup $zip $stable --repo Lolfa0506/ClipTool --title "ClipTool $Version" --notes-file $notesFile --latest
 Assert-Ok "gh release create"
 Remove-Item $notesFile
 

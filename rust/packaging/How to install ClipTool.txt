@@ -17,6 +17,8 @@ USE
 2. Start a game. ClipTool detects it and starts recording on its own.
    When the game closes, recording stops again.
 3. After a great moment press Alt + F8. A short sound confirms it.
+   Alt + F6 saves a long clip (2 minutes), Alt + F7 takes a screenshot.
+   In CS2 and League of Legends ClipTool even saves kills and aces on its own.
 4. Your clips are under "Clips" in ClipTool and in the folder Videos\Clips.
    You can play them, trim them, and use "Copy" to paste them straight into Discord.
 
