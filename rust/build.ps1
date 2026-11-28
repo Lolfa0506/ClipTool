@@ -24,7 +24,10 @@ try {
     Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
 }
 $exe = [IO.File]::ReadAllBytes("$PSScriptRoot\src-tauri\target\release\cliptool.exe")
-if ([Text.Encoding]::ASCII.GetString($exe).Contains($env:USERNAME)) { Write-Warning "exe still contains the Windows user name" }
+# Look for the profile path, not the bare user name (that can be part of the public GitHub repo name).
+if ([Text.Encoding]::ASCII.GetString($exe).IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    Write-Warning "exe still contains the user profile path ($env:USERPROFILE)"
+}
 
 $ffmpeg = $env:CLIPTOOL_FFMPEG
 if (-not $ffmpeg) {
