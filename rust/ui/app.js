@@ -168,6 +168,62 @@ Object.assign(STR.en, {
   s_overlay: "In-game notice", h_overlay: "Small message top right when a clip was saved",
 });
 
+// Texts added in 2.5.
+Object.assign(STR.de, {
+  fx_edit: "Bearbeiten", fx_slow: "Zeitlupe", fx_zoom: "Zoom", fx_text: "Text", fx_close: "Schließen",
+  fx_srt: "Untertitel", fx_srt_tip: "Untertitel aus einer .srt-Datei laden",
+  fx_save: "Mit Effekten speichern", fx_hint: "Bereich mit den Griffen wählen, dann einen Effekt hinzufügen",
+  fx_count: "{n} Effekte", fx_count_one: "1 Effekt", fx_remove: "Entfernen", fx_edit_text: "Text ändern", fx_play_here: "Hier abspielen",
+  fx_discard_title: "Effekte verwerfen?", fx_discard_body: "Die Effekte sind noch nicht gespeichert.", fx_discard_ok: "Verwerfen",
+  fx_text_title: "Text einfügen", fx_text_edit_title: "Text ändern", fx_text_ph: "z. B. ACE! oder ein Untertitel",
+  fx_text_hint: "Strg+Enter fügt ein, Enter macht eine neue Zeile.",
+  fx_pos: "Position", pos_top: "Oben", pos_middle: "Mitte", pos_bottom: "Unten",
+  fx_size: "Größe", size_s: "Klein", size_m: "Mittel", size_l: "Groß", fx_add: "Hinzufügen", fx_srt_none: "Keine Untertitel in der Datei gefunden",
+  fx_srt_loaded: "{n} Untertitel geladen",
+  zoom_hint: "Ausschnitt wählen, in den hineingezoomt wird", zoom_save: "Zoom hinzufügen",
+  crop_next: "Weiter",
+  up_youtube: "Auf YouTube hochladen", up_shorts: "YouTube Shorts (9:16)", up_tiktok: "TikTok (9:16)",
+  up_preparing: "Bereite den Upload vor …", up_title: "Hochladen auf {site}",
+  up_step1: "Die Upload-Seite ist im Browser offen. Melde dich dort an, falls nötig.",
+  up_step2: "Klick auf „Dateien auswählen“.", up_step2_tt: "Klick auf „Video auswählen“.",
+  up_step3: "Im Fenster Strg+V drücken, dann Enter – der Clip ist schon kopiert.",
+  up_drag: "Oder zieh die Datei aus dem Ordner ins Browserfenster.", up_reveal: "Im Ordner zeigen",
+  phone_send: "Aufs Handy", phone_title: "Aufs Handy laden",
+  phone_scan: "Handy im selben WLAN: Kamera auf den Code richten und den Link öffnen.",
+  phone_firewall: "Fragt Windows nach der Firewall, auf „Zulassen“ klicken.",
+  phone_end: "Die Freigabe endet, sobald du dieses Fenster schließt.",
+  phone_files: "{n} Dateien freigegeben", phone_files_one: "1 Datei freigegeben", done: "Fertig",
+  g_bestof: "Best-of", s_bestof: "Best-of jede Woche", h_bestof: "Montags eine Montage aus Favoriten und Auto-Clips der Vorwoche",
+  bestof_now: "Jetzt erstellen", s_bestof_now: "Best-of erstellen", fx_sel_hint: "Griffe ziehen, um den Bereich für einen Effekt zu wählen", h_bestof_now: "Aus den letzten 7 Tagen", bestof_making: "Wird erstellt …",
+});
+Object.assign(STR.en, {
+  fx_edit: "Edit", fx_slow: "Slow motion", fx_zoom: "Zoom", fx_text: "Text", fx_close: "Close",
+  fx_srt: "Subtitles", fx_srt_tip: "Load subtitles from an .srt file",
+  fx_save: "Save with effects", fx_hint: "Pick a range with the handles, then add an effect",
+  fx_count: "{n} effects", fx_count_one: "1 effect", fx_remove: "Remove", fx_edit_text: "Change text", fx_play_here: "Play from here",
+  fx_discard_title: "Discard effects?", fx_discard_body: "The effects are not saved yet.", fx_discard_ok: "Discard",
+  fx_text_title: "Add text", fx_text_edit_title: "Change text", fx_text_ph: "e.g. ACE! or a subtitle",
+  fx_text_hint: "Ctrl+Enter adds it, Enter starts a new line.",
+  fx_pos: "Position", pos_top: "Top", pos_middle: "Middle", pos_bottom: "Bottom",
+  fx_size: "Size", size_s: "Small", size_m: "Medium", size_l: "Large", fx_add: "Add", fx_srt_none: "No subtitles found in the file",
+  fx_srt_loaded: "{n} subtitles loaded",
+  zoom_hint: "Choose the part to zoom into", zoom_save: "Add zoom",
+  crop_next: "Next",
+  up_youtube: "Upload to YouTube", up_shorts: "YouTube Shorts (9:16)", up_tiktok: "TikTok (9:16)",
+  up_preparing: "Getting the upload ready …", up_title: "Upload to {site}",
+  up_step1: "The upload page is open in your browser. Sign in there if needed.",
+  up_step2: "Click “Select files”.", up_step2_tt: "Click “Select video”.",
+  up_step3: "Press Ctrl+V in the window, then Enter – the clip is already copied.",
+  up_drag: "Or drag the file from its folder into the browser window.", up_reveal: "Show in folder",
+  phone_send: "To phone", phone_title: "Send to your phone",
+  phone_scan: "Phone on the same Wi-Fi: point the camera at the code and open the link.",
+  phone_firewall: "If Windows asks about the firewall, click “Allow”.",
+  phone_end: "Sharing ends as soon as you close this window.",
+  phone_files: "{n} files shared", phone_files_one: "1 file shared", done: "Done",
+  g_bestof: "Best-of", s_bestof: "Best-of every week", h_bestof: "On Mondays, a montage of last week's favorites and auto clips",
+  bestof_now: "Create now", s_bestof_now: "Create a best-of", fx_sel_hint: "Drag the handles to pick the range for an effect", h_bestof_now: "From the last 7 days", bestof_making: "Creating …",
+});
+
 /** Text for `key` in the current language, `{name}` placeholders filled from `vars`. */
 function t(key, vars = {}) {
   let s = (STR[state.lang] || STR.de)[key] ?? STR.de[key] ?? key;
@@ -259,7 +315,8 @@ function modal({ title, body = "", input = null, ok = t("ok"), cancel = t("cance
     };
     const key = (e) => {
       if (e.key === "Escape") { e.stopPropagation(); done(null); }
-      if (e.key === "Enter") { e.stopPropagation(); done(field ? field.value : true); }
+      // In a text box Enter makes a new line; Ctrl+Enter confirms.
+      if (e.key === "Enter" && (e.target.tagName !== "TEXTAREA" || e.ctrlKey)) { e.stopPropagation(); e.preventDefault(); done(field ? field.value : true); }
     };
     document.addEventListener("keydown", key, true);
     okBtn.onclick = () => done(field ? field.value : true);
@@ -274,14 +331,20 @@ async function run(cmd, args) {
 
 // -------------------------------------------------------------- navigation
 function go(view) {
-  if (view !== "player") { releaseVideo(); exitCrop(); }
+  if (view !== "player") { releaseVideo(); exitCrop(); resetFx(); }
   stopHover();
   state.view = view;
   $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${view}`));
   $$(".nav").forEach((n) => n.classList.toggle("active", n.dataset.view === (view === "player" ? "clips" : view)));
   if (view === "clips") loadClips();
 }
-$$(".nav").forEach((n) => (n.onclick = () => go(n.dataset.view)));
+/** Leave the player, but ask first if there are effects that are not saved yet. */
+async function leavePlayerTo(view) {
+  if (state.view === "player" && fx.list.length &&
+      !(await modal({ title: t("fx_discard_title"), body: t("fx_discard_body"), ok: t("fx_discard_ok") }))) return;
+  go(view);
+}
+$$(".nav").forEach((n) => (n.onclick = () => leavePlayerTo(n.dataset.view)));
 
 // ---------------------------------------------------------------- sidebar
 function renderStatus() {
@@ -601,6 +664,47 @@ $("#sel-montage").onclick = async () => {
   $("#select-bar").classList.remove("busy");
 };
 $("#open-folder").onclick = () => invoke("clip_action", { action: "folder", path: "" });
+$("#sel-phone").onclick = () => {
+  const paths = state.clips.filter((c) => state.checked.has(c.path)).sort((a, b) => b.date - a.date).map((c) => c.path);
+  if (paths.length) phoneShare(paths);
+};
+
+/** Share files with a phone in the home network: QR code dialog, sharing ends when it closes. */
+async function phoneShare(paths) {
+  stopHover();
+  let info;
+  try { info = await run("phone_share", { paths }); } catch { return; }
+  const box = document.createElement("div");
+  box.className = "phone";
+  const n = paths.length;
+  box.innerHTML = `<div class="qr">${info.qr}</div><div class="phone-text">
+    <p>${esc(t("phone_scan"))}</p><p class="url">${esc(info.url)}</p>
+    <p class="muted">${esc(t(n === 1 ? "phone_files_one" : "phone_files", { n }))}</p>
+    <p class="muted">${esc(t("phone_firewall"))}</p><p class="muted">${esc(t("phone_end"))}</p></div>`;
+  try { await modal({ title: t("phone_title"), body: box, ok: t("done"), cancel: null }); }
+  finally { invoke("phone_stop"); }
+}
+
+/** Ready a clip for YouTube / Shorts / TikTok, open the upload page and explain the last steps. */
+async function upload(path, target, x = 0.5) {
+  const [start, end] = exportRange(path);
+  toast(t("up_preparing"), true);
+  let out;
+  try { out = await run("upload_prepare", { path, target, start, end, x }); }
+  catch { $("#toast").classList.add("hidden"); return; }
+  $("#toast").classList.add("hidden");
+  if (out !== path) loadClips();
+  const site = target === "tiktok" ? "TikTok" : target === "shorts" ? "YouTube Shorts" : "YouTube";
+  const box = document.createElement("div");
+  box.innerHTML = `<ol class="steps"><li>${esc(t("up_step1"))}</li><li>${esc(t(target === "tiktok" ? "up_step2_tt" : "up_step2"))}</li>
+    <li>${esc(t("up_step3"))}</li></ol><p class="muted">${esc(t("up_drag"))}</p>`;
+  const reveal = document.createElement("button");
+  reveal.className = "ghost";
+  reveal.textContent = t("up_reveal");
+  reveal.onclick = () => invoke("clip_action", { action: "reveal", path: out });
+  box.append(reveal);
+  await modal({ title: t("up_title", { site }), body: box, ok: t("done"), cancel: null });
+}
 
 function clipMenu(x, y, path, items = null) {
   const c = findClip(path), video = c.kind !== "image";
@@ -610,6 +714,7 @@ function clipMenu(x, y, path, items = null) {
     ["favorite", c.favorite ? "&#xE735;" : "&#xE734;", c.favorite ? t("fav_remove") : t("fav_add")],
     ["tags", "&#xE8EC;", t("edit_tags")],
     ["copy", "&#xE8C8;", t("menu_copy")],
+    ["phone", "&#xE8EA;", t("phone_send")],
     ...(video ? [["discord", "&#xE724;", t("exp_discord")]] : []),
     ...(video && webhook ? [["send", "&#xE725;", t("exp_send")]] : []),
     ["reveal", "&#xE838;", t("menu_reveal")],
@@ -647,6 +752,7 @@ async function clipAction(act, path) {
   }
   if (act === "discord" || act === "vertical" || act === "gif") return exportClip(path, act);
   if (act === "send") return shareDiscord(path);
+  if (act === "phone") return phoneShare([path]);
   if (act === "rename") {
     const stem = name.replace(/\.(mp4|png)$/i, "");
     const v = await modal({ title: t("p_rename"), body: t("rename_body"), input: stem, ok: t("p_rename") });
@@ -713,6 +819,7 @@ const MIN_RANGE = 0.5;
 
 function openClip(path) {
   exitCrop();
+  resetFx();
   state.current = path;
   state.selected = path;
   go("player");
@@ -740,19 +847,60 @@ $("#export-menu").onclick = (e) => {
     ["vertical-crop", "&#xE8B3;", t("exp_vertical")],
     ["gif", "&#xE8B9;", t("exp_gif")],
     ...(webhook ? ["-", ["send", "&#xE725;", t("exp_send")]] : []),
+    "-",
+    ["up-youtube", "&#xE898;", t("up_youtube")],
+    ["up-shorts", "&#xE898;", t("up_shorts")],
+    ["up-tiktok", "&#xE898;", t("up_tiktok")],
   ]);
   $("#menu").onclick = (ev) => {
     const a = ev.target.closest("button")?.dataset.a;
     $("#menu").classList.add("hidden");
-    if (a === "vertical-crop") enterCrop(); else if (a) clipAction(a, state.current);
+    if (a === "vertical-crop") enterCrop("vertical");
+    else if (a === "up-youtube") upload(state.current, "youtube");
+    else if (a === "up-shorts") enterCrop("shorts");
+    else if (a === "up-tiktok") enterCrop("tiktok");
+    else if (a) clipAction(a, state.current);
   };
 };
 
-const crop = { on: false, x: 0.5, geo: null };
-function enterCrop() {
+/** Small menu at (x, y) with `items` [[value, icon, label, class?] | "-"]; calls `pick(value)`. */
+function popMenu(x, y, items, pick) {
+  const m = $("#menu");
+  m.innerHTML = items.map((it) => it === "-" ? "<hr>"
+    : `<button data-a="${esc(it[0])}" class="${it[3] || ""}"><i>${it[1]}</i>${esc(it[2])}</button>`).join("");
+  m.classList.remove("hidden");
+  m.style.left = `${Math.min(x, innerWidth - m.offsetWidth - 8)}px`;
+  m.style.top = `${Math.max(8, Math.min(y, innerHeight - m.offsetHeight - 8))}px`;
+  m.onclick = (e) => {
+    const a = e.target.closest("button")?.dataset.a;
+    m.classList.add("hidden");
+    if (a) pick(a);
+  };
+}
+const fmtNum = (n) => Number(n).toLocaleString(locale());
+
+/** Where the picture sits inside the video element (object-fit: contain). */
+function contentRect() {
+  const wrap = $("#video-wrap");
+  const W = wrap.clientWidth, H = wrap.clientHeight, vw = video.videoWidth || 16, vh = video.videoHeight || 9;
+  const sc = Math.min(W / vw, H / vh), dw = vw * sc, dh = vh * sc;
+  return { left0: (W - dw) / 2, top0: (H - dh) / 2, dw, dh };
+}
+
+// Frame on top of the video: the 9:16 cut-out (vertical export, Shorts, TikTok) or the zoom area.
+const crop = { on: false, mode: "vertical", x: 0.5, y: 0.5, factor: 2, range: null, geo: null };
+function enterCrop(mode = "vertical", range = null) {
   if (!video.videoWidth) return;
   crop.on = true;
+  crop.mode = mode;
+  crop.range = range;
+  if (mode === "zoom") crop.x = crop.y = 0.5;
   video.pause();
+  $("#crop-box").classList.toggle("zoom", mode === "zoom");
+  $("#crop-hint").textContent = t(mode === "zoom" ? "zoom_hint" : "crop_hint");
+  $("#crop-save span").textContent = t(mode === "zoom" ? "zoom_save" : mode === "vertical" ? "crop_save" : "crop_next");
+  $("#zoom-factors").classList.toggle("hidden", mode !== "zoom");
+  markZoomFactor();
   $("#crop-box").classList.remove("hidden");
   $("#crop-bar").classList.remove("hidden");
   layoutCrop();
@@ -764,34 +912,266 @@ function exitCrop() {
 }
 function layoutCrop() {
   if (!crop.on) return;
-  const wrap = $("#video-wrap"), box = $("#crop-box");
-  const W = wrap.clientWidth, H = wrap.clientHeight, vw = video.videoWidth, vh = video.videoHeight;
-  const sc = Math.min(W / vw, H / vh), dw = vw * sc, dh = vh * sc;
-  const left0 = (W - dw) / 2, top0 = (H - dh) / 2, bw = Math.min(dw, (dh * 9) / 16);
-  crop.geo = { dw, bw };
-  Object.assign(box.style, { width: `${bw}px`, height: `${dh}px`, top: `${top0}px`, left: `${left0 + (dw - bw) * crop.x}px` });
+  const box = $("#crop-box"), { left0, top0, dw, dh } = contentRect();
+  const zoom = crop.mode === "zoom";
+  const bw = zoom ? dw / crop.factor : Math.min(dw, (dh * 9) / 16), bh = zoom ? dh / crop.factor : dh;
+  crop.geo = { dw, dh, bw, bh };
+  Object.assign(box.style, { width: `${bw}px`, height: `${bh}px`, left: `${left0 + (dw - bw) * crop.x}px`,
+    top: `${top0 + (dh - bh) * crop.y}px` });
 }
+function markZoomFactor() {
+  $$("#zoom-factors .chip-opt").forEach((b) => {
+    b.textContent = `${fmtNum(+b.dataset.f)}×`;
+    b.classList.toggle("on", +b.dataset.f === crop.factor);
+  });
+}
+$$("#zoom-factors .chip-opt").forEach((b) => (b.onclick = () => { crop.factor = +b.dataset.f; markZoomFactor(); layoutCrop(); }));
 addEventListener("resize", layoutCrop);
 (() => {
   const box = $("#crop-box");
   let drag = null;
-  box.onpointerdown = (e) => { drag = { x: e.clientX, start: crop.x }; box.setPointerCapture(e.pointerId); };
+  const clamp01 = (v) => Math.min(1, Math.max(0, v));
+  box.onpointerdown = (e) => { drag = { x: e.clientX, y: e.clientY, sx: crop.x, sy: crop.y }; box.setPointerCapture(e.pointerId); };
   box.onpointermove = (e) => {
     if (!drag || !crop.geo) return;
-    const room = crop.geo.dw - crop.geo.bw;
-    crop.x = room > 0 ? Math.min(1, Math.max(0, drag.start + (e.clientX - drag.x) / room)) : 0.5;
+    const rx = crop.geo.dw - crop.geo.bw, ry = crop.geo.dh - crop.geo.bh;
+    crop.x = rx > 0.5 ? clamp01(drag.sx + (e.clientX - drag.x) / rx) : 0.5;
+    crop.y = ry > 0.5 ? clamp01(drag.sy + (e.clientY - drag.y) / ry) : 0.5;
     layoutCrop();
   };
   box.onpointerup = () => (drag = null);
 })();
 $("#crop-cancel").onclick = exitCrop;
-$("#crop-save").onclick = () => { const x = crop.x; exitCrop(); exportClip(state.current, "vertical", x); };
+$("#crop-save").onclick = () => {
+  const { mode, x, y, factor, range } = crop;
+  exitCrop();
+  if (mode === "zoom") addFx({ kind: "zoom", start: range[0], end: range[1], factor, x, y });
+  else if (mode === "vertical") exportClip(state.current, "vertical", x);
+  else upload(state.current, mode, x);
+};
+
+// ---------------------------------------------------------------- effects
+// Slow motion, zoom and texts. The player previews them live; "Save with effects" renders a new clip.
+const fx = { on: false, list: [], textKey: "", zoomCss: "" };
+const FX_SIZE = { s: 0.045, m: 0.07, l: 0.1 };
+
+function openFx() {
+  fx.on = true;
+  $("#fx-bar").classList.remove("hidden");
+  $("#edit-btn").classList.add("on");
+  drawFx();
+}
+function closeFxBar() {
+  fx.on = false;
+  $("#fx-bar").classList.add("hidden");
+  $("#edit-btn").classList.remove("on");
+  exitCrop();
+  drawFx();
+}
+/** Forget all effects (new clip, or leaving the player). */
+function resetFx() {
+  fx.list = [];
+  closeFxBar();
+  video.playbackRate = 1;
+  video.style.transform = "";
+  fx.zoomCss = "";
+  $("#fx-texts").replaceChildren();
+  fx.textKey = "";
+}
+$("#edit-btn").onclick = () => (fx.on ? $("#fx-close").onclick() : openFx());
+$("#fx-close").onclick = async () => {
+  if (fx.list.length && !(await modal({ title: t("fx_discard_title"), body: t("fx_discard_body"), ok: t("fx_discard_ok") }))) return;
+  resetFx();
+};
+
+/** Range for a new effect: the selection, or 3 s from the playhead. */
+function fxRange() {
+  if (trimmed()) return [tl.a, tl.b];
+  const a = Math.max(0, Math.min(video.currentTime, tl.dur - 3));
+  return [a, Math.min(tl.dur, a + 3)];
+}
+function addFx(e) {
+  fx.list.push(e);
+  if (trimmed()) setRange(0, tl.dur); // ready for the next range
+  drawFx();
+}
+function fxLabel(e) {
+  if (e.kind === "slow") return `${t("fx_slow")} ${fmtNum(e.speed)}×`;
+  if (e.kind === "zoom") return `${t("fx_zoom")} ${fmtNum(e.factor)}×`;
+  return e.text.split("\n")[0];
+}
+/** Effect bars under the timeline (rows so that they never overlap) and the edit bar. */
+function drawFx() {
+  const lane = $("#fx-lane");
+  lane.classList.toggle("hidden", !fx.list.length || !tl.dur);
+  const rows = [];
+  const items = fx.list.map((e, i) => ({ e, i })).sort((a, b) => a.e.start - b.e.start);
+  for (const it of items) {
+    let r = rows.findIndex((end) => end <= it.e.start + 1e-3);
+    if (r < 0) { r = rows.length; rows.push(0); }
+    rows[r] = it.e.end;
+    it.row = r;
+  }
+  lane.style.height = `${rows.length * 22}px`;
+  lane.replaceChildren(...items.map(({ e, i, row }) => {
+    const b = document.createElement("button");
+    b.className = `fx-item ${e.kind}`;
+    Object.assign(b.style, { left: `${(100 * e.start) / tl.dur}%`, width: `${(100 * (e.end - e.start)) / tl.dur}%`, top: `${row * 22}px` });
+    b.textContent = fxLabel(e);
+    b.title = `${fxLabel(e)} · ${fmtTime(e.start)} – ${fmtTime(e.end)}`;
+    b.onclick = (ev) => { ev.stopPropagation(); fxItemMenu(ev.clientX, ev.clientY, i); };
+    return b;
+  }));
+  const n = fx.list.length;
+  $("#fx-hint").textContent = n ? t(n === 1 ? "fx_count_one" : "fx_count", { n }) : t("fx_hint");
+  $("#fx-save").disabled = !n || $("#fx-save").dataset.busy === "1";
+  $("#export").classList.toggle("hidden", fx.on); // the handles pick effect ranges while editing
+}
+function fxItemMenu(x, y, i) {
+  const e = fx.list[i];
+  popMenu(x, y, [
+    ["play", "&#xE768;", t("fx_play_here")],
+    ...(e.kind === "text" ? [["edit", "&#xE8AC;", t("fx_edit_text")]] : []),
+    "-",
+    ["remove", "&#xE74D;", t("fx_remove"), "danger"],
+  ], async (a) => {
+    if (a === "play") { video.currentTime = e.start; video.play(); }
+    if (a === "remove") { fx.list.splice(i, 1); drawFx(); }
+    if (a === "edit") {
+      const v = await textDialog(e);
+      if (v) { Object.assign(e, v); drawFx(); }
+    }
+  });
+}
+
+$("#fx-slow").onclick = (ev) => {
+  ev.stopPropagation();
+  const r = ev.currentTarget.getBoundingClientRect(), range = fxRange();
+  popMenu(r.left, r.bottom + 4, [["0.5", "&#xE916;", `${fmtNum(0.5)}×`], ["0.25", "&#xE916;", `${fmtNum(0.25)}×`]],
+    (a) => addFx({ kind: "slow", start: range[0], end: range[1], speed: +a }));
+};
+$("#fx-zoom").onclick = () => enterCrop("zoom", fxRange());
+$("#fx-text").onclick = async () => {
+  const range = fxRange();
+  const v = await textDialog();
+  if (v) addFx({ kind: "text", start: range[0], end: range[1], ...v });
+};
+
+/** Text dialog: text, position, size. Returns { text, pos, size } or null. */
+async function textDialog(init = null) {
+  const box = document.createElement("div");
+  box.className = "fx-form";
+  const opts = (list, cur) => list.map(([v, l]) => `<option value="${v}"${v === cur ? " selected" : ""}>${esc(l)}</option>`).join("");
+  box.innerHTML = `<textarea rows="3" spellcheck="false" placeholder="${esc(t("fx_text_ph"))}"></textarea>
+    <div class="fx-row"><span>${esc(t("fx_pos"))}</span><select class="fx-pos">${opts([["top", t("pos_top")], ["middle", t("pos_middle")], ["bottom", t("pos_bottom")]], init ? init.pos : "bottom")}</select>
+    <span>${esc(t("fx_size"))}</span><select class="fx-size">${opts([["s", t("size_s")], ["m", t("size_m")], ["l", t("size_l")]], init ? init.size : "m")}</select></div>
+    <div class="hint">${esc(t("fx_text_hint"))}</div>`;
+  const ta = box.querySelector("textarea");
+  ta.value = init ? init.text : "";
+  const shown = modal({ title: t(init ? "fx_text_edit_title" : "fx_text_title"), body: box, ok: t(init ? "ok" : "fx_add") });
+  ta.focus();
+  if (!(await shown)) return null;
+  const text = ta.value.trim();
+  return text ? { text, pos: box.querySelector(".fx-pos").value, size: box.querySelector(".fx-size").value } : null;
+}
+
+/** Subtitles from an .srt file: one bottom text per entry. */
+function parseSrt(src) {
+  const out = [];
+  const time = (s) => { const m = s.trim().match(/^(\d+):(\d{1,2}):(\d{1,2})[,.](\d{1,3})$/); return m ? +m[1] * 3600 + +m[2] * 60 + +m[3] + +m[4].padEnd(3, "0") / 1000 : null; };
+  for (const block of src.replace(/^﻿/, "").replace(/\r/g, "").split(/\n\s*\n/)) {
+    const lines = block.split("\n").filter((l) => l.trim() !== "");
+    const at = lines.findIndex((l) => l.includes("-->"));
+    if (at < 0) continue;
+    const [a, b] = lines[at].split("-->").map((s) => time(s.split(" ").filter(Boolean)[0] || ""));
+    const text = lines.slice(at + 1).join("\n").replace(/<[^>]+>/g, "").replace(/\{\\[^}]*\}/g, "").trim();
+    if (a != null && b != null && b > a && text) out.push({ kind: "text", start: a, end: b, text, pos: "bottom", size: "s" });
+  }
+  return out;
+}
+$("#fx-srt").onclick = () => $("#fx-srt-file").click();
+$("#fx-srt-file").onchange = async (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  const subs = parseSrt(await file.text()).filter((s) => s.start < tl.dur)
+    .map((s) => ({ ...s, end: Math.min(s.end, tl.dur) }));
+  if (!subs.length) return toast(t("fx_srt_none"));
+  fx.list.push(...subs);
+  drawFx();
+  toast(t("fx_srt_loaded", { n: subs.length }));
+};
+
+$("#fx-save").onclick = async () => {
+  if (!fx.list.length || !state.current) return;
+  const btn = $("#fx-save"), label = $("#fx-save span");
+  btn.dataset.busy = "1";
+  btn.disabled = true;
+  label.textContent = t("exporting");
+  video.pause();
+  toast(t("exporting"), true);
+  try {
+    const out = await run("render_edit", { path: state.current, effects: fx.list });
+    resetFx();
+    toast(t("exported", { f: out.split("\\").pop() }));
+    await loadClips();
+    openClip(out);
+  } catch { $("#toast").classList.add("hidden"); }
+  btn.dataset.busy = "0";
+  label.textContent = t("fx_save");
+  drawFx();
+};
+
+/** Live preview: speed, zoom (same easing as the export) and texts at the current time. */
+function fxPreview() {
+  requestAnimationFrame(fxPreview);
+  if (state.view !== "player" || !tl.dur) return;
+  const now = video.currentTime;
+  let rate = 1;
+  for (const e of fx.list) if (e.kind === "slow" && now >= e.start && now < e.end) rate = Math.min(rate, e.speed);
+  if (video.playbackRate !== rate) video.playbackRate = rate;
+  const rect = contentRect();
+  const z = crop.on ? null : fx.list.find((e) => e.kind === "zoom" && now >= e.start && now < e.end);
+  let css = "";
+  if (z) {
+    const r = Math.min(0.3, Math.max(0.01, (z.end - z.start) / 3));
+    const k = Math.min(1, Math.max(0, Math.min((now - z.start) / r, (z.end - now) / r)));
+    const zoom = 1 + (z.factor - 1) * k * k * (3 - 2 * k);
+    css = `${rect.left0 + z.x * rect.dw}px ${rect.top0 + z.y * rect.dh}px|scale(${zoom.toFixed(4)})`;
+  }
+  if (css !== fx.zoomCss) {
+    fx.zoomCss = css;
+    const [origin, transform] = css ? css.split("|") : ["", ""];
+    video.style.transformOrigin = origin;
+    video.style.transform = transform;
+  }
+  const active = fx.list.filter((e) => e.kind === "text" && now >= e.start && now < e.end);
+  const key = `${active.map((e) => fx.list.indexOf(e)).join(",")}|${rect.left0}|${rect.top0}|${rect.dw}|${rect.dh}|${active.map((e) => e.text + e.pos + e.size).join("|")}`;
+  if (key === fx.textKey) return;
+  fx.textKey = key;
+  const box = $("#fx-texts");
+  Object.assign(box.style, { left: `${rect.left0}px`, top: `${rect.top0}px`, width: `${rect.dw}px`, height: `${rect.dh}px` });
+  box.replaceChildren(...active.map((e) => {
+    const d = document.createElement("div");
+    const fs = Math.max(6, rect.dh * (FX_SIZE[e.size] || FX_SIZE.m)), bw = Math.max(1, fs * 0.07);
+    d.className = `fx-txt ${e.pos}`;
+    d.textContent = e.text;
+    d.style.fontSize = `${fs}px`;
+    d.style.textShadow = [[-1, -1], [1, -1], [-1, 1], [1, 1], [0, -1.4], [0, 1.4], [-1.4, 0], [1.4, 0]]
+      .map(([x, y]) => `${x * bw}px ${y * bw}px 0 rgba(0,0,0,.85)`).join(",") + `,0 ${bw * 1.5}px ${bw * 2}px rgba(0,0,0,.4)`;
+    if (e.pos === "top") d.style.top = `${rect.dh * 0.06}px`;
+    else if (e.pos === "bottom") d.style.bottom = `${rect.dh * 0.06}px`;
+    return d;
+  }));
+}
+requestAnimationFrame(fxPreview);
+video.preservesPitch = false; // slow motion sounds deeper, like the export
 function releaseVideo() {
   video.pause();
   video.removeAttribute("src");
   video.load();
 }
-video.onloadedmetadata = () => { tl.dur = video.duration; tl.a = 0; tl.b = tl.dur; drawTimeline(); };
+video.onloadedmetadata = () => { tl.dur = video.duration; tl.a = 0; tl.b = tl.dur; drawTimeline(); drawFx(); };
 video.ontimeupdate = () => {
   if (trimmed() && !video.paused && video.currentTime >= tl.b) video.currentTime = tl.a; // loop inside the selection
   drawTimeline();
@@ -829,7 +1209,7 @@ function drawTimeline() {
   $("#reset").classList.toggle("hidden", !isTrim);
   $("#sel-label").textContent = isTrim
     ? t("sel", { a: fmtTime(tl.a), b: fmtTime(tl.b), d: (tl.b - tl.a).toFixed(1) })
-    : t("sel_hint");
+    : t(fx.on ? "fx_sel_hint" : "sel_hint");
 }
 addEventListener("resize", drawTimeline);
 
@@ -854,7 +1234,7 @@ $("#play").onclick = togglePlay;
 $("#set-in").onclick = () => setRange(video.currentTime, tl.b);
 $("#set-out").onclick = () => setRange(tl.a, video.currentTime);
 $("#reset").onclick = () => setRange(0, tl.dur);
-$("#back").onclick = () => go("clips");
+$("#back").onclick = () => leavePlayerTo("clips");
 $("#volume").oninput = (e) => { video.volume = e.target.value / 100; paintRange(e.target); };
 $$(".player-head [data-act]").forEach((b) => (b.onclick = () => state.current && clipAction(b.dataset.act, state.current)));
 
@@ -879,7 +1259,7 @@ document.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   const actions = { " ": togglePlay, arrowleft: () => step(-5), arrowright: () => step(5), ",": () => step(-1 / 30),
     ".": () => step(1 / 30), i: () => setRange(video.currentTime, tl.b), o: () => setRange(tl.a, video.currentTime),
-    escape: () => go("clips") };
+    escape: () => (crop.on ? exitCrop() : leavePlayerTo("clips")) };
   if (actions[k]) { e.preventDefault(); actions[k](); }
 });
 
@@ -991,6 +1371,10 @@ function buildSettings() {
       row(t("s_cleanup_gb"), t("h_cleanup"), sel("cleanup_max_gb", [[0, t("unlimited")], ...[10, 25, 50, 100, 250].map((n) => [n, `${n} GB`])], "narrow")),
       row("", "", `<span class="muted" id="cleanup-result"></span><button id="cleanup-now" class="ghost">${esc(t("cleanup_now"))}</button>`),
     ]) +
+    group(t("g_bestof"), [
+      row(t("s_bestof"), t("h_bestof"), sw("bestof_weekly")),
+      row(t("s_bestof_now"), t("h_bestof_now"), `<span class="muted" id="bestof-result"></span><button id="bestof-now" class="ghost">${esc(t("bestof_now"))}</button>`),
+    ]) +
     group(t("g_updates"), [
       row(t("version", { v: state.info ? state.info.version : "" }), "",
         `<span class="muted" id="upd-result"></span><button id="upd-check" class="ghost">${esc(t("upd_check_now"))}</button>`),
@@ -1003,7 +1387,19 @@ function buildSettings() {
   $("#preview").onclick = previewMonitor;
   $("#logs").onclick = () => invoke("clip_action", { action: "logs", path: "" });
   for (const id of ["hotkey", "hotkey_long", "hotkey_screenshot"]) $(`#${id}`).onclick = () => captureHotkey(id);
-  $$(".chip-opt").forEach((b) => (b.onclick = () => { b.classList.toggle("on"); setDirty(true); }));
+  $$("#settings-groups .chip-opt").forEach((b) => (b.onclick = () => { b.classList.toggle("on"); setDirty(true); }));
+  $("#bestof-now").onclick = async () => {
+    const btn = $("#bestof-now"), out = $("#bestof-result");
+    btn.disabled = true;
+    out.textContent = t("bestof_making");
+    try {
+      const p = await invoke("make_bestof");
+      out.textContent = "";
+      await loadClips();
+      openClip(p);
+    } catch (e) { out.textContent = String(e); }
+    btn.disabled = false;
+  };
   $("#cleanup-now").onclick = async () => {
     const [n, bytes] = await invoke("cleanup_now");
     $("#cleanup-result").textContent = t("cleanup_done", { n, size: fmtSize(bytes) });
@@ -1029,7 +1425,7 @@ function fillSettings() {
   for (const k of ["language", "clip_seconds", "clip_seconds_long", "buffer_seconds", "output_dir", "fps", "codec", "encoder",
     "quality", "max_bitrate_mbps", "game_audio_device", "mic_device", "discord_webhook", "cleanup_days", "cleanup_max_gb"]) $(`#${k}`).value = c[k];
   for (const k of ["draw_mouse", "game_audio", "mic", "start_buffer_on_launch", "sound_feedback", "auto_game", "bitrate_auto",
-    "update_check", "overlay", "auto_clips", "capture_window", "separate_tracks"]) $(`#${k}`).checked = c[k];
+    "update_check", "overlay", "auto_clips", "capture_window", "separate_tracks", "bestof_weekly"]) $(`#${k}`).checked = c[k];
   $("#monitor").value = c.monitor_auto ? "auto" : String(c.monitor);
   $("#riot_name").value = c.riot_name || "";
   for (const [game, list] of [["cs2", c.auto_cs2 || []], ["lol", c.auto_lol || []], ["valorant", c.auto_valorant || []]]) {
@@ -1121,6 +1517,7 @@ function collect() {
     discord_webhook: $("#discord_webhook").value.trim(),
     cleanup_days: n("cleanup_days"),
     cleanup_max_gb: n("cleanup_max_gb"),
+    bestof_weekly: $("#bestof_weekly").checked,
     update_check: $("#update_check").checked,
   };
 }

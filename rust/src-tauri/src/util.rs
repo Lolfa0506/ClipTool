@@ -154,26 +154,67 @@ pub fn move_to_recycle_bin(path: &Path) -> bool {
 
 /// Put a file on the clipboard like Explorer does (paste into Discord, Explorer, ...).
 pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
+    set_clipboard(path, false)
+}
+
+/// The file and also its path as text: Ctrl+V in a browser's "choose file" dialog pastes the
+/// path into the file name box (used for uploads).
+pub fn copy_file_and_path_to_clipboard(path: &Path) -> Result<(), String> {
+    set_clipboard(path, true)
+}
+
+/// Global memory block with `bytes` from `write` (owned by the clipboard once set).
+unsafe fn global_block(bytes: usize, write: impl FnOnce(*mut u8)) -> Result<HANDLE, String> {
+    let mem = GlobalAlloc(GMEM_MOVEABLE, bytes).map_err(|e| e.to_string())?;
+    let ptr = GlobalLock(mem) as *mut u8;
+    if ptr.is_null() {
+        return Err("GlobalLock fehlgeschlagen".into());
+    }
+    write(ptr);
+    let _ = GlobalUnlock(mem);
+    Ok(HANDLE(mem.0))
+}
+
+fn set_clipboard(path: &Path, with_text: bool) -> Result<(), String> {
+    const CF_UNICODETEXT: u32 = 13;
     const CF_HDROP: u32 = 15;
     let mut list = wide(path.as_os_str());
     list.push(0);
     let header = std::mem::size_of::<DROPFILES>();
-    let bytes = header + list.len() * 2;
     unsafe {
-        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes).map_err(|e| e.to_string())?;
-        let ptr = GlobalLock(mem) as *mut u8;
-        if ptr.is_null() {
-            return Err("GlobalLock fehlgeschlagen".into());
-        }
-        let df = ptr as *mut DROPFILES;
-        (*df) = DROPFILES { pFiles: header as u32, fWide: true.into(), ..Default::default() };
-        std::ptr::copy_nonoverlapping(list.as_ptr() as *const u8, ptr.add(header), list.len() * 2);
-        let _ = GlobalUnlock(mem);
+        let drop = global_block(header + list.len() * 2, |ptr| {
+            let df = ptr as *mut DROPFILES;
+            (*df) = DROPFILES { pFiles: header as u32, fWide: true.into(), ..Default::default() };
+            std::ptr::copy_nonoverlapping(list.as_ptr() as *const u8, ptr.add(header), list.len() * 2);
+        })?;
+        let text = if with_text {
+            let w = wide(path.as_os_str());
+            Some(global_block(w.len() * 2, |ptr| std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, ptr, w.len() * 2))?)
+        } else {
+            None
+        };
         OpenClipboard(HWND::default()).map_err(|e| e.to_string())?;
         let _ = EmptyClipboard();
-        let res = SetClipboardData(CF_HDROP, HANDLE(mem.0));
+        let res = SetClipboardData(CF_HDROP, drop);
+        if let (Ok(_), Some(text)) = (&res, text) {
+            let _ = SetClipboardData(CF_UNICODETEXT, text);
+        }
         let _ = CloseClipboard();
         res.map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+/// Open a web page in the default browser. CLIPTOOL_NO_BROWSER=1 only logs it (tests).
+pub fn open_url(url: &str) {
+    if std::env::var_os("CLIPTOOL_NO_BROWSER").is_some() {
+        log::info!("would open {url}");
+        return;
+    }
+    let u = wide(url);
+    let verb = wide("open");
+    unsafe {
+        ShellExecuteW(HWND::default(), PCWSTR(verb.as_ptr()), PCWSTR(u.as_ptr()), PCWSTR::null(), PCWSTR::null(),
+                      SW_SHOWNORMAL);
     }
 }
 

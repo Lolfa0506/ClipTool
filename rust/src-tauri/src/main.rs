@@ -2,8 +2,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod bestof;
 mod config;
 mod display;
+mod edits;
 mod events;
 mod exports;
 mod games;
@@ -12,6 +14,7 @@ mod i18n;
 mod library;
 mod media;
 mod overlay;
+mod phone;
 mod recorder;
 mod share;
 mod updater;
@@ -56,6 +59,8 @@ struct AppState {
     updating: AtomicBool,
     /// CS2 game state integration: "ok", "missing" or an error text.
     cs2_status: Mutex<String>,
+    /// A best-of montage is being made.
+    bestof_busy: AtomicBool,
 }
 
 #[derive(Serialize, Clone)]
@@ -340,11 +345,17 @@ fn update_flow(app: AppHandle) {
 /// user's OK: a found update shows a dialog and a box in the window.
 fn update_watch(app: AppHandle) {
     std::thread::sleep(std::time::Duration::from_secs(15));
+    let started = std::time::Instant::now();
     let mut last_check: Option<std::time::Instant> = None;
     let mut last_cleanup: Option<std::time::Instant> = None;
     loop {
         let st = state(&app);
         let cfg = st.cfg.lock().unwrap().clone();
+        // The best-of re-encodes for a minute or two: not right at start, not while a game runs.
+        if cfg.bestof_weekly && started.elapsed() >= std::time::Duration::from_secs(105)
+            && st.game.lock().unwrap().is_none() {
+            weekly_bestof(&app);
+        }
         if cfg.update_check && last_check.map_or(true, |c| c.elapsed() >= std::time::Duration::from_secs(6 * 3600)) {
             last_check = Some(std::time::Instant::now());
             let _ = check_and_store(&app);
@@ -543,6 +554,171 @@ async fn share_discord(app: AppHandle, path: String, start: f64, end: f64) -> Re
         res?;
         log::info!("sent to Discord: {}", src.display());
         Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Slow motion, zoom and texts, saved as a new clip next to the original.
+#[tauri::command]
+async fn render_edit(app: AppHandle, path: String, effects: Vec<edits::Effect>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let src = PathBuf::from(&path);
+        let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
+        let dst = exports::sibling(&src, t("edit_suffix"), "mp4");
+        edits::render(&ffmpeg, &quality_args(&app)?, &src, &dst, &effects)?;
+        log::info!("edit with {} effects: {}", effects.len(), dst.display());
+        Ok(dst.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Favorites and auto clips recorded in [from, to), for a best-of.
+fn bestof_candidates(app: &AppHandle, from: i64, to: i64) -> Result<Vec<bestof::Candidate>, String> {
+    let ffmpeg = state(app).recorder.ensure_ffmpeg()?;
+    let root = clip_root(app);
+    let mut out = Vec::new();
+    for (p, _, mtime) in library::files(&root) {
+        if !bestof::is_clip(&root, &p) {
+            continue;
+        }
+        let (game, date, title) = describe(&p, mtime);
+        if date < from || date >= to {
+            continue;
+        }
+        let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let rest = title.strip_prefix(&format!("{game} · ")).unwrap_or("");
+        let favorite = library::is_favorite(&library::key(&root, &p));
+        let Some(score) = bestof::score(&game, &stem, rest, favorite) else { continue };
+        let duration = cached_meta(&p).1.or_else(|| media::probe_duration(&ffmpeg, &p)).unwrap_or(0.0);
+        out.push(bestof::Candidate { path: p, date, score, duration });
+    }
+    Ok(out)
+}
+
+/// Montage of the best clips from [from, to). Ok(None): fewer than two candidates.
+fn bestof_flow(app: &AppHandle, from: i64, to: i64, label: &str) -> Result<Option<(PathBuf, usize)>, String> {
+    let st = state(app);
+    if st.bestof_busy.swap(true, Ordering::SeqCst) {
+        return Err(t("bestof_busy").into());
+    }
+    let result = (|| {
+        let Some(list) = bestof::pick(bestof_candidates(app, from, to)?) else { return Ok(None) };
+        let ffmpeg = st.recorder.ensure_ffmpeg()?;
+        let dst = clip_root(app).join(bestof::file_name(label));
+        exports::montage(&ffmpeg, &quality_args(app)?, &bestof::paths(&list), &dst)?;
+        log::info!("best-of with {} clips: {}", list.len(), dst.display());
+        Ok(Some((dst, list.len())))
+    })();
+    st.bestof_busy.store(false, Ordering::SeqCst);
+    result
+}
+
+/// Best-of of the last 7 days, made now.
+#[tauri::command]
+async fn make_bestof(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use chrono::Datelike;
+        let now = chrono::Local::now();
+        let label = tf("bestof_label", &[("w", &now.iso_week().week().to_string())]);
+        match bestof_flow(&app, now.timestamp() - 7 * 86_400, now.timestamp() + 60, &label)? {
+            Some((p, _)) => Ok(p.to_string_lossy().into_owned()),
+            None => Err(t("bestof_too_few").into()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Once a week (from Monday on, when no game runs): best-of of the week before.
+fn weekly_bestof(app: &AppHandle) {
+    let (key, week, from, to) = bestof::previous_week(chrono::Local::now());
+    if bestof::is_done(&key) {
+        return;
+    }
+    let label = tf("bestof_label", &[("w", &week.to_string())]);
+    match bestof_flow(app, from, to, &label) {
+        Ok(Some((p, n))) => {
+            bestof::mark_done(&key);
+            notify(app, t("bestof_title"), &tf("bestof_done", &[("l", &label), ("n", &n.to_string())]));
+            let _ = app.emit("clip-saved", ClipSaved { path: Some(p.to_string_lossy().into_owned()), error: None });
+        }
+        Ok(None) => {
+            log::info!("best-of {key}: not enough clips");
+            bestof::mark_done(&key);
+        }
+        Err(e) if e == t("bestof_busy") => {}
+        Err(e) => {
+            log::warn!("best-of {key} failed: {e}");
+            bestof::mark_done(&key); // no retry every minute
+        }
+    }
+}
+
+/// Offer clips to a phone in the home network. Returns the address and its QR code.
+#[tauri::command]
+fn phone_share(paths: Vec<String>) -> Result<phone::ShareInfo, String> {
+    let items = paths
+        .iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .map(|p| {
+            let mtime = p.metadata().ok().and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+            let (game, _, title) = describe(&p, mtime);
+            let video = p.extension().map(|e| e.eq_ignore_ascii_case("mp4")).unwrap_or(false);
+            let poster = if video { cached_meta(&p).0 } else { None };
+            let title = if game.is_empty() && title.is_empty() { p.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { title };
+            phone::Item { path: p, title, poster }
+        })
+        .collect();
+    phone::start(items)
+}
+
+#[tauri::command]
+fn phone_stop() {
+    phone::stop();
+}
+
+/// Get a clip ready for YouTube, YouTube Shorts or TikTok: export it if needed (9:16 for
+/// Shorts and TikTok, H.264), copy the file and its path, and open the upload page.
+#[tauri::command]
+async fn upload_prepare(app: AppHandle, path: String, target: String, start: f64, end: f64, x: f64) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = state(&app);
+        let src = PathBuf::from(&path);
+        let ffmpeg = st.recorder.ensure_ffmpeg()?;
+        let dur = media::probe_duration(&ffmpeg, &src).ok_or_else(|| t("file_missing").to_string())?;
+        let (start, end) = (start.max(0.0), end.min(dur));
+        let full = start <= 0.05 && end >= dur - 0.05;
+        let (file, url) = match target.as_str() {
+            "youtube" => {
+                let file = if full {
+                    src.clone()
+                } else {
+                    let dst = exports::sibling(&src, t("trim_suffix"), "mp4");
+                    media::export_trim(&ffmpeg, &src, &dst, start, end, &quality_args(&app)?)?;
+                    dst
+                };
+                (file, "https://www.youtube.com/upload")
+            }
+            "shorts" | "tiktok" => {
+                if target == "shorts" && end - start > 180.5 {
+                    return Err(t("shorts_too_long").to_string());
+                }
+                let (fam, _) = st.recorder.pick_encoder()?;
+                let q = st.cfg.lock().unwrap().quality.saturating_sub(2).max(14);
+                let dst = exports::sibling(&src, t("vertical_suffix"), "mp4");
+                exports::vertical(&ffmpeg, &media::encode_args(&fam, exports::h264(&fam), q), &src, &dst, start, end, x)?;
+                (dst, if target == "shorts" { "https://www.youtube.com/upload" } else { "https://www.tiktok.com/tiktokstudio/upload" })
+            }
+            other => return Err(format!("unknown upload target {other}")),
+        };
+        util::copy_file_and_path_to_clipboard(&file)?;
+        util::open_url(url);
+        log::info!("upload {target}: {}", file.display());
+        Ok(file.to_string_lossy().into_owned())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -952,6 +1128,7 @@ fn quit_app(app: AppHandle) {
 }
 
 fn quit(app: &AppHandle) {
+    phone::stop();
     let st = state(app);
     st.hotkeys.lock().unwrap().clear();
     st.recorder.stop();
@@ -1036,6 +1213,7 @@ fn main() {
                 update: Mutex::new(None),
                 updating: AtomicBool::new(false),
                 cs2_status: Mutex::new(String::new()),
+                bestof_busy: AtomicBool::new(false),
                 tray_hint_shown: AtomicBool::new(false),
             });
             // Main window from tauri.conf.json. CLIPTOOL_DEVTOOLS_PORT opens a local
@@ -1126,7 +1304,8 @@ fn main() {
             get_info, get_config, get_encoder, list_devices, get_autostart, apply_settings, toggle_recording,
             save_clip, hotkey_capture, list_clips, clip_meta, clip_action, rename_clip, trim_clip,
             preview_monitor, quit_app, list_monitors, check_update, install_update, export_clip, make_montage,
-            share_discord, set_favorite, set_tags, cleanup_now, take_screenshot
+            share_discord, set_favorite, set_tags, cleanup_now, take_screenshot, render_edit, make_bestof,
+            phone_share, phone_stop, upload_prepare
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClipTool");

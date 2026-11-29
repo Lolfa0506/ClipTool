@@ -19,8 +19,9 @@ DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 ; Per-user install by default (no admin prompt); the dialog allows "for all users".
+; /CURRENTUSER and /ALLUSERS on the command line pick it without the dialog (winget scopes).
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequiredOverridesAllowed=dialog commandline
 OutputDir=..\dist
 OutputBaseFilename=ClipTool-Setup-{#AppVersion}
 SetupIconFile=..\src-tauri\icons\icon.ico

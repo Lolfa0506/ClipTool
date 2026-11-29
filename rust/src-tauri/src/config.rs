@@ -99,6 +99,8 @@ pub struct Config {
     pub cleanup_days: u32,
     /// Keep the clip folder below this size in GB (0 = no limit). Favorites are kept.
     pub cleanup_max_gb: u32,
+    /// Every Monday a montage of the best clips of the past week ("Best-of").
+    pub bestof_weekly: bool,
 }
 
 impl Default for Config {
@@ -145,6 +147,7 @@ impl Default for Config {
             discord_webhook: String::new(),
             cleanup_days: 0,
             cleanup_max_gb: 0,
+            bestof_weekly: true,
         }
     }
 }

@@ -7,14 +7,18 @@ use crate::i18n::{t, tf};
 use crate::media;
 use crate::util::hidden_command;
 
-struct Probe {
-    duration: f64,
-    width: u32,
-    height: u32,
-    audio: bool,
+pub(crate) struct Probe {
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
+    pub audio: bool,
+    /// Frame rate as ffmpeg prints it, e.g. "60" or "59.94".
+    pub fps: String,
+    /// Sample rate of the first audio track.
+    pub sample_rate: u32,
 }
 
-fn probe(ffmpeg: &Path, path: &Path) -> Result<Probe, String> {
+pub(crate) fn probe(ffmpeg: &Path, path: &Path) -> Result<Probe, String> {
     let out = hidden_command(ffmpeg).arg("-hide_banner").arg("-i").arg(path).stdout(Stdio::null()).output()
         .map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&out.stderr);
@@ -23,11 +27,22 @@ fn probe(ffmpeg: &Path, path: &Path) -> Result<Probe, String> {
         .captures(&text)
         .map(|c| (c[1].parse().unwrap_or(1920), c[2].parse().unwrap_or(1080)))
         .unwrap_or((1920, 1080));
+    let fps = regex::Regex::new(r"Video: .*?, (\d+(?:\.\d+)?) fps").unwrap()
+        .captures(&text)
+        .map(|c| c[1].to_string())
+        .filter(|f| f.parse::<f64>().map(|v| v >= 1.0 && v <= 1000.0).unwrap_or(false))
+        .unwrap_or_else(|| "60".into());
+    let sample_rate = regex::Regex::new(r"Audio: .*?, (\d{4,6}) Hz").unwrap()
+        .captures(&text)
+        .and_then(|c| c[1].parse().ok())
+        .unwrap_or(48000);
     Ok(Probe {
         duration: media::probe_duration(ffmpeg, path).ok_or_else(|| t("file_missing").to_string())?,
-        width,
-        height,
+        width: width - width % 2,
+        height: height - height % 2,
         audio: text.contains("Audio:"),
+        fps,
+        sample_rate,
     })
 }
 
@@ -46,7 +61,7 @@ fn s(v: &[&str]) -> Vec<String> {
 }
 
 /// H.264 encoder of the same family as the recording (Discord and phones play H.264 everywhere).
-fn h264(family: &str) -> &'static str {
+pub(crate) fn h264(family: &str) -> &'static str {
     match family.trim_end_matches("-dl") {
         "nvenc" => "h264_nvenc",
         "amf" => "h264_amf",

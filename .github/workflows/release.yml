@@ -1,0 +1,92 @@
+# Builds ClipTool on a GitHub runner and publishes the release, so a new version can go
+# out without the developer's PC: GitHub website or app -> Actions -> Release -> Run workflow.
+# The same steps as rust/release.ps1 on a PC (the workflow runs that script).
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Neue Version, z. B. 2.5.1"
+        required: true
+      notes:
+        description: "Was neu ist – mehrere Punkte mit | trennen"
+        required: false
+        default: ""
+      publish:
+        description: "Veröffentlichen (aus = nur bauen und als Download zum Testen ablegen)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-2025
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: FFmpeg (the build ClipTool ships, checked against its SHA-256)
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\ffmpeg.zip"
+          Invoke-WebRequest "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build.zip" -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($hash -ne "F9A83BE8F97B8989A223A15E4AF234ACCD0842BACF7C126AF5A3AAE759785E48") { throw "ffmpeg zip checksum $hash" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          $entry = $archive.Entries | Where-Object FullName -like "*/bin/ffmpeg.exe" | Select-Object -First 1
+          $exe = "$env:RUNNER_TEMP\ffmpeg\ffmpeg.exe"
+          New-Item -ItemType Directory (Split-Path $exe) -Force | Out-Null
+          [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $exe, $true)
+          $archive.Dispose()
+          $exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          if ($exeHash -ne "3AB4A9C404504EBFF6662D6A48661DB952F88EE7FB7D5949A711CAD7A763B2CF") { throw "ffmpeg.exe checksum $exeHash" }
+          "CLIPTOOL_FFMPEG=$exe" >> $env:GITHUB_ENV
+
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { throw "Inno Setup missing" }
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/src-tauri
+
+      - name: Build and publish
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          NOTES: ${{ inputs.notes }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          $notes = @($env:NOTES -split '\|' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+          if ($env:PUBLISH -eq "true") {
+            & .\rust\release.ps1 -Version $env:VERSION -Notes $notes
+          } else {
+            & .\rust\release.ps1 -Version $env:VERSION -Notes $notes -BuildOnly
+          }
+
+      - name: Keep the files (7 days)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClipTool-${{ inputs.version }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            rust/dist/ClipTool-Setup-*.exe
+            rust/dist/ClipTool-*.zip
+            rust/src-tauri/target/release/cliptool.exe

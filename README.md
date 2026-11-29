@@ -23,6 +23,10 @@ Clipping-App für Games unter Windows. ClipTool nimmt im Hintergrund auf, währe
 - **Automatische Kill-Clips** in CS2, League of Legends und VALORANT (wählbar: 1K bis Ace, Knife in CS2), **Screenshot-Hotkey**, **zweiter Hotkey** für lange Clips.
 - **Exporte:** für Discord unter 10 MB, Hochformat 9:16, GIF, Montage. **An Discord senden** per Webhook.
 - **Favoriten, Tags, Sortierung**, automatisches Aufräumen alter Clips, Hinweis im Spiel beim Speichern.
+- **Bearbeiten:** Zeitlupe, Zoom und Text (auch Untertitel aus .srt-Dateien), mit Live-Vorschau im Player.
+- **Best-of der Woche:** Jeden Montag eine Montage aus Favoriten und Auto-Clips der Vorwoche.
+- **Aufs Handy:** QR-Code scannen und Clips im selben WLAN aufs Handy laden, ohne Cloud.
+- **Hochladen:** Clip für YouTube, YouTube Shorts oder TikTok (9:16) vorbereiten; die Upload-Seite öffnet sich, der Clip ist schon kopiert.
 
 ## Projekt
 
@@ -43,4 +47,4 @@ ClipTool records in the background while you play. Press a hotkey (default **Alt
 
 **[Download the latest version](../../releases/latest)** and run `ClipTool-Setup-….exe`. If Windows says "Windows protected your PC", click **More info** → **Run anyway** (the app is not signed with a paid certificate). Choose "Install for me only", so no admin rights are needed. Requires Windows 10 or 11, 64-bit.
 
-Features: automatic game detection (recording starts and stops with the game), GPU encoding, game sound and microphone, automatic monitor and bitrate, clip gallery with player and frame-accurate trimming, copy-to-Discord, German and English, five themes.
+Features: automatic game detection (recording starts and stops with the game), GPU encoding, game sound and microphone, automatic monitor and bitrate, automatic kill clips (VALORANT, CS2, League of Legends), clip gallery with player and frame-accurate trimming, slow motion, zoom and text, a weekly best-of montage, exports for Discord, TikTok and YouTube, sending clips to your phone over Wi-Fi, German and English, five themes.

@@ -51,6 +51,7 @@
       <div id="select-bar" class="select-bar hidden">
         <span id="select-count"></span>
         <div class="spacer"></div>
+        <button id="sel-phone" class="ghost"><i>&#xE8EA;</i><span data-i18n="phone_send"></span></button>
         <button id="sel-montage" class="primary"><span data-i18n="make_montage"></span></button>
         <button id="sel-delete" class="ghost"><span data-i18n="p_delete"></span></button>
         <button id="sel-clear" class="ghost"><span data-i18n="cancel"></span></button>
@@ -67,19 +68,35 @@
         <button id="back" class="ghost" data-i18n-title="tip_back"><i>&#xE72B;</i><span data-i18n="nav_clips"></span></button>
         <h2 id="player-title"></h2>
         <div class="spacer"></div>
+        <button id="edit-btn" class="ghost"><i>&#xE70F;</i><span data-i18n="fx_edit"></span></button>
         <button id="export-menu" class="ghost"><i>&#xEDE1;</i><span data-i18n="export_menu"></span></button>
         <button data-act="favorite" id="fav-btn" class="icon-btn" data-i18n-title="favorite"><i>&#xE734;</i></button>
+        <button data-act="phone" class="icon-btn" data-i18n-title="phone_send"><i>&#xE8EA;</i></button>
         <button data-act="copy" class="icon-btn" data-i18n-title="tip_copy"><i>&#xE8C8;</i></button>
         <button data-act="reveal" class="icon-btn" data-i18n-title="p_reveal"><i>&#xE838;</i></button>
         <button data-act="rename" class="icon-btn" data-i18n-title="p_rename"><i>&#xE8AC;</i></button>
         <button data-act="delete" class="icon-btn danger" data-i18n-title="tip_delete"><i>&#xE74D;</i></button>
       </header>
-      <div class="video-wrap" id="video-wrap"><video id="video" preload="auto"></video><div id="crop-box" class="crop-box hidden"></div></div>
+      <div class="video-wrap" id="video-wrap"><video id="video" preload="auto"></video><div id="fx-texts" class="fx-texts"></div><div id="crop-box" class="crop-box hidden"></div></div>
       <div id="crop-bar" class="crop-bar hidden">
-        <span data-i18n="crop_hint"></span>
+        <span id="crop-hint" data-i18n="crop_hint"></span>
+        <div id="zoom-factors" class="chips hidden">
+          <button class="chip-opt" data-f="1.5"></button><button class="chip-opt" data-f="2"></button><button class="chip-opt" data-f="3"></button>
+        </div>
         <div class="spacer"></div>
         <button id="crop-cancel" class="ghost"><span data-i18n="cancel"></span></button>
         <button id="crop-save" class="primary"><span data-i18n="crop_save"></span></button>
+      </div>
+      <div id="fx-bar" class="fx-bar hidden">
+        <button id="fx-slow" class="ghost"><i>&#xE916;</i><span data-i18n="fx_slow"></span></button>
+        <button id="fx-zoom" class="ghost"><i>&#xE8A3;</i><span data-i18n="fx_zoom"></span></button>
+        <button id="fx-text" class="ghost"><i>&#xE8D2;</i><span data-i18n="fx_text"></span></button>
+        <button id="fx-srt" class="ghost" data-i18n-title="fx_srt_tip"><i>&#xE8C1;</i><span data-i18n="fx_srt"></span></button>
+        <input id="fx-srt-file" type="file" accept=".srt" class="hidden">
+        <span id="fx-hint" class="muted"></span>
+        <div class="spacer"></div>
+        <button id="fx-close" class="ghost"><span data-i18n="fx_close"></span></button>
+        <button id="fx-save" class="primary" disabled><span data-i18n="fx_save"></span></button>
       </div>
       <div id="timeline" class="timeline">
         <div class="track"></div>
@@ -89,6 +106,7 @@
         <div id="handle-b" class="handle"></div>
         <div id="playhead" class="playhead"></div>
       </div>
+      <div id="fx-lane" class="fx-lane hidden"></div>
       <div class="controls">
         <button id="play" class="icon-btn" data-i18n-title="tip_play"><i>&#xE768;</i></button>
         <span id="time" class="time">0:00 / 0:00</span>

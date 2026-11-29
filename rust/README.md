@@ -9,6 +9,15 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.5
+
+- **Bearbeiten im Player** (`edits.rs`): Zeitlupe (0,5× oder 0,25×, der Ton wird tiefer), Zoom (1,5×, 2×, 3×, weich ein- und ausgeblendet) und Text (oben, Mitte, unten; drei Größen; mehrere Zeilen). Untertitel lassen sich aus einer `.srt`-Datei laden. Der Player zeigt alles live; „Mit Effekten speichern“ rendert einen neuen Clip `…_bearbeitet.mp4` in einem ffmpeg-Lauf: Der Clip wird an den Effekt-Grenzen in Abschnitte geteilt (jeder Abschnitt ist ein eigener Eingang mit `-ss`/`-t`, also nichts im Speicher gepuffert), Zoom per `zoompan`, Zeitlupe per `setpts`/`asetrate`, danach `concat` und `drawtext` (Text aus Dateien im Arbeitsordner, daher kein Escaping von Pfaden oder Text nötig).
+- **Best-of der Woche** (`bestof.rs`): Jeden Montag (sobald kein Spiel läuft) eine Montage der Vorwoche aus Favoriten und Auto-Clips, nach Punkten sortiert (Favorit, Ace, 4K …), höchstens 12 Clips und 4 Minuten, in Aufnahme-Reihenfolge. Erledigte Wochen stehen in `bestof.json`. „Jetzt erstellen“ in den Einstellungen nimmt die letzten 7 Tage.
+- **Aufs Handy** (`phone.rs`): Kleiner Webserver im Heimnetz, nur für die gewählten Dateien, mit zufälliger Adresse (128 Bit) als QR-Code. Unterstützt Range-Anfragen (nötig, damit Handys Videos im Browser abspielen). Endet, wenn der Dialog geschlossen wird, spätestens nach 15 Minuten ohne Anfrage. Windows fragt beim ersten Mal nach der Firewall.
+- **Hochladen** zu YouTube, YouTube Shorts und TikTok: ClipTool bereitet die Datei vor (Shorts/TikTok: 9:16, H.264), kopiert Datei und Pfad und öffnet die Upload-Seite; dort „Dateien auswählen“, Strg+V, Enter. Ein direkter Upload über die Schnittstellen von Google und TikTok ginge nur mit einer von Google bzw. TikTok geprüften Entwickler-App; ungeprüfte Apps dürfen dort nur private Videos hochladen.
+- **winget** (`winget.ps1`): Manifest für `winget install Lolfa0506.ClipTool` (siehe unten). Der Installer kennt dafür `/CURRENTUSER` und `/ALLUSERS`.
+- **Release über GitHub Actions** (`.github/workflows/release.yml`): Eine neue Version lässt sich ohne den eigenen PC veröffentlichen.
+
 ## Neu in 2.3
 
 - **Hotkeys:** Alt+F8 Clip, Alt+F6 langer Clip (Länge einstellbar), Alt+F7 Screenshot (`Clips\Screenshots`).
@@ -74,7 +83,23 @@ Ergebnis: `rust\dist\ClipTool-Setup-2.0.0.exe`. Die App selbst liegt in `rust\sr
 .\rust\release.ps1 -Version 2.3.0 -Notes "Was neu ist", "Was behoben ist"
 ```
 
-Das Skript erhöht die Versionsnummer, baut App und Installer, committet, setzt den Tag, pusht und legt das GitHub-Release an (Installer + ZIP). GitHub veröffentlicht für jede Datei eine SHA-256-Prüfsumme.
+Das Skript erhöht die Versionsnummer, baut App und Installer, committet, setzt den Tag, pusht und legt das GitHub-Release an (Installer + ZIP). GitHub veröffentlicht für jede Datei eine SHA-256-Prüfsumme. `-BuildOnly` baut nur, ohne etwas zu veröffentlichen.
+
+### Ohne eigenen PC (GitHub Actions)
+
+Auf github.com oder in der GitHub-App: **Actions → Release → Run workflow**, Version eintragen (z. B. `2.5.1`), unter „Was neu ist“ die Punkte mit `|` trennen, starten. Ein Windows-Server von GitHub lädt das FFmpeg-Build, das ClipTool mitliefert (geprüft per SHA-256), baut App und Installer mit `release.ps1` und veröffentlicht das Release. Dauert etwa 15–20 Minuten. Mit ausgeschaltetem „Veröffentlichen“ wird nur gebaut; Installer und ZIP liegen dann 7 Tage als Download am Workflow-Lauf.
+
+Vom PC aus geht dasselbe mit `.\rust\release.ps1 -Version 2.5.1 -Notes "…" -Cloud` (vorher committen und pushen; danach `git pull`, weil der Server die neue Versionsnummer committet).
+
+### winget
+
+Nach einem Release:
+
+```powershell
+.\rust\winget.ps1 -Version 2.5.0
+```
+
+Das schreibt das Manifest nach `rust\winget\manifests\l\Lolfa0506\ClipTool\<Version>\` und prüft es mit `winget validate`. Damit `winget install Lolfa0506.ClipTool` bei allen funktioniert, kommt der Ordner per Pull Request nach [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) (gleicher Pfad unter `manifests/`). Beim ersten Pull Request bittet ein Bot, die Contributor License Agreement von Microsoft zu bestätigen. Nach der Prüfung durch Microsoft (meist wenige Tage) ist das Paket verfügbar. winget lädt und startet den Installer selbst, die Warnung „Der Computer wurde durch Windows geschützt“ aus dem Browser-Download erscheint dabei in der Regel nicht.
 
 Installierte ClipTools (ab 2.2.0) sehen das Release beim nächsten Start bzw. innerhalb von 6 Stunden:
 

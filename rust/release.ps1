@@ -7,16 +7,35 @@ Publishes a new ClipTool version on GitHub. Installed copies find it within 6 ho
 Steps: set the version in Cargo.toml, tauri.conf.json and the installer script, build app
 and installer, pack the share ZIP, commit + tag + push, create the GitHub release with
 the installer (GitHub publishes its SHA-256; the in-app updater checks it).
+
+  -BuildOnly  build installer and ZIP with that version number, publish nothing
+  -Cloud      do everything on GitHub instead (Actions workflow "Release", no local build)
+
+The workflow .github/workflows/release.yml runs this script on a GitHub runner; it can also
+be started from the GitHub website or app: Actions -> Release -> Run workflow.
 #>
 param(
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
-    [string[]]$Notes = @()
+    [string[]]$Notes = @(),
+    [switch]$BuildOnly,
+    [switch]$Cloud
 )
 # "Continue": git/gh/cargo write progress to stderr; failures are checked via $LASTEXITCODE.
 $ErrorActionPreference = "Continue"
 function Assert-Ok($what) { if ($LASTEXITCODE -ne 0) { throw "$what failed (exit $LASTEXITCODE)" } }
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
+
+if ($Cloud) {
+    # The runner builds from what is on GitHub: local changes must be pushed first.
+    if (git status --porcelain) { throw "Uncommitted changes: commit and push them first." }
+    git fetch origin main --quiet
+    if ((git rev-parse HEAD) -ne (git rev-parse origin/main)) { throw "Local main differs from origin/main: push or pull first." }
+    gh workflow run release.yml --repo Lolfa0506/ClipTool -f "version=$Version" -f "notes=$($Notes -join ' | ')" -f "publish=true"
+    Assert-Ok "gh workflow run"
+    Write-Host "Started the release on GitHub: https://github.com/Lolfa0506/ClipTool/actions/workflows/release.yml"
+    return
+}
 
 # --- checks
 $latest = (gh release view --repo Lolfa0506/ClipTool --json tagName --jq .tagName 2>$null) -replace '^v', ''
@@ -50,6 +69,10 @@ New-Item -ItemType Directory $share -ErrorAction Stop | Out-Null
 Copy-Item $setup, "$PSScriptRoot\packaging\So installierst du ClipTool.txt", "$PSScriptRoot\packaging\How to install ClipTool.txt" $share -ErrorAction Stop
 $zip = "$PSScriptRoot\dist\ClipTool-$Version.zip"
 Compress-Archive -Path "$share\*" -DestinationPath $zip -CompressionLevel Optimal -Force -ErrorAction Stop
+if ($BuildOnly) {
+    Write-Host "Built ClipTool ${Version}: $setup and $zip (nothing published)"
+    return
+}
 
 # --- git
 git add -A
