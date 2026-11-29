@@ -57,6 +57,8 @@ struct Group {
     first: Instant,
     kills: u32,
     knife: bool,
+    /// Won a 1 v N at the end of the round (VALORANT).
+    clutch: Option<u32>,
     due: Instant,
 }
 
@@ -77,10 +79,30 @@ pub fn kill(game: Game, total: Option<u32>, knife: bool, wait: Duration) {
             cur.due = (now + wait).min(cur.first + max_group(game));
         }
         _ => {
-            *g = Some(Group { game, first: now, kills: total.unwrap_or(1).max(1), knife, due: now + wait });
+            *g = Some(Group { game, first: now, kills: total.unwrap_or(1).max(1), knife, clutch: None, due: now + wait });
         }
     }
     log::info!("auto clip: {} kill #{}{}", game.key(), g.as_ref().unwrap().kills, if knife { " (knife)" } else { "" });
+}
+
+/// Decide in `delay` (or earlier if already due): no more kills possible, but what happened just
+/// before may still come in.
+pub fn finish_in(game: Game, delay: Duration) {
+    if let Some(cur) = group().lock().unwrap().as_mut() {
+        if cur.game == game {
+            cur.due = cur.due.min(Instant::now() + delay);
+        }
+    }
+}
+
+/// The player won a 1 v `n` clutch with the kills of the current group.
+pub fn clutch(game: Game, n: u32) {
+    if let Some(cur) = group().lock().unwrap().as_mut() {
+        if cur.game == game {
+            cur.clutch = Some(n);
+            log::info!("auto clip: {} clutch 1v{n}", game.key());
+        }
+    }
 }
 
 /// No more kills possible for now (death, round over): decide right away.
@@ -119,14 +141,17 @@ fn label(game: Game, cat: &str) -> &'static str {
 }
 
 /// File name label for a finished group, or None if the user did not pick its category.
-pub fn decide(game: Game, kills: u32, knife: bool, rules: &[String]) -> Option<String> {
-    let mut parts = Vec::new();
+pub fn decide(game: Game, kills: u32, knife: bool, clutch: Option<u32>, rules: &[String]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(n) = clutch.filter(|_| rules.iter().any(|r| r == "clutch")) {
+        parts.push(format!("Clutch 1v{n}"));
+    }
     let cat = category(kills);
     if rules.iter().any(|r| r == cat) {
-        parts.push(label(game, cat));
+        parts.push(label(game, cat).to_string());
     }
     if knife && rules.iter().any(|r| r == "knife") {
-        parts.push("Knife");
+        parts.push("Knife".to_string());
     }
     (!parts.is_empty()).then(|| parts.join("-"))
 }
@@ -144,7 +169,7 @@ pub fn start(save: SaveFn, active: ActiveFn, rules: RulesFn) {
         };
         let Some(cur) = due else { continue };
         let picked = rules(cur.game.key());
-        match decide(cur.game, cur.kills, cur.knife, &picked) {
+        match decide(cur.game, cur.kills, cur.knife, cur.clutch, &picked) {
             Some(name) => {
                 let secs = cur.first.elapsed().as_secs() + PRE_ROLL;
                 log::info!("auto clip: {name} ({} kills, {secs} s)", cur.kills);
@@ -339,15 +364,20 @@ mod tests {
     #[test]
     fn decide_follows_the_picked_categories() {
         let only_big: Vec<String> = vec!["4k".into(), "ace".into()];
-        assert_eq!(decide(Game::Cs2, 1, false, &only_big), None);
-        assert_eq!(decide(Game::Cs2, 3, false, &only_big), None);
-        assert_eq!(decide(Game::Cs2, 4, false, &only_big).as_deref(), Some("4K"));
-        assert_eq!(decide(Game::Cs2, 5, false, &only_big).as_deref(), Some("Ace"));
+        assert_eq!(decide(Game::Cs2, 1, false, None, &only_big), None);
+        assert_eq!(decide(Game::Cs2, 3, false, None, &only_big), None);
+        assert_eq!(decide(Game::Cs2, 4, false, None, &only_big).as_deref(), Some("4K"));
+        assert_eq!(decide(Game::Cs2, 5, false, None, &only_big).as_deref(), Some("Ace"));
         let knife: Vec<String> = vec!["knife".into()];
-        assert_eq!(decide(Game::Cs2, 1, true, &knife).as_deref(), Some("Knife"));
-        assert_eq!(decide(Game::Cs2, 2, false, &knife), None);
+        assert_eq!(decide(Game::Cs2, 1, true, None, &knife).as_deref(), Some("Knife"));
+        assert_eq!(decide(Game::Cs2, 2, false, None, &knife), None);
         let both: Vec<String> = vec!["2k".into(), "knife".into()];
-        assert_eq!(decide(Game::Cs2, 2, true, &both).as_deref(), Some("2K-Knife"));
-        assert_eq!(decide(Game::Lol, 5, false, &only_big).as_deref(), Some("Pentakill"));
+        assert_eq!(decide(Game::Cs2, 2, true, None, &both).as_deref(), Some("2K-Knife"));
+        assert_eq!(decide(Game::Lol, 5, false, None, &only_big).as_deref(), Some("Pentakill"));
+        // A clutch counts when picked, also when its kill count is not.
+        let clutch: Vec<String> = vec!["clutch".into(), "4k".into()];
+        assert_eq!(decide(Game::Valorant, 3, false, Some(3), &clutch).as_deref(), Some("Clutch 1v3"));
+        assert_eq!(decide(Game::Valorant, 4, false, Some(2), &clutch).as_deref(), Some("Clutch 1v2-4K"));
+        assert_eq!(decide(Game::Valorant, 3, false, Some(3), &only_big), None);
     }
 }

@@ -1,9 +1,12 @@
 // No console window in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod archive;
 mod audio;
+mod beats;
 mod bestof;
 mod buffer;
+mod chat;
 mod config;
 mod display;
 mod edits;
@@ -16,9 +19,13 @@ mod i18n;
 mod library;
 mod media;
 mod overlay;
+mod perf;
+mod perflog;
 mod phone;
 mod proc_audio;
+mod recap;
 mod recorder;
+mod remote;
 mod replay;
 mod share;
 mod stats;
@@ -77,6 +84,11 @@ struct AppState {
     voice_lock: Mutex<()>,
     /// The running session was started by game detection (it ends with the game).
     session_auto: AtomicBool,
+    /// Game running since (unix time), and the last finished game session, for recaps.
+    game_since: Mutex<Option<(String, i64)>>,
+    last_session: Mutex<Option<(String, i64)>>,
+    /// File name of the last saved clip (phone remote).
+    last_clip: Mutex<Option<String>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -245,6 +257,8 @@ fn game_watch(app: AppHandle) {
             (Some(g), prev) => {
                 if prev.as_ref().map(|p| p.pid) != Some(g.pid) {
                     log::info!("game detected: {} (pid {})", g.name, g.pid);
+                    ARCHIVE_STOP.store(true, Ordering::SeqCst);
+                    *st.game_since.lock().unwrap() = Some((g.name.clone(), chrono::Local::now().timestamp()));
                     *st.recorder.game_name.lock().unwrap() = Some(g.name.clone());
                     *st.recorder.game_pid.lock().unwrap() = Some(g.pid);
                     let _ = app.emit("game", g.name.clone());
@@ -289,6 +303,13 @@ fn game_watch(app: AppHandle) {
                     continue; // alt-tabbed out, the game still runs
                 }
                 log::info!("game closed: {}", prev.name);
+                ARCHIVE_STOP.store(false, Ordering::SeqCst);
+                if let Some((name, since)) = st.game_since.lock().unwrap().take() {
+                    *st.last_session.lock().unwrap() = Some((name.clone(), since));
+                    if cfg.session_recap {
+                        recap_after_game(&app, name, since);
+                    }
+                }
                 *st.game.lock().unwrap() = None;
                 *st.recorder.game_name.lock().unwrap() = None;
                 *st.recorder.game_pid.lock().unwrap() = None;
@@ -634,6 +655,7 @@ fn stream_toggle_flow(app: &AppHandle) {
         if rec.running() {
             set_status(app, "starting", t("status_restarting"));
         }
+        chat::stop();
         std::thread::spawn(move || rec.set_stream(None));
         let _ = app.emit("stream", false);
         notify(app, t("stream_title"), t("stream_ended"));
@@ -668,8 +690,15 @@ fn stream_toggle_flow(app: &AppHandle) {
             }
         }
     });
+    start_chat(app, &cfg);
     let _ = app.emit("stream", true);
     notify(app, t("stream_title"), t("stream_live"));
+}
+
+/// Twitch chat and alerts for the stream overlay, while the stream runs.
+fn start_chat(app: &AppHandle, cfg: &Config) {
+    let rec = state(app).recorder.clone();
+    chat::start(cfg, Arc::new(move || rec.streaming()));
 }
 
 /// Session results and stream errors from the recorder.
@@ -955,6 +984,242 @@ fn delete_asset(kind: String, name: String) -> Result<(), String> {
     std::fs::remove_file(config::assets_dir().join(folder).join(name)).map_err(|e| e.to_string())
 }
 
+// ------------------------------------------------------------------- 2.9
+/// Performance graph of a clip (None: recorded without the data).
+#[tauri::command]
+fn perf_data(app: AppHandle, path: String) -> Option<perflog::PerfData> {
+    perflog::load(&library::key(&clip_root(&app), Path::new(&path)))
+}
+
+/// A game started: running archive work stops at once (the game gets the graphics card).
+static ARCHIVE_STOP: AtomicBool = AtomicBool::new(false);
+
+/// Convert old clips to AV1 now (also used by the background check). Returns (converted, bytes saved).
+fn archive_flow(app: &AppHandle) -> Result<(usize, u64), String> {
+    let st = state(app);
+    let cfg = st.cfg.lock().unwrap().clone();
+    let ffmpeg = st.recorder.ensure_ffmpeg()?;
+    let root = clip_root(app);
+    let days = if cfg.archive_days == 0 { 30 } else { cfg.archive_days };
+    let list = archive::due(&root, days, cfg.archive_favorites, &|p: &Path| library::is_favorite(&library::key(&root, p)));
+    ARCHIVE_STOP.store(st.game.lock().unwrap().is_some(), Ordering::SeqCst);
+    let h = app.clone();
+    let (n, saved) = archive::run(&ffmpeg, cfg.quality, list, &ARCHIVE_STOP, &move |done, total, saved| {
+        let _ = h.emit("archive-progress", (done, total, saved));
+    });
+    if n > 0 {
+        let _ = app.emit("clips-changed", ());
+    }
+    Ok((n, saved))
+}
+
+#[tauri::command]
+async fn archive_now(app: AppHandle) -> Result<(usize, u64), String> {
+    tauri::async_runtime::spawn_blocking(move || archive_flow(&app)).await.map_err(|e| e.to_string())?
+}
+
+/// Every 10 minutes while no game runs: old clips to AV1 (setting "archive_days").
+fn archive_watch(app: AppHandle) {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(600));
+        let st = state(&app);
+        let on = st.cfg.lock().unwrap().archive_days > 0;
+        if on && st.game.lock().unwrap().is_none() && !archive::BUSY.load(Ordering::SeqCst) {
+            match archive_flow(&app) {
+                Ok((n, saved)) if n > 0 => log::info!("archive: {n} clips, {} MB saved", saved / 1_000_000),
+                Ok(_) => {}
+                Err(e) => log::warn!("archive: {e}"),
+            }
+        }
+    }
+}
+
+/// Clips of `game` recorded between `from` and `to` (unix time) with their best moment, for a recap.
+fn recap_candidates(app: &AppHandle, game: &str, from: i64, to: i64) -> Result<Vec<(bestof::Candidate, f64, f64)>, String> {
+    let ffmpeg = state(app).recorder.ensure_ffmpeg()?;
+    let root = clip_root(app);
+    let mut out = Vec::new();
+    for (p, _, mtime) in library::files(&root) {
+        if !bestof::is_clip(&root, &p) {
+            continue;
+        }
+        let (g, date, title) = describe(&p, mtime);
+        if date < from || date > to || (!game.is_empty() && !g.eq_ignore_ascii_case(game)) {
+            continue;
+        }
+        let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        if bestof::is_derived(&stem) {
+            continue;
+        }
+        let rest = title.strip_prefix(&format!("{g} · ")).unwrap_or("");
+        let key = library::key(&root, &p);
+        let favorite = library::is_favorite(&key);
+        // Clips saved by hand count too, a little less than auto clips.
+        let score = match bestof::score(&g, &stem, rest, favorite) {
+            Some(s) => s,
+            None if rest.is_empty() => 15,
+            None => continue,
+        };
+        let Some(dur) = cached_meta(&p).1.or_else(|| media::probe_duration(&ffmpeg, &p)) else { continue };
+        let marker = library::markers(&key).first().copied();
+        let peak = if marker.is_none() {
+            highlights::find(&ffmpeg, &p).ok().and_then(|m| m.into_iter().max_by(|a, b| a.score.total_cmp(&b.score))).map(|m| m.peak)
+        } else {
+            None
+        };
+        let (start, end) = recap::moment(dur, marker, peak);
+        out.push((bestof::Candidate { path: p, date, score, duration: dur }, start, end));
+    }
+    Ok(out)
+}
+
+/// The recap of a game session. Ok(None): too few clips.
+fn recap_flow(app: &AppHandle, game: &str, from: i64, to: i64) -> Result<Option<PathBuf>, String> {
+    let st = state(app);
+    if st.bestof_busy.swap(true, Ordering::SeqCst) {
+        return Err(t("bestof_busy").into());
+    }
+    let result = (|| {
+        let cands = recap_candidates(app, game, from, to)?;
+        let Some(pieces) = recap::choose(cands, recap::MAX_LEN, 0.6) else { return Ok(None) };
+        let ffmpeg = st.recorder.ensure_ffmpeg()?;
+        let cfg = st.cfg.lock().unwrap().clone();
+        let mark = watermark::Mark::from_config(&cfg);
+        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
+        let label = if game.is_empty() { String::new() } else { format!("_{}", util::safe_filename(game)) };
+        let dst = clip_root(app).join(format!("{}_{stamp}{label}.mp4", t("recap_prefix")));
+        let work = std::env::temp_dir().join(format!("ClipTool-Recap-{}", std::process::id()));
+        let opts = montage_opts(&cfg, mark.as_ref(), vec![false; pieces.len()]);
+        let r = recap::render(&ffmpeg, &quality_args(app)?, &pieces, &dst, opts, &work);
+        let _ = std::fs::remove_dir_all(&work);
+        r?;
+        if mark.is_some() {
+            library::set_marked(&library::key(&clip_root(app), &dst));
+        }
+        log::info!("recap with {} moments: {}", pieces.len(), dst.display());
+        Ok(Some(dst))
+    })();
+    st.bestof_busy.store(false, Ordering::SeqCst);
+    result
+}
+
+/// After a game: its recap in the background, then a notice.
+fn recap_after_game(app: &AppHandle, game: String, from: i64) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        // The last auto clip of the game may still be on its way.
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        let to = chrono::Local::now().timestamp();
+        match recap_flow(&app, &game, from, to) {
+            Ok(Some(p)) => {
+                notify(&app, t("recap_title"), &tf("recap_done", &[("game", &game)]));
+                let _ = app.emit("clip-saved", ClipSaved { path: Some(p.to_string_lossy().into_owned()), error: None });
+            }
+            Ok(None) => log::info!("recap: not enough clips of {game}"),
+            Err(e) => log::warn!("recap: {e}"),
+        }
+    });
+}
+
+/// Recap of the last game session (or the last three hours), from the settings.
+#[tauri::command]
+async fn make_recap(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (game, from) = state(&app).last_session.lock().unwrap().clone()
+            .unwrap_or_else(|| (String::new(), chrono::Local::now().timestamp() - 3 * 3600));
+        match recap_flow(&app, &game, from, chrono::Local::now().timestamp())? {
+            Some(p) => Ok(p.to_string_lossy().into_owned()),
+            None => Err(t("recap_none").to_string()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+// --- phone as a remote control
+fn remote_token_file() -> PathBuf {
+    config::app_dir().join("remote-token.txt")
+}
+
+fn remote_action(app: &AppHandle, a: remote::Action) -> Result<String, String> {
+    use remote::Action;
+    let st = state(app);
+    let running = st.recorder.running();
+    let need_rec = matches!(a, Action::SaveClip | Action::SaveLong | Action::Marker | Action::Replay);
+    if need_rec && !running {
+        return Err(t("no_clip").into());
+    }
+    let long = st.cfg.lock().unwrap().clip_seconds_long;
+    match a {
+        Action::SaveClip => save_clip_flow(app.clone(), None, None),
+        Action::SaveLong => save_clip_flow(app.clone(), Some(long), None),
+        Action::Marker => marker_flow(app.clone()),
+        Action::Screenshot => screenshot_flow(app.clone()),
+        Action::Replay => replay_flow(app.clone()),
+        Action::Record => toggle_recording_flow(app),
+        Action::Session => session_toggle_flow(app),
+        Action::Stream => stream_toggle_flow(app),
+    }
+    let key = match a {
+        Action::SaveClip | Action::SaveLong => "remote_saving",
+        Action::Marker => "marker_set",
+        Action::Screenshot => "remote_shot",
+        Action::Replay => "remote_replay",
+        Action::Record => if running { "remote_rec_off" } else { "remote_rec_on" },
+        Action::Session => "remote_session",
+        Action::Stream => "remote_stream",
+    };
+    Ok(t(key).to_string())
+}
+
+fn remote_status(app: &AppHandle) -> remote::Status {
+    let st = state(app);
+    let cfg = st.cfg.lock().unwrap().clone();
+    let state_name = st.status.lock().unwrap().0.clone();
+    let game = st.game.lock().unwrap().as_ref().map(|g| g.name.clone());
+    let stream_error = st.recorder.stream_error.lock().unwrap().clone();
+    let last_clip = st.last_clip.lock().unwrap().clone();
+    remote::Status {
+        recording: st.recorder.running(),
+        starting: state_name == "starting",
+        game,
+        buffered: st.recorder.buffered_seconds().min(cfg.buffer_seconds),
+        clip_seconds: cfg.clip_seconds,
+        session_secs: st.recorder.session_info().map(|s| s.0),
+        streaming: st.recorder.streaming(),
+        stream_secs: st.recorder.stream_seconds(),
+        stream_error,
+        last_clip,
+        can_stream: stream_target(&cfg).is_ok(),
+    }
+}
+
+/// Start or stop the remote control server after the setting.
+fn apply_remote(app: &AppHandle) -> Result<Option<remote::RemoteInfo>, String> {
+    let on = state(app).cfg.lock().unwrap().remote_enabled;
+    if !on {
+        remote::stop();
+        return Ok(None);
+    }
+    let (a, s) = (app.clone(), app.clone());
+    remote::start(&remote_token_file(), i18n::current(), Arc::new(move |x| remote_action(&a, x)), Arc::new(move || remote_status(&s)))
+        .map(Some)
+}
+
+#[tauri::command]
+fn remote_info(app: AppHandle) -> Result<Option<remote::RemoteInfo>, String> {
+    match remote::info() {
+        Some(i) => Ok(Some(i)),
+        None => apply_remote(&app),
+    }
+}
+
+/// New link: the old one (a bookmark on a phone) stops working.
+#[tauri::command]
+fn remote_new_link() -> Result<Option<remote::RemoteInfo>, String> {
+    remote::new_link(&remote_token_file())
+}
+
 /// Watermark for an export of `src`, if the settings ask for one and `src` does not carry it
 /// already (an export of an export would get it twice).
 fn mark_for(app: &AppHandle, src: &Path) -> Option<watermark::Mark> {
@@ -1120,6 +1385,8 @@ fn montage_opts<'a>(cfg: &'a Config, mark: Option<&'a watermark::Mark>, marked: 
         game_volume: cfg.montage_game_volume as f64,
         mark,
         marked,
+        size: (1920, 1080),
+        beat_sync: cfg.montage_beats,
     }
 }
 
@@ -1608,8 +1875,11 @@ fn save_clip_flow(app: AppHandle, seconds: Option<u32>, label: Option<String>) {
             util::beep(res.is_ok());
         }
         match &res {
-            Ok(p) => notify(&app, t("saved_title"),
-                            &tf("saved", &[("name", &p.file_name().unwrap_or_default().to_string_lossy())])),
+            Ok(p) => {
+                *state(&app).last_clip.lock().unwrap() = Some(p.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                notify(&app, t("saved_title"),
+                            &tf("saved", &[("name", &p.file_name().unwrap_or_default().to_string_lossy())]))
+            }
             Err(e) => {
                 log::error!("save clip: {e}");
                 notify(&app, t("save_failed_title"), e)
@@ -1792,6 +2062,11 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     if new.output_dir != old.output_dir {
         allow_asset_dir(&app, Path::new(&new.output_dir));
     }
+    if new.remote_enabled != old.remote_enabled || (new.remote_enabled && new.language != old.language) {
+        if let Err(e) = apply_remote(&app) {
+            log::warn!("remote control: {e}");
+        }
+    }
     if new.voice_command != old.voice_command || (new.voice_command && new.language != old.language) {
         apply_voice(&app);
     }
@@ -1800,7 +2075,11 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     let stream_changed = new.stream_service != old.stream_service || new.stream_server != old.stream_server
         || new.stream_key != old.stream_key || new.stream_bitrate_kbps != old.stream_bitrate_kbps
         || new.stream_height != old.stream_height || new.stream_fps != old.stream_fps;
-    if stream_changed && st.recorder.streaming() {
+    let overlay_changed = new.twitch_channel != old.twitch_channel || new.overlay_chat != old.overlay_chat
+        || new.overlay_alerts != old.overlay_alerts || new.overlay_text != old.overlay_text
+        || new.overlay_chat_pos != old.overlay_chat_pos;
+    if (stream_changed || overlay_changed) && st.recorder.streaming() {
+        start_chat(&app, &new);
         if let Ok(target) = stream_target(&new) {
             set_status(&app, "starting", t("status_restarting"));
             let rec = st.recorder.clone();
@@ -1983,6 +2262,9 @@ fn quit_app(app: AppHandle) {
 }
 
 fn quit(app: &AppHandle) {
+    chat::stop();
+    remote::stop();
+    ARCHIVE_STOP.store(true, Ordering::SeqCst);
     phone::stop();
     replay::hide(app);
     if let Some(w) = app.get_webview_window("main") {
@@ -2083,6 +2365,9 @@ fn main() {
                 voice_status: Mutex::new("off".into()),
                 voice_lock: Mutex::new(()),
                 session_auto: AtomicBool::new(false),
+                game_since: Mutex::new(None),
+                last_session: Mutex::new(None),
+                last_clip: Mutex::new(None),
             });
             let he = handle.clone();
             state(&handle).recorder.set_events(Arc::new(move |e| recorder_event(&he, e)));
@@ -2151,11 +2436,18 @@ fn main() {
             std::thread::spawn(move || game_watch(watcher));
             let updates = handle.clone();
             std::thread::spawn(move || update_watch(updates));
+            let archiver = handle.clone();
+            std::thread::spawn(move || archive_watch(archiver));
             if std::env::args().any(|a| a == "--updated") {
                 notify(&handle, "ClipTool", &tf("updated", &[("v", env!("CARGO_PKG_VERSION"))]));
             }
             let c = cfg.lock().unwrap().clone();
             cleanup_music(&c.montage_music);
+            if c.remote_enabled {
+                if let Err(e) = apply_remote(&handle) {
+                    log::warn!("remote control: {e}");
+                }
+            }
             if c.voice_command {
                 apply_voice(&handle);
             }
@@ -2188,7 +2480,7 @@ fn main() {
             phone_share, phone_stop, upload_prepare, add_marker, find_highlights, get_stats, audio_tracks,
             subtitle_model_ready, download_subtitle_model, auto_subtitles, store_music, store_watermark, save_montage_options,
             share_link, session_toggle, stream_toggle, replay_now, list_stickers, list_sounds, store_sticker, store_sound,
-            sound_file, delete_asset
+            sound_file, delete_asset, perf_data, archive_now, make_recap, remote_info, remote_new_link
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClipTool");

@@ -32,6 +32,7 @@ fn label_score(label: &str) -> u32 {
         .split(|c: char| c == '-' || c == '_' || c == ' ')
         .map(|w| match w.to_lowercase().as_str() {
             "ace" | "pentakill" => 50,
+            "clutch" => 45,
             "4k" | "quadrakill" => 40,
             "knife" => 35,
             "3k" | "triplekill" => 30,
@@ -56,7 +57,8 @@ pub fn is_derived(stem: &str) -> bool {
 /// Score of a clip, or None if it is not a candidate: favorites always are; otherwise only
 /// original auto clips. `game`/`rest` come from the file name (see `describe` in main.rs).
 pub fn score(game: &str, stem: &str, rest: &str, favorite: bool) -> Option<u32> {
-    if game.eq_ignore_ascii_case("montage") || game.eq_ignore_ascii_case("best-of") {
+    let derived_game = ["montage", "best-of", "rückblick", "recap"];
+    if derived_game.iter().any(|g| game.to_lowercase() == *g) {
         return None;
     }
     let label = label_score(rest);

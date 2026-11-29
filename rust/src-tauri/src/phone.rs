@@ -45,7 +45,7 @@ pub fn stop() {
 
 /// Address of this PC in the home network: the one Windows would use to reach the internet.
 /// (A UDP "connect" only picks the route, it sends nothing.)
-fn lan_ip() -> Option<IpAddr> {
+pub(crate) fn lan_ip() -> Option<IpAddr> {
     for target in ["8.8.8.8:53", "192.168.0.1:9", "10.0.0.1:9", "172.16.0.1:9"] {
         let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { continue };
         if sock.connect(target).is_err() {
@@ -61,13 +61,13 @@ fn lan_ip() -> Option<IpAddr> {
     None
 }
 
-fn token() -> Result<String, String> {
+pub(crate) fn token() -> Result<String, String> {
     let mut b = [0u8; 16];
     getrandom::getrandom(&mut b).map_err(|e| e.to_string())?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
-fn qr_svg(url: &str) -> Result<String, String> {
+pub(crate) fn qr_svg(url: &str) -> Result<String, String> {
     use qrcode::render::svg;
     let code = qrcode::QrCode::new(url.as_bytes()).map_err(|e| e.to_string())?;
     let s = code
@@ -136,13 +136,13 @@ fn serve(listener: TcpListener, token: String, items: Arc<Vec<Item>>, stop: Arc<
     }
 }
 
-struct Request {
-    method: String,
-    path: String,
+pub(crate) struct Request {
+    pub(crate) method: String,
+    pub(crate) path: String,
     range: Option<String>,
 }
 
-fn read_request(stream: &TcpStream) -> Option<Request> {
+pub(crate) fn read_request(stream: &TcpStream) -> Option<Request> {
     let mut r = BufReader::new(stream.try_clone().ok()?);
     let mut line = String::new();
     r.read_line(&mut line).ok()?;
@@ -199,7 +199,7 @@ pub fn parse_range(header: Option<&str>, size: u64) -> Result<Option<(u64, u64)>
     Ok(Some((start, end)))
 }
 
-fn respond(stream: &mut TcpStream, status: &str, headers: &[(&str, String)], body: &[u8], head: bool) -> std::io::Result<()> {
+pub(crate) fn respond(stream: &mut TcpStream, status: &str, headers: &[(&str, String)], body: &[u8], head: bool) -> std::io::Result<()> {
     let mut out = format!("HTTP/1.1 {status}\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: {}\r\n", body.len());
     for (k, v) in headers {
         out += &format!("{k}: {v}\r\n");
@@ -281,7 +281,7 @@ fn send_file(stream: &mut TcpStream, path: &std::path::Path, req: &Request, down
     stream.flush()
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 

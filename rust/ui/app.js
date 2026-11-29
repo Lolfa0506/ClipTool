@@ -915,6 +915,7 @@ function openClip(path) {
   hl.list = [];
   fx.tracks = 0;
   invoke("audio_tracks", { path }).then((n) => { if (state.current === path) { fx.tracks = n; drawFx(); } }).catch(() => {});
+  loadPerf(path);
   go("player");
   $("#player-title").textContent = path.split("\\").pop().replace(/\.mp4$/i, "");
   video.src = fileUrl(path);
@@ -1478,12 +1479,14 @@ function buildSettings() {
     group(t("g_session"), [
       row(t("s_hotkey_session"), t("h_hotkey_session"), hkBtn("hotkey_session")),
       row(t("s_session_auto"), t("h_session_auto"), sw("session_auto")),
+      row(t("s_recap"), t("h_recap"), sw("session_recap")),
+      row(t("s_recap_now"), t("h_recap_now"), `<span class="muted" id="recap-result"></span><button id="recap-now" class="ghost">${esc(t("bestof_now"))}</button>`),
     ]) +
     group(t("g_auto"), [
       row(t("s_autoclips"), t("h_autoclips"), sw("auto_clips")),
       row("Counter-Strike 2", cs2Text, chips("cs2", [["knife", "Knife"], ["1k", "1K"], ["2k", "2K"], ["3k", "3K"], ["4k", "4K"], ["ace", "Ace"]])),
       row("League of Legends", "", chips("lol", [["1k", "Kill"], ["2k", "Double"], ["3k", "Triple"], ["4k", "Quadra"], ["ace", "Penta"]])),
-      row("VALORANT", t("h_auto_valo"), chips("valorant", [["1k", "1K"], ["2k", "2K"], ["3k", "3K"], ["4k", "4K"], ["ace", "Ace"]])),
+      row("VALORANT", t("h_auto_valo2"), chips("valorant", [["1k", "1K"], ["2k", "2K"], ["3k", "3K"], ["4k", "4K"], ["ace", "Ace"], ["clutch", "Clutch"]])),
       row(t("s_riot_name"), t("h_riot_name"), `<input id="riot_name" class="narrow" style="width:200px" placeholder="${esc(t("riot_name_ph"))}" spellcheck="false">`),
     ]) +
     group(t("g_video"), [
@@ -1495,6 +1498,7 @@ function buildSettings() {
       row(t("s_quality"), "", `<span class="muted" id="quality-label"></span><input type="range" id="quality" min="14" max="34" style="direction: rtl">`),
       row(t("s_bitrate"), t("h_bitrate_auto"), `<label class="muted" style="display:flex;gap:8px;align-items:center">${esc(t("bitrate_auto"))}${sw("bitrate_auto")}</label><input id="max_bitrate_mbps" type="number" min="5" max="200" step="5" class="narrow"><span class="unit">Mbit/s</span>`, "bitrate-row"),
       row(t("s_mouse"), "", sw("draw_mouse")),
+      row(t("s_perf_data"), t("h_perf_data"), sw("perf_data")),
       row(t("s_perf"), t("h_perf"), sel("perf_profile", [["performance", t("perf_performance")], ["balanced", t("perf_balanced")], ["quality", t("perf_quality")]])),
       row(t("s_hdr"), t("h_hdr"), sw("hdr_tonemap")),
     ]) +
@@ -1517,6 +1521,14 @@ function buildSettings() {
         sel("stream_fps", [[30, "30 FPS"], [60, "60 FPS"]], "tiny") +
         sel("stream_bitrate_kbps", STREAM_KBPS.map((k) => [k, `${fmtNum(k / 1000)} Mbit/s`]), "tiny")),
       row(t("s_hotkey_stream"), t("h_hotkey_stream"), hkBtn("hotkey_stream")),
+      row(t("s_twitch_channel"), t("h_twitch_channel"), `<input id="twitch_channel" class="narrow" style="width:200px" spellcheck="false" placeholder="${esc(t("twitch_channel_ph"))}">`, "twitch-row"),
+      row(t("s_overlay_chat"), t("h_overlay_chat"), sel("overlay_chat_pos", [["bl", t("pos_bl")], ["br", t("pos_br")], ["tl", t("pos_tl")], ["tr", t("pos_tr")]], "mid") + sw("overlay_chat"), "overlay-chat-row"),
+      row(t("s_overlay_alerts"), t("h_overlay_alerts"), sw("overlay_alerts"), "overlay-alerts-row"),
+      row(t("s_overlay_text"), t("h_overlay_text"), `<input id="overlay_text" class="path" maxlength="120" spellcheck="false" placeholder="${esc(t("overlay_text_ph"))}">`),
+    ]) +
+    group(t("g_remote"), [
+      row(t("s_remote"), t("h_remote"), sw("remote_enabled")),
+      row(t("s_remote_qr"), t("h_remote_qr"), `<button id="remote-qr" class="ghost">${esc(t("remote_show"))}</button>`, "remote-qr-row"),
     ]) +
     group(t("g_voice"), [
       row(t("s_voice"), t("h_voice"), sw("voice_command"), "voice-row"),
@@ -1535,10 +1547,14 @@ function buildSettings() {
     group(t("g_storage"), [
       row(t("s_cleanup_days"), "", sel("cleanup_days", [[0, t("never")], ...[7, 14, 30, 60, 90].map((n) => [n, t("after_days", { n })])], "narrow")),
       row(t("s_cleanup_gb"), t("h_cleanup"), sel("cleanup_max_gb", [[0, t("unlimited")], ...[10, 25, 50, 100, 250].map((n) => [n, `${n} GB`])], "narrow")),
+      row(t("s_archive"), t("h_archive"), sel("archive_days", [[0, t("never")], ...[7, 14, 30, 60, 90].map((n) => [n, t("after_days", { n })])], "narrow")),
+      row(t("s_archive_favs"), "", sw("archive_favorites")),
+      row(t("s_archive_now"), t("h_archive_now"), `<span class="muted" id="archive-result"></span><button id="archive-now" class="ghost">${esc(t("archive_now"))}</button>`),
       row("", "", `<span class="muted" id="cleanup-result"></span><button id="cleanup-now" class="ghost">${esc(t("cleanup_now"))}</button>`),
     ]) +
     group(t("g_montage"), [
       row(t("s_transition"), "", transitionSelect("montage_transition")),
+      row(t("s_beats"), t("h_beats"), sw("montage_beats")),
       row(t("s_music"), t("h_music"), musicPicker("set"), "music-row"),
       row(t("s_music_vol"), "", `<span class="muted" id="montage_music_volume-label"></span><input type="range" id="montage_music_volume" min="0" max="100" step="5">`),
       row(t("s_game_vol"), "", `<span class="muted" id="montage_game_volume-label"></span><input type="range" id="montage_game_volume" min="0" max="100" step="5">`),
@@ -1574,6 +1590,30 @@ function buildSettings() {
   $("#logs").onclick = () => invoke("clip_action", { action: "logs", path: "" });
   for (const id of Object.keys(hotkeys)) $(`#${id}`).onclick = () => captureHotkey(id);
   $$("#settings-groups .chip-opt").forEach((b) => (b.onclick = () => { b.classList.toggle("on"); setDirty(true); }));
+  $("#recap-now").onclick = async () => {
+    const btn = $("#recap-now"), out = $("#recap-result");
+    btn.disabled = true;
+    out.textContent = t("bestof_making");
+    try {
+      const p = await invoke("make_recap");
+      out.textContent = "";
+      await loadClips();
+      openClip(p);
+    } catch (e) { out.textContent = String(e); }
+    btn.disabled = false;
+  };
+  $("#archive-now").onclick = async () => {
+    const btn = $("#archive-now"), out = $("#archive-result");
+    btn.disabled = true;
+    out.textContent = t("archive_busy", { done: 0, total: "…" });
+    try {
+      const [n, saved] = await invoke("archive_now");
+      out.textContent = n ? t("archive_done", { n, size: fmtSize(saved) }) : t("archive_nothing");
+      loadClips();
+    } catch (e) { out.textContent = String(e); }
+    btn.disabled = false;
+  };
+  $("#remote-qr").onclick = () => showRemote();
   $("#bestof-now").onclick = async () => {
     const btn = $("#bestof-now"), out = $("#bestof-result");
     btn.disabled = true;
@@ -1620,7 +1660,9 @@ function fillSettings() {
   $("#stream_key").type = "password";
   for (const k of ["draw_mouse", "game_audio", "mic", "start_buffer_on_launch", "sound_feedback", "auto_game", "bitrate_auto",
     "overlay", "auto_clips", "capture_window", "separate_tracks", "bestof_weekly", "watermark", "hdr_tonemap", "session_auto",
-    "voice_command"]) $(`#${k}`).checked = c[k];
+    "voice_command", "overlay_chat", "overlay_alerts", "perf_data", "session_recap", "montage_beats", "archive_favorites",
+    "remote_enabled"]) $(`#${k}`).checked = !!c[k];
+  for (const k of ["twitch_channel", "overlay_text", "overlay_chat_pos", "archive_days"]) $(`#${k}`).value = c[k] ?? "";
   if ($("#update_check")) $("#update_check").checked = c.update_check;
   $("#watermark_kind").value = c.watermark_image ? "image" : "text";
   $("#watermark_text").value = c.watermark_text || "";
@@ -1689,6 +1731,11 @@ function updateLabels() {
     : need <= 2e9 ? t("h_bm_auto", { mb: fmtInt(Math.round(need / 1e6)) }) : t("h_bm_auto_big", { mb: fmtInt(Math.round(need / 1e6)) });
   setHint("buffer-mode-row", hint);
   $("#stream-server-row").classList.toggle("hidden", $("#stream_service").value !== "custom");
+  const twitch = $("#stream_service").value === "twitch";
+  for (const id of ["#twitch-row", "#overlay-chat-row", "#overlay-alerts-row"]) $(id).classList.toggle("hidden", !twitch);
+  $("#overlay_chat_pos").disabled = !$("#overlay_chat").checked;
+  $("#remote-qr").disabled = !($("#remote_enabled").checked && state.cfg && state.cfg.remote_enabled);
+  $("#archive_favorites").disabled = $("#archive_days").value === "0";
   $("#audio_source").disabled = !$("#game_audio").checked;
   $("#mic_denoise").disabled = !$("#mic").checked;
   voiceHint();
@@ -1752,6 +1799,17 @@ function collect() {
     stream_bitrate_kbps: n("stream_bitrate_kbps"),
     voice_command: $("#voice_command").checked,
     share_host: $("#share_host").value,
+    twitch_channel: $("#twitch_channel").value.trim().replace(/^.*twitch\.tv\//i, "").replace(/[^A-Za-z0-9_]/g, ""),
+    overlay_chat: $("#overlay_chat").checked,
+    overlay_alerts: $("#overlay_alerts").checked,
+    overlay_text: $("#overlay_text").value.trim(),
+    overlay_chat_pos: $("#overlay_chat_pos").value,
+    perf_data: $("#perf_data").checked,
+    session_recap: $("#session_recap").checked,
+    montage_beats: $("#montage_beats").checked,
+    archive_days: n("archive_days"),
+    archive_favorites: $("#archive_favorites").checked,
+    remote_enabled: $("#remote_enabled").checked,
     clip_seconds: n("clip_seconds"),
     clip_seconds_long: n("clip_seconds_long"),
     buffer_seconds: Math.max(30, n("buffer_seconds")),
@@ -2499,6 +2557,150 @@ async function shareLink(path) {
   box.querySelector(".sh-open").onclick = () => invoke("clip_action", { action: "url", path: link }).catch(() => {});
   await modal({ title: t("share_done_title"), body: box, ok: t("done"), cancel: null });
 }
+
+// ------------------------------------------------------------------- 2.9
+Object.assign(STR.de, {
+  h_auto_valo2: "Liest den Killfeed am Bildschirm – Streamer-Modus im Spiel ausschalten. Clutch: allein gegen mehrere gewonnen",
+  s_twitch_channel: "Twitch-Kanal", h_twitch_channel: "Für Chat und Hinweise im Stream (nur lesen, kein Login)", twitch_channel_ph: "dein Kanalname",
+  s_overlay_chat: "Chat im Stream", h_overlay_chat: "Die letzten Nachrichten aus deinem Twitch-Chat",
+  s_overlay_alerts: "Hinweise im Stream", h_overlay_alerts: "Neue Abos, verschenkte Abos, Raids und Bits",
+  s_overlay_text: "Eigener Text im Stream", h_overlay_text: "Steht unten rechts, z. B. dein Discord", overlay_text_ph: "z. B. discord.gg/…",
+  g_remote: "Handy-Fernbedienung", s_remote: "Handy als Fernbedienung", h_remote: "Clip speichern, Session und Live vom Handy aus – im selben WLAN",
+  s_remote_qr: "Mit dem Handy verbinden", h_remote_qr: "Code scannen, dann am Handy „Zum Startbildschirm“", remote_show: "QR-Code zeigen",
+  remote_title: "Handy als Fernbedienung", remote_scan: "Richte die Kamera deines Handys auf den Code und öffne den Link. Handy und PC müssen im selben WLAN sein.",
+  remote_home: "Tipp: Im Browser „Zum Startbildschirm hinzufügen“ – dann ist die Fernbedienung eine App.",
+  remote_new: "Neuen Link erstellen", remote_new_hint: "Der alte Link funktioniert dann nicht mehr.", remote_firewall: "Fragt Windows nach der Firewall, auf „Zulassen“ klicken.",
+  s_perf_data: "Leistungsdaten mitschreiben", h_perf_data: "FPS, Frametimes, CPU und GPU zu jedem Clip – als Kurve im Player",
+  s_recap: "Rückblick nach jedem Spiel", h_recap: "Die besten Momente der Session als 60-Sekunden-Video im Hochformat (TikTok, Shorts)",
+  s_recap_now: "Rückblick erstellen", h_recap_now: "Aus der letzten Spiel-Session",
+  s_beats: "Im Takt der Musik schneiden", h_beats: "Übergänge auf den Beats, kurze Zooms auf den starken Schlägen",
+  s_archive: "Speicher sparen", h_archive: "Clips nach dieser Zeit in AV1 umwandeln – gleiches Bild, meist 60–80 % kleiner. Nur wenn kein Spiel läuft",
+  s_archive_favs: "Favoriten auch umwandeln", s_archive_now: "Jetzt umwandeln", h_archive_now: "Clips, die älter sind als eingestellt (sonst 30 Tage)",
+  archive_now: "Umwandeln", archive_busy: "Wandle um … {done} von {total}", archive_done: "{n} Clips umgewandelt, {size} gespart", archive_nothing: "Nichts zu tun",
+  perf_btn: "Leistung", perf_tip: "FPS, CPU und GPU während der Aufnahme", perf_none: "Für diesen Clip gibt es keine Leistungsdaten (vor 2.9 oder ausgeschaltet).",
+  perf_fps: "Ø {v} FPS", perf_low: "1 % Low {v}", perf_cpu: "CPU {v} %", perf_gpu: "GPU {v} %", perf_temp: "{v} °C", perf_ft: "max. {v} ms",
+});
+Object.assign(STR.en, {
+  h_auto_valo2: "Reads the kill feed on screen – turn off streamer mode in the game. Clutch: won alone against several",
+  s_twitch_channel: "Twitch channel", h_twitch_channel: "For chat and alerts in the stream (read only, no login)", twitch_channel_ph: "your channel name",
+  s_overlay_chat: "Chat in the stream", h_overlay_chat: "The latest messages from your Twitch chat",
+  s_overlay_alerts: "Alerts in the stream", h_overlay_alerts: "New subs, gifted subs, raids and bits",
+  s_overlay_text: "Own text in the stream", h_overlay_text: "Bottom right, e.g. your Discord", overlay_text_ph: "e.g. discord.gg/…",
+  g_remote: "Phone remote", s_remote: "Phone as a remote control", h_remote: "Save clips, sessions and go live from your phone – on the same Wi-Fi",
+  s_remote_qr: "Connect your phone", h_remote_qr: "Scan the code, then “Add to home screen” on the phone", remote_show: "Show QR code",
+  remote_title: "Phone as a remote control", remote_scan: "Point your phone's camera at the code and open the link. Phone and PC must be on the same Wi-Fi.",
+  remote_home: "Tip: “Add to home screen” in the browser – then the remote is an app.",
+  remote_new: "Create a new link", remote_new_hint: "The old link stops working.", remote_firewall: "If Windows asks about the firewall, click “Allow”.",
+  s_perf_data: "Record performance data", h_perf_data: "FPS, frame times, CPU and GPU with every clip – as a graph in the player",
+  s_recap: "Recap after every game", h_recap: "The best moments of the session as a 60-second vertical video (TikTok, Shorts)",
+  s_recap_now: "Create a recap", h_recap_now: "From the last game session",
+  s_beats: "Cut on the beat", h_beats: "Transitions on the beats, short zooms on the strong ones",
+  s_archive: "Save space", h_archive: "Convert clips to AV1 after this time – same picture, usually 60–80 % smaller. Only while no game runs",
+  s_archive_favs: "Convert favorites too", s_archive_now: "Convert now", h_archive_now: "Clips older than set (else 30 days)",
+  archive_now: "Convert", archive_busy: "Converting … {done} of {total}", archive_done: "{n} clips converted, {size} saved", archive_nothing: "Nothing to do",
+  perf_btn: "Performance", perf_tip: "FPS, CPU and GPU while recording", perf_none: "No performance data for this clip (before 2.9 or turned off).",
+  perf_fps: "Avg {v} FPS", perf_low: "1 % low {v}", perf_cpu: "CPU {v} %", perf_gpu: "GPU {v} %", perf_temp: "{v} °C", perf_ft: "max {v} ms",
+});
+
+T.event.listen("archive-progress", (e) => {
+  const [done, total, saved] = e.payload;
+  const out = $("#archive-result");
+  if (out && total) out.textContent = done < total ? t("archive_busy", { done, total }) : t("archive_done", { n: done, size: fmtSize(saved) });
+});
+T.event.listen("clips-changed", () => state.view === "clips" && loadClips());
+
+/** QR code of the phone remote, and a new link if wanted. */
+async function showRemote() {
+  let info;
+  try { info = await run("remote_info"); } catch { return; }
+  if (!info) return;
+  const box = document.createElement("div");
+  box.className = "phone";
+  const fill = (i) => {
+    box.innerHTML = `<div class="qr">${i.qr}</div><div class="phone-text">
+      <p>${esc(t("remote_scan"))}</p><p class="url">${esc(i.url)}</p>
+      <p class="muted">${esc(t("remote_home"))}</p><p class="muted">${esc(t("remote_firewall"))}</p>
+      <p><button class="ghost remote-new">${esc(t("remote_new"))}</button></p><p class="muted">${esc(t("remote_new_hint"))}</p></div>`;
+    box.querySelector(".remote-new").onclick = async () => {
+      try { const n = await invoke("remote_new_link"); if (n) fill(n); } catch (e) { toast(String(e)); }
+    };
+  };
+  fill(info);
+  await modal({ title: t("remote_title"), body: box, ok: t("done"), cancel: null });
+}
+
+// --- performance graph in the player
+const perf = { path: null, data: null, open: false };
+async function loadPerf(path) {
+  perf.path = path;
+  perf.data = null;
+  drawPerf();
+  try {
+    const d = await invoke("perf_data", { path });
+    if (state.current === path) { perf.data = d; drawPerf(); }
+  } catch {}
+}
+function drawPerf() {
+  const btn = $("#perf-btn"), panel = $("#perf-panel");
+  const d = perf.data;
+  btn.disabled = !d;
+  btn.title = d ? t("perf_tip") : t("perf_none");
+  btn.classList.toggle("on", perf.open && !!d);
+  panel.classList.toggle("hidden", !(perf.open && d && state.view === "player"));
+  if (!d || !perf.open) return;
+  const r = (v) => Math.round(v);
+  const chips = [
+    d.avg_fps != null && t("perf_fps", { v: r(d.avg_fps) }),
+    d.low_fps != null && t("perf_low", { v: r(d.low_fps) }),
+    d.worst_ft != null && t("perf_ft", { v: r(d.worst_ft) }),
+    d.avg_cpu != null && t("perf_cpu", { v: r(d.avg_cpu) }),
+    d.avg_gpu != null && t("perf_gpu", { v: r(d.avg_gpu) }),
+    d.max_temp != null && t("perf_temp", { v: r(d.max_temp) }),
+  ].filter(Boolean);
+  $("#perf-chips").innerHTML = chips.map((c, i) => `<span class="pchip p${i < 2 ? "fps" : i === 3 ? "cpu" : i === 4 ? "gpu" : ""}">${esc(c)}</span>`).join("");
+  const cv = $("#perf-chart");
+  const dpr = devicePixelRatio || 1;
+  const W = cv.clientWidth, H = cv.clientHeight;
+  cv.width = W * dpr;
+  cv.height = H * dpr;
+  const g = cv.getContext("2d");
+  g.scale(dpr, dpr);
+  g.clearRect(0, 0, W, H);
+  const dur = tl.dur || (d.points.length ? d.points[d.points.length - 1].t : 1);
+  const css = getComputedStyle(document.documentElement);
+  const x = (tt) => (W * Math.min(tt, dur)) / dur;
+  const maxFps = Math.max(60, ...d.points.map((p) => p.fps || 0)) * 1.1;
+  // Grid: 0 and the top.
+  g.strokeStyle = css.getPropertyValue("--line-strong");
+  g.lineWidth = 1;
+  g.beginPath(); g.moveTo(0, H - 0.5); g.lineTo(W, H - 0.5); g.stroke();
+  const line = (key, max, color, width) => {
+    g.strokeStyle = color;
+    g.lineWidth = width;
+    g.lineJoin = "round";
+    g.beginPath();
+    let on = false;
+    for (const p of d.points) {
+      const v = p[key];
+      if (v == null) { on = false; continue; }
+      const px = x(p.t), py = H - 3 - ((H - 6) * Math.min(v, max)) / max;
+      if (on) g.lineTo(px, py); else g.moveTo(px, py);
+      on = true;
+    }
+    g.stroke();
+  };
+  line("cpu", 100, "#6d7cf6", 1.5);
+  line("gpu", 100, "#2fbf87", 1.5);
+  line("fps", maxFps, css.getPropertyValue("--accent").trim() || "#ff5266", 2);
+  // Where the player is.
+  g.strokeStyle = css.getPropertyValue("--text");
+  g.lineWidth = 1;
+  const px = Math.round(x(video.currentTime || 0)) + 0.5;
+  g.beginPath(); g.moveTo(px, 0); g.lineTo(px, H); g.stroke();
+}
+$("#perf-btn").onclick = () => { perf.open = !perf.open; drawPerf(); };
+video.addEventListener("timeupdate", () => perf.open && perf.data && drawPerf());
+addEventListener("resize", () => perf.open && drawPerf());
 
 // ------------------------------------------------------------------- init
 (async () => {

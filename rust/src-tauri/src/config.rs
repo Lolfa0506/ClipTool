@@ -154,6 +154,26 @@ pub struct Config {
     pub replay_seconds: u32,
     /// Upload for share links: "litterbox" (deleted after 72 h) or "catbox" (stays).
     pub share_host: String,
+    // stream overlays (see chat.rs)
+    /// Twitch channel name, for the chat and alerts.
+    pub twitch_channel: String,
+    pub overlay_chat: bool,
+    pub overlay_alerts: bool,
+    /// Own text in the stream ("" = none).
+    pub overlay_text: String,
+    /// Corner of the chat: "bl", "br", "tl", "tr".
+    pub overlay_chat_pos: String,
+    /// Record FPS, frame times, CPU and GPU load with every clip.
+    pub perf_data: bool,
+    /// After a game: a 60-second video of its best moments.
+    pub session_recap: bool,
+    /// Montages with music: cuts and zooms on the beat.
+    pub montage_beats: bool,
+    /// Convert clips older than this many days to AV1 (0 = never); favorites too?
+    pub archive_days: u32,
+    pub archive_favorites: bool,
+    /// Phone as a remote control (see remote.rs).
+    pub remote_enabled: bool,
 }
 
 impl Default for Config {
@@ -228,6 +248,17 @@ impl Default for Config {
             hotkey_replay: "alt+f12".into(),
             replay_seconds: 10,
             share_host: "litterbox".into(),
+            twitch_channel: String::new(),
+            overlay_chat: false,
+            overlay_alerts: false,
+            overlay_text: String::new(),
+            overlay_chat_pos: "bl".into(),
+            perf_data: true,
+            session_recap: true,
+            montage_beats: true,
+            archive_days: 0,
+            archive_favorites: false,
+            remote_enabled: false,
         }
     }
 }

@@ -115,6 +115,7 @@ pub fn renamed(old: &str, new: &str) {
         l.marked.insert(new.to_string());
     }
     save(&l);
+    crate::perflog::renamed(old, new);
 }
 
 pub fn removed(k: &str) {
@@ -124,6 +125,7 @@ pub fn removed(k: &str) {
     l.markers.remove(k);
     l.marked.remove(k);
     save(&l);
+    crate::perflog::removed(k);
 }
 
 /// All clips and screenshots: (path, size, modified unix time).

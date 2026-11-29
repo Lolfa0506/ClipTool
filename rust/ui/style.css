@@ -623,3 +623,21 @@ video { width: 100%; height: 100%; object-fit: contain; outline: none; transitio
 .srow select.tiny { min-width: 0; width: 112px; }
 .srow select.mid { min-width: 0; width: 180px; }
 .srow input.key { width: 260px; font-family: "Cascadia Mono", Consolas, monospace; }
+
+/* ------------------------------------------------------------------ 2.9 */
+/* performance graph under the timeline */
+.perf-panel { margin: 6px 28px 0; padding: 8px 10px 6px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); }
+.perf-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.pchip { font-size: 11.5px; font-weight: 600; color: var(--text-2); padding: 2px 8px; border-radius: 10px; background: var(--surface-2);
+  font-variant-numeric: tabular-nums; }
+.pchip.pfps { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--surface-2)); }
+.pchip.pcpu { color: #8a96ff; }
+.pchip.pgpu { color: #2fbf87; }
+#perf-chart { display: block; width: 100%; height: 54px; }
+#perf-btn.on { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--text); }
+#perf-btn.on i { color: var(--accent); }
+#perf-btn:disabled { opacity: .4; }
+@media (max-width: 1400px) {
+  #perf-btn { width: 34px; padding: 0; }
+  #perf-btn span { display: none; }
+}

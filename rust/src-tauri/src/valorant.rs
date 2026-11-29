@@ -3,12 +3,14 @@
 //! While VALORANT runs and auto clips are on, a small second capture grabs only the kill
 //! feed area (top right of the game window, 4 frames/s) and Windows' built-in text
 //! recognition reads it. A row with the player's Riot name on the left is a kill, on the
-//! right a death. The end of a round comes from VALORANT's own log ("OnRoundEnded").
+//! right a death. The end of a round comes from VALORANT's own log ("OnRoundEnded", and
+//! "Match Ended" for the last round).
 //! Nothing touches the game process or its memory. Streamer mode must be off (it hides names).
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,6 +26,8 @@ use crate::util::{hidden_command, kill_with_app};
 
 /// Kill feed area as part of the game window: left, top, right, bottom.
 const AREA: (f64, f64, f64, f64) = (0.60, 0.05, 0.995, 0.36);
+/// Time between the round end (or the player's death) and deciding the clip.
+const GRACE: Duration = Duration::from_secs(2);
 /// A row stays in the kill feed for a few seconds; the same victim within this time is one kill.
 const SAME_ROW: Duration = Duration::from_secs(10);
 
@@ -55,7 +59,17 @@ struct Seg {
 /// In some frames (the picture moving) OCR places the right column a little higher or lower
 /// than the left one, by the same amount in every row: that offset is found first, then each
 /// name on the left is paired with the next name to its right at that offset.
-pub fn rows(words: &[Word]) -> Vec<(String, String)> {
+/// A kill feed row and the box of the killer's name (for the row's color).
+pub struct Pair {
+    pub left: String,
+    pub right: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+pub fn pairs(words: &[Word]) -> Vec<Pair> {
     // Without the multikill count and marks from icons: they are no names and would be read
     // as the killer ("111 -> Luna" looked like the player's death).
     let mut ws: Vec<&Word> = words.iter().filter(|w| !junk(&w.text) && numeral(&w.text).is_none()).collect();
@@ -105,7 +119,7 @@ pub fn rows(words: &[Word]) -> Vec<(String, String)> {
     let mut order: Vec<usize> = (0..segs.len()).collect();
     order.sort_by(|&i, &j| segs[i].x.total_cmp(&segs[j].x));
     let mut used = vec![false; segs.len()];
-    let mut out: Vec<(f32, String, String)> = Vec::new();
+    let mut out: Vec<Pair> = Vec::new();
     for &i in &order {
         if used[i] {
             continue;
@@ -116,11 +130,18 @@ pub fn rows(words: &[Word]) -> Vec<(String, String)> {
         if let Some(j) = partner {
             used[i] = true;
             used[j] = true;
-            out.push((segs[i].cy, segs[i].text.clone(), segs[j].text.clone()));
+            let a = &segs[i];
+            out.push(Pair { left: a.text.clone(), right: segs[j].text.clone(), x: a.x, y: a.cy - a.h / 2.0, w: a.end - a.x, h: a.h });
         }
     }
-    out.sort_by(|a, b| a.0.total_cmp(&b.0));
-    out.into_iter().map(|(_, l, r)| (l, r)).collect()
+    out.sort_by(|a, b| a.y.total_cmp(&b.y));
+    out
+}
+
+/// (killer, victim) of each row, top row first.
+#[cfg(test)]
+pub fn rows(words: &[Word]) -> Vec<(String, String)> {
+    pairs(words).into_iter().map(|p| (p.left, p.right)).collect()
 }
 
 fn normalize(s: &str) -> String {
@@ -351,6 +372,164 @@ impl Feed {
     }
 }
 
+// ---------------------------------------------------------------- clutches
+/// Team of a kill feed row's killer, from the row's color (green: the player's team, red: the
+/// other team).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Team {
+    Ally,
+    Enemy,
+}
+
+/// A kill feed row with the killer's team where its color could be read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub left: String,
+    pub right: String,
+    pub team: Option<Team>,
+}
+
+/// Color behind the killer's name: the pixels of its box without the white letters and dark
+/// edges. `frame`: BGRA, `width` pixels per line.
+pub fn team_at(frame: &[u8], width: u32, x: f32, y: f32, w: f32, h: f32) -> Option<Team> {
+    // The rows are see-through: over the game the colors are muted (green ~ 76,102,92,
+    // red ~ 122,75,69 in real frames).
+    let (r, g, b) = avg_color(frame, width, x, y, w, h)?;
+    if g > r + 15 && g + 15 >= b {
+        Some(Team::Ally)
+    } else if r > g + 30 && r > b + 25 {
+        Some(Team::Enemy)
+    } else {
+        None
+    }
+}
+
+/// Average color of a box without white letters and dark edges (None: too few such pixels).
+pub fn avg_color(frame: &[u8], width: u32, x: f32, y: f32, w: f32, h: f32) -> Option<(i64, i64, i64)> {
+    let height = frame.len() / (width as usize * 4).max(1);
+    let (x0, x1) = (x.max(0.0) as usize, ((x + w) as usize).min(width as usize));
+    let (y0, y1) = (y.max(0.0) as usize, ((y + h) as usize).min(height));
+    let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            let i = (yy * width as usize + xx) * 4;
+            let (pb, pg, pr) = (frame[i] as u64, frame[i + 1] as u64, frame[i + 2] as u64);
+            if pr.min(pg).min(pb) > 170 || pr.max(pg).max(pb) < 40 {
+                continue;
+            }
+            r += pr;
+            g += pg;
+            b += pb;
+            n += 1;
+        }
+    }
+    if n < 20 {
+        return None;
+    }
+    Some(((r / n) as i64, (g / n) as i64, (b / n) as i64))
+}
+
+/// A death in the current round, followed over the frames like the player's kills.
+struct RoundDeath {
+    victim: String,
+    team: Team,
+    first: Instant,
+    reads: u32,
+    counted: bool,
+}
+
+/// Deaths per team in the current round, to see a clutch: the player alone against `n` and
+/// all of them die. Counts only what was read in two frames; anything uncertain (a row missed,
+/// a color not read) leaves a clutch out rather than inventing one.
+#[derive(Default)]
+pub struct Round {
+    deaths: Vec<RoundDeath>,
+    allies_dead: u32,
+    enemies_dead: u32,
+    me_dead: bool,
+    /// Enemies alive when the player became the last of the team.
+    alone_vs: Option<u32>,
+    won: bool,
+}
+
+/// Players per team in VALORANT's spike modes.
+const TEAM: u32 = 5;
+
+impl Round {
+    /// Returns Some(n) once, when a 1 v n clutch is won.
+    pub fn update(&mut self, rows: &[Row], me: &str, now: Instant) -> Option<u32> {
+        self.deaths.retain(|d| d.counted || now.duration_since(d.first) <= CONFIRM);
+        let mut used = vec![false; self.deaths.len()];
+        for row in rows {
+            // The player's own kills: the player's team, whatever the color looks like.
+            let killer_team = if is_name(&row.left, me) { Some(Team::Ally) } else { row.team };
+            let Some(killer_team) = killer_team else { continue };
+            let victim = normalize(&row.right);
+            if victim.is_empty() {
+                continue;
+            }
+            let me_victim = is_name(&row.right, me);
+            // The victim is on the other team, unless the killer is the victim (fall, own ability).
+            let team = if me_victim {
+                Team::Ally
+            } else if same_victim(&normalize(&row.left), &victim) && !is_name(&row.left, me) {
+                killer_team
+            } else if killer_team == Team::Ally {
+                Team::Enemy
+            } else {
+                Team::Ally
+            };
+            let hit = (0..self.deaths.len()).find(|&i| !used[i] && self.deaths[i].team == team && maybe_same(&self.deaths[i].victim, &victim));
+            match hit {
+                Some(i) => {
+                    used[i] = true;
+                    let d = &mut self.deaths[i];
+                    d.reads += 1;
+                    if !d.counted && d.reads >= 2 {
+                        d.counted = true;
+                        self.count(team, me_victim);
+                    }
+                }
+                None => {
+                    self.deaths.push(RoundDeath { victim, team, first: now, reads: 1, counted: false });
+                    used.push(true);
+                }
+            }
+        }
+        if !self.me_dead && self.alone_vs.is_none() && self.allies_dead >= TEAM - 1 && self.enemies_dead < TEAM {
+            self.alone_vs = Some(TEAM - self.enemies_dead);
+        }
+        match self.alone_vs {
+            Some(n) if !self.won && !self.me_dead && self.enemies_dead >= TEAM => {
+                self.won = true;
+                Some(n)
+            }
+            _ => None,
+        }
+    }
+
+    fn count(&mut self, team: Team, me: bool) {
+        match (team, me) {
+            (_, true) => self.me_dead = true,
+            (Team::Ally, false) => self.allies_dead += 1,
+            (Team::Enemy, false) => self.enemies_dead += 1,
+        }
+    }
+}
+
+/// Rounds of the running match (VALORANT's log, "OnRoundEnded") and whether it is a mode with
+/// rounds of 5 against 5 and a spike ("BombGameMode": competitive, unrated, swiftplay, spike
+/// rush). Clutches only there: deathmatch modes have respawns.
+static ROUND: AtomicU64 = AtomicU64::new(0);
+static BOMB_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Game mode from a log line ("/Game/GameModes/Bomb/BombGameMode..." -> "Bomb").
+fn mode_of(line: &str) -> Option<&str> {
+    let i = line.find("/Game/GameModes/")?;
+    let mode = line[i + 16..].split('/').next()?;
+    (!mode.is_empty() && !mode.starts_with('_')).then_some(mode)
+}
+
 // --------------------------------------------------------------------- OCR
 fn ocr_engine() -> windows::core::Result<OcrEngine> {
     // English first: player names are Latin letters in most cases.
@@ -384,24 +563,43 @@ fn log_path() -> PathBuf {
 /// Follow VALORANT's log and end the kill group when a round ends.
 fn round_watch(active: ActiveFn) {
     let mut pos: u64 = std::fs::metadata(log_path()).map(|m| m.len()).unwrap_or(0);
+    // The mode of a match that already runs: the last mode line so far.
+    if let Ok(data) = std::fs::read(log_path()) {
+        let text = String::from_utf8_lossy(&data);
+        if let Some(mode) = text.lines().rev().find_map(mode_of) {
+            BOMB_MODE.store(mode == "Bomb", Ordering::SeqCst);
+        }
+    }
     loop {
         std::thread::sleep(Duration::from_millis(500));
         let Ok(mut f) = std::fs::File::open(log_path()) else { continue };
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
         if len < pos {
             pos = 0; // new game session, new log
+            BOMB_MODE.store(false, Ordering::SeqCst);
         }
         if len == pos || f.seek(SeekFrom::Start(pos)).is_err() {
             continue;
         }
         let mut reader = BufReader::new(&mut f);
-        let mut line = String::new();
-        while reader.read_line(&mut line).unwrap_or(0) > 0 {
-            if line.contains("OnRoundEnded") && active() {
-                log::info!("valorant: round ended");
-                events::finish(Game::Valorant);
+        let mut raw = Vec::new();
+        while reader.read_until(b'\n', &mut raw).unwrap_or(0) > 0 {
+            let line = String::from_utf8_lossy(&raw);
+            if let Some(mode) = mode_of(&line) {
+                log::info!("valorant: game mode {mode}");
+                BOMB_MODE.store(mode == "Bomb", Ordering::SeqCst);
             }
-            line.clear();
+            // The last round of a match is logged as the end of the match, not of the round.
+            if line.contains("OnRoundEnded") || line.contains("Match Ended:") {
+                ROUND.fetch_add(1, Ordering::SeqCst);
+                if active() {
+                    log::info!("valorant: round ended");
+                    // A little later: the last kill of the round is read from the feed a moment
+                    // after the game logs the round end.
+                    events::finish_in(Game::Valorant, GRACE);
+                }
+            }
+            raw.clear();
         }
         pos = len;
     }
@@ -435,6 +633,8 @@ fn session(hwnd: isize, ffmpeg: PathBuf, me: &NameFn, window: &WindowFn, active:
     log::info!("valorant: reading kill feed ({ow}x{oh})");
     let mut frame = vec![0u8; (ow * oh * 4) as usize];
     let mut feed = Feed::default();
+    let mut round = Round::default();
+    let (mut round_no, mut round_change) = (ROUND.load(Ordering::SeqCst), None::<Instant>);
     let result = loop {
         if out.read_exact(&mut frame).is_err() {
             break Ok(());
@@ -447,15 +647,40 @@ fn session(hwnd: isize, ffmpeg: PathBuf, me: &NameFn, window: &WindowFn, active:
             continue;
         }
         let Ok(words) = recognize(&engine, &frame, ow, oh) else { continue };
-        for seen in feed.update(&rows(&words), &name, Instant::now()) {
+        let now = Instant::now();
+        let found = pairs(&words);
+        let plain: Vec<(String, String)> = found.iter().map(|p| (p.left.clone(), p.right.clone())).collect();
+        for seen in feed.update(&plain, &name, now) {
             match seen {
                 // Kills of a round belong together: the group ends with the round or the death,
                 // the long wait only covers a missed round end.
                 Seen::Kill => events::kill(Game::Valorant, None, false, Duration::from_secs(60)),
                 Seen::Death => {
                     log::info!("valorant: death");
-                    events::finish(Game::Valorant);
+                    events::finish_in(Game::Valorant, GRACE);
                 }
+            }
+        }
+        // A new round a few seconds after the game logged it (the last kills are still read).
+        let r = ROUND.load(Ordering::SeqCst);
+        if r != round_no {
+            match round_change {
+                None => round_change = Some(now),
+                Some(t) if now.duration_since(t) >= Duration::from_secs(3) => {
+                    round = Round::default();
+                    round_no = r;
+                    round_change = None;
+                }
+                _ => {}
+            }
+        }
+        if BOMB_MODE.load(Ordering::SeqCst) {
+            let teams: Vec<Row> = found
+                .iter()
+                .map(|p| Row { left: p.left.clone(), right: p.right.clone(), team: team_at(&frame, ow, p.x, p.y, p.w, p.h) })
+                .collect();
+            if let Some(n) = round.update(&teams, &name, now) {
+                events::clutch(Game::Valorant, n);
             }
         }
     };
@@ -546,6 +771,73 @@ mod tests {
     }
 
     #[test]
+    fn clutch_one_against_three() {
+        let me = "Luna";
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let row = |l: &str, r: &str, team: Team| Row { left: l.into(), right: r.into(), team: Some(team) };
+        let mut round = Round::default();
+        let mut t = 0;
+        // Each row is read twice (two frames), like on screen.
+        let mut feed = |round: &mut Round, rows: Vec<Row>| {
+            let a = round.update(&rows, me, ms(t));
+            let b = round.update(&rows, me, ms(t + 250));
+            t += 1000;
+            a.or(b)
+        };
+        // Two enemies die, then all four teammates: Luna alone against three.
+        assert_eq!(feed(&mut round, vec![row("Vulpes", "Hush", Team::Ally), row("Chamber", "Leloch", Team::Ally)]), None);
+        for ally in ["Vulpes", "Chamber", "Nakumotte", "Ahri"] {
+            assert_eq!(feed(&mut round, vec![row("AinZ", ally, Team::Enemy)]), None);
+        }
+        assert_eq!(round.alone_vs, Some(3));
+        assert_eq!(feed(&mut round, vec![row("Luna", "AinZ", Team::Ally)]), None);
+        assert_eq!(feed(&mut round, vec![row("Luna", "skiper", Team::Ally)]), None);
+        assert_eq!(feed(&mut round, vec![row("Luna", "Niedzwiedzica", Team::Ally)]), Some(3));
+        assert_eq!(feed(&mut round, vec![row("Luna", "Niedzwiedzica", Team::Ally)]), None, "only once");
+
+        // The player dies: no clutch, even if the team wins.
+        let mut round = Round::default();
+        for ally in ["Vulpes", "Chamber", "Nakumotte", "Ahri"] {
+            feed(&mut round, vec![row("AinZ", ally, Team::Enemy)]);
+        }
+        feed(&mut round, vec![row("Hush", "Luna", Team::Enemy)]);
+        for enemy in ["AinZ", "skiper", "Leloch", "Hush", "Niedzwiedzica"] {
+            assert_eq!(feed(&mut round, vec![row("Vulpes", enemy, Team::Ally)]), None);
+        }
+        // A row read in one frame only, or without a color, counts nothing.
+        let mut round = Round::default();
+        for ally in ["Vulpes", "Chamber", "Nakumotte", "Ahri"] {
+            round.update(&[row("AinZ", ally, Team::Enemy)], me, ms(t));
+            t += 3000;
+        }
+        round.update(&[Row { left: "AinZ".into(), right: "Vulpes".into(), team: None }], me, ms(t));
+        assert_eq!((round.allies_dead, round.alone_vs), (0, None));
+    }
+
+    #[test]
+    fn team_from_row_color() {
+        // 40 x 20 pixels: teal background with white letters, and red.
+        let frame = |bg: [u8; 3]| {
+            let mut f = Vec::new();
+            for y in 0..20 {
+                for x in 0..40 {
+                    let text = (x % 7 == 0) && (5..15).contains(&y);
+                    let [r, g, b] = if text { [250, 250, 250] } else { bg };
+                    f.extend_from_slice(&[b, g, r, 255]);
+                }
+            }
+            f
+        };
+        assert_eq!(team_at(&frame([70, 165, 140]), 40, 0.0, 0.0, 40.0, 20.0), Some(Team::Ally));
+        assert_eq!(team_at(&frame([215, 80, 90]), 40, 0.0, 0.0, 40.0, 20.0), Some(Team::Enemy));
+        assert_eq!(team_at(&frame([120, 120, 120]), 40, 0.0, 0.0, 40.0, 20.0), None);
+        assert_eq!(mode_of("[x]LogGameFlow: /Game/GameModes/Bomb/BombGameMode.BombGameMode_C"), Some("Bomb"));
+        assert_eq!(mode_of("/Game/GameModes/_Development/Swiftplay_EoRCredits_GameMode"), None);
+        assert_eq!(mode_of("/Game/GameModes/Deathmatch/DeathmatchGameMode.X"), Some("Deathmatch"));
+    }
+
+    #[test]
     fn multikill_count_is_no_killer() {
         // "III" next to the player's own kill, read as "111" and a bit higher than the names:
         // it must not turn into "111 killed TestPlayer".
@@ -584,6 +876,7 @@ mod tests {
         let size = (ow * oh * 4) as usize;
         let t0 = Instant::now();
         let mut feed = Feed::default();
+        let mut round = Round::default();
         let mut kills = 0;
         for (i, frame) in raw.chunks_exact(size).enumerate() {
             let words = recognize(&engine, frame, ow, oh).unwrap();
@@ -596,6 +889,16 @@ mod tests {
                 println!("{at:6.2} s rows: {rs:?}");
             }
             let now = t0 + Duration::from_millis(250 * i as u64);
+            let teams: Vec<Row> = pairs(&words).iter()
+                .map(|p| Row { left: p.left.clone(), right: p.right.clone(), team: team_at(frame, ow, p.x, p.y, p.w, p.h) })
+                .collect();
+            if std::env::var_os("CLIPTOOL_VALO_TEAMS").is_some() && !teams.is_empty() {
+                let cs: Vec<String> = pairs(&words).iter().map(|p| format!("{}->{} {:?} {:?}", p.left, p.right, avg_color(frame, ow, p.x, p.y, p.w, p.h), team_at(frame, ow, p.x, p.y, p.w, p.h))).collect();
+                println!("{at:6.2} s teams: {cs:?}");
+            }
+            if let Some(n) = round.update(&teams, &name, now) {
+                println!("{at:6.2} s  CLUTCH 1v{n}");
+            }
             for seen in feed.update(&rs, &name, now) {
                 if seen == Seen::Kill {
                     kills += 1;
@@ -603,7 +906,8 @@ mod tests {
                 println!("{:6.2} s  {seen:?}  rows: {rs:?}", i as f64 / 4.0);
             }
         }
-        println!("{clip}: {kills} kills");
+        println!("{clip}: {kills} kills; round: {} allies dead, {} enemies dead, alone vs {:?}, player dead {}",
+                 round.allies_dead, round.enemies_dead, round.alone_vs, round.me_dead);
         if let Ok(want) = std::env::var("CLIPTOOL_VALO_KILLS") {
             assert_eq!(kills, want.parse::<u32>().unwrap(), "{clip}");
         }

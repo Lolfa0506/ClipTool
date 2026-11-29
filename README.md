@@ -45,6 +45,13 @@ Clipping-App für Games unter Windows. ClipTool nimmt im Hintergrund auf, währe
 - **Sofort-Replay:** Die letzten Sekunden klein über dem Spiel abspielen (Standard **Alt + F12**).
 - **Editor-Extras:** Tempo bis 4× mit weichen Rampen, Rückwärts, Sticker und Emojis, Sound-Effekte (Airhorn, Hitmarker …).
 - **Teilen-Link:** Clip hochladen und den Link kopieren, ohne Konto.
+- **Stream-Overlays:** Twitch-Chat, Hinweise zu Abos, Raids und Bits sowie ein eigener Text direkt im Stream.
+- **Leistungsdaten:** FPS, Frametimes, CPU und GPU zu jedem Clip als Kurve im Player.
+- **Clutch-Erkennung** in VALORANT: „Clutch 1v3“ statt nur „3K“.
+- **Session-Rückblick:** Nach jedem Spiel ein 60-Sekunden-Video der besten Momente im Hochformat.
+- **Montage im Takt:** Schnitte und Zooms auf den Beats deiner Musik.
+- **Speicher sparen:** Alte Clips automatisch in AV1, etwa 75 % kleiner bei gleichem Bild.
+- **Handy als Fernbedienung:** QR-Code scannen, dann Clip, Session und Live vom Handy aus.
 
 | Editor | Statistik |
 |---|---|
@@ -69,6 +76,6 @@ ClipTool records in the background while you play. Press a hotkey (default **Alt
 
 **[Download the latest version](../../releases/latest)** and run `ClipTool-Setup-….exe`. If Windows says "Windows protected your PC", click **More info** → **Run anyway** (the app is not signed with a paid certificate). Choose "Install for me only", so no admin rights are needed. Requires Windows 10 or 11, 64-bit.
 
-Features: automatic game detection (recording starts and stops with the game), GPU encoding, game sound and microphone, automatic monitor and bitrate, automatic kill clips (VALORANT, CS2, League of Legends), clip gallery with player and frame-accurate trimming, slow motion, zoom and text, automatic subtitles (speech recognition on your PC), separate levels for game and voice, markers, loud-moment highlights, montages with transitions and music, a weekly best-of, statistics, a watermark on exports, exports for Discord, TikTok and YouTube, sending clips to your phone over Wi-Fi, German and English, five themes. New in 2.8: replay buffer in memory, sound per app (game and voice chat only, each on its own track), microphone noise filter, correct HDR capture, performance profiles, whole-session recording, live streaming to Twitch or YouTube, the voice command "clip that", an instant replay over the game, speed ramps, reverse, stickers and sound effects in the editor, and share links.
+Features: automatic game detection (recording starts and stops with the game), GPU encoding, game sound and microphone, automatic monitor and bitrate, automatic kill clips (VALORANT, CS2, League of Legends), clip gallery with player and frame-accurate trimming, slow motion, zoom and text, automatic subtitles (speech recognition on your PC), separate levels for game and voice, markers, loud-moment highlights, montages with transitions and music, a weekly best-of, statistics, a watermark on exports, exports for Discord, TikTok and YouTube, sending clips to your phone over Wi-Fi, German and English, five themes. New in 2.9: stream overlays (Twitch chat, alerts, own text), performance graphs per clip, clutch detection in VALORANT, a session recap after every game, montages cut on the beat, AV1 archiving of old clips, and the phone as a remote control. New in 2.8: replay buffer in memory, sound per app (game and voice chat only, each on its own track), microphone noise filter, correct HDR capture, performance profiles, whole-session recording, live streaming to Twitch or YouTube, the voice command "clip that", an instant replay over the game, speed ramps, reverse, stickers and sound effects in the editor, and share links.
 
 ![ClipTool editor](docs/screenshots/en/editor.webp)

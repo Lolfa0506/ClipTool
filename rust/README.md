@@ -9,6 +9,17 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.9
+
+- **Stream-Overlays** (`chat.rs`): Twitch-Chat, Hinweise (neue Abos, verschenkte Abos, Raids, Bits) und ein eigener Text im Stream. Der Chat wird anonym über Twitchs IRC gelesen; ffmpegs `drawtext` liest kleine Textdateien mit `reload=1` für jedes Bild neu, ffmpeg läuft dafür im Overlay-Ordner. Clips bleiben ohne Overlays.
+- **Leistungsdaten** (`perf.rs`, `perflog.rs`): FPS und Frametimes (Desktop Duplication: nur Bildwechsel gezählt, nie Bildinhalt gelesen), CPU, GPU, VRAM (PDH) und GPU-Temperatur (NVML) alle 500 ms; zu jedem Clip als Kurve im Player.
+- **Clutch-Erkennung** in VALORANT (`valorant.rs`): Teamfarbe jeder Killfeed-Zeile, Tote pro Team und Runde (nur in Spike-Modi, Modus aus `ShooterGame.log`); allein gegen N und alle N fallen: „Clutch 1vN“. Im Zweifel kein Label.
+- **Session-Rückblick** (`recap.rs`): Nach jedem Spiel die besten Momente (um Marker, sonst lauteste Stelle, sonst Clip-Ende) als bis zu 60 s langes Video in 9:16.
+- **Montage im Takt** (`beats.rs`, `exports.rs`): Beat- und Takterkennung (Onset-Hüllkurve, Autokorrelation, dynamische Programmierung); Übergänge auf Takten, Zoom-Pulse auf starken Schlägen.
+- **Speicher sparen** (`archive.rs`): Clips nach N Tagen in AV1 (Grafikkarte; sonst HEVC oder SVT-AV1), nur ohne laufendes Spiel. Ersetzt wird erst nach Prüfung (Länge, Tonspuren); Name und Datum bleiben. An echten Clips etwa 75 % kleiner bei SSIM 0,995.
+- **Handy als Fernbedienung** (`remote.rs`): Webseite im Heimnetz mit festem Link (128-Bit-Token, QR-Code), als App auf den Startbildschirm: Clip, langer Clip, Marker, Screenshot, Replay, Aufnahme, Session, Live.
+- VALORANT: Die letzte Runde eines Matches (im Log „Match Ended“) beendet die Kill-Serie sofort.
+
 ## Neu in 2.8
 
 - **Puffer im Arbeitsspeicher** (`buffer.rs`): ffmpeg schreibt einen MPEG-TS-Strom nach stdout. ClipTool schneidet ihn an jedem Video-Keyframe (alle 2 s) in Stücke und hält die neuesten im RAM; ein Clip kopiert sie nur in eine MP4. „Automatisch“ nimmt den RAM, wenn der Puffer höchstens 2 GB und ein Sechstel des Arbeitsspeichers braucht, sonst wie bisher Dateien auf der SSD.

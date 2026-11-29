@@ -198,6 +198,8 @@ pub struct Recorder {
     pub stream_error: Mutex<Option<String>>,
     restarting: AtomicBool,
     events: Mutex<Option<EventFn>>,
+    /// FPS, CPU and GPU while recording: (monitor, game, sampler). Goes on through restarts.
+    perf: Mutex<Option<(u32, Option<u32>, crate::perf::PerfSampler)>>,
 }
 
 impl Recorder {
@@ -232,6 +234,7 @@ impl Recorder {
             stream_error: Mutex::new(None),
             restarting: AtomicBool::new(false),
             events: Mutex::new(None),
+            perf: Mutex::new(None),
         })
     }
 
@@ -393,7 +396,9 @@ impl Recorder {
 
     /// The live stream output: H.264 at a fixed bitrate (what Twitch and YouTube expect),
     /// scaled to the stream height. `w`/`h`: size of the captured picture.
-    pub fn stream_args(fam: &str, frames: Frames, w: u32, h: u32, fps: u32, st: &StreamTarget) -> Vec<String> {
+    /// Encoder settings of the stream. `overlay`: drawtext filters (chat, alerts, own text) on
+    /// the stream picture; they need the frames in memory.
+    pub fn stream_args(fam: &str, frames: Frames, w: u32, h: u32, fps: u32, st: &StreamTarget, overlay: Option<&str>) -> Vec<String> {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let height = st.height.min(h).max(240) / 2 * 2;
         let width = ((w as f64 * height as f64 / h.max(1) as f64).round() as u32 / 2 * 2).max(2);
@@ -403,18 +408,23 @@ impl Recorder {
             chain.push(format!("fps={sfps}"));
         }
         let gpu_frames = matches!(frames, Frames::D3d11) && fam == "nvenc";
-        match Self::video_filter(fam, frames) {
-            Some(f) if !gpu_frames => {
+        if gpu_frames {
+            if height != h {
+                chain.push(format!("scale_d3d11=width={width}:height={height}"));
+            }
+            if overlay.is_some() {
+                chain.push("hwdownload,format=bgra".into());
+            }
+        } else {
+            if let Some(f) = Self::video_filter(fam, frames) {
                 chain.push(f);
-                if height != h {
-                    chain.push(format!("scale={width}:{height}:flags=bicubic"));
-                }
             }
-            _ => {
-                if height != h {
-                    chain.push(format!("scale_d3d11=width={width}:height={height}"));
-                }
+            if height != h {
+                chain.push(format!("scale={width}:{height}:flags=bicubic"));
             }
+        }
+        if let Some(o) = overlay {
+            chain.push(o.to_string());
         }
         let mut a = Vec::new();
         if !chain.is_empty() {
@@ -480,6 +490,7 @@ impl Recorder {
         let where_ = if self.in_ram() { t("buffer_ram") } else { t("buffer_disk") };
         (self.on_status)("running", &format!("{} FPS · {} · {where_}", cfg.fps, self.encoder_name.lock().unwrap()));
 
+        self.start_perf(&cfg);
         let me = self.clone();
         std::thread::spawn(move || me.watch(gen));
         let me = self.clone();
@@ -625,13 +636,27 @@ impl Recorder {
         }
         // Output 2: the live stream. Through "tee" with onfail=ignore, so a dropped connection
         // does not end the recording (the null slave keeps the tee alive).
+        let mut overlay_dir = None;
         if let Some(st) = &stream {
             args.extend(s(&["-map", "0:v"]));
             if use_audio {
                 args.extend(["-map".to_string(), stream_audio.clone()]);
                 args.extend(s(&["-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2"]));
             }
-            args.extend(Self::stream_args(&fam, frames, w, h, cfg.fps, st));
+            // Chat, alerts and own text: ffmpeg runs in the overlay folder, so the filter names
+            // its files without paths. Without the files the stream goes on without overlays.
+            let height = st.height.min(h).max(240) / 2 * 2;
+            let overlay = match crate::chat::prepare(&cfg) {
+                Ok(()) => crate::chat::filter(&cfg, st.height, height),
+                Err(e) => {
+                    log::warn!("stream overlay: {e}");
+                    None
+                }
+            };
+            if overlay.is_some() {
+                overlay_dir = Some(crate::chat::dir());
+            }
+            args.extend(Self::stream_args(&fam, frames, w, h, cfg.fps, st, overlay.as_deref()));
             args.extend(s(&["-f", "tee", "-flags", "+global_header"]));
             args.push(format!("[f=flv:onfail=ignore:flvflags=no_duration_filesize]{}|[f=null]-", st.url.replace('|', "%7C")));
         }
@@ -651,7 +676,11 @@ impl Recorder {
             None => (Stdio::from(logf), None),
         };
 
-        let mut child = hidden_command(&ffmpeg)
+        let mut cmd = hidden_command(&ffmpeg);
+        if let Some(d) = &overlay_dir {
+            cmd.current_dir(d);
+        }
+        let mut child = cmd
             .args(&args)
             .stdin(if use_audio { Stdio::piped() } else { Stdio::null() })
             .stdout(if ram { Stdio::piped() } else { Stdio::null() })
@@ -778,6 +807,11 @@ impl Recorder {
         drop(inner);
         // Session: the current part is done; it goes on after a restart, ends otherwise.
         let restarting = self.restarting.load(Ordering::SeqCst);
+        if !restarting {
+            if let Some((_, _, p)) = self.perf.lock().unwrap().take() {
+                p.stop();
+            }
+        }
         self.end_session_part(restarting);
         *self.stream_since.lock().unwrap() = None;
         if !restarting {
@@ -800,6 +834,43 @@ impl Recorder {
         }
         if let Some(r) = inner.reader.take() {
             let _ = r.join();
+        }
+    }
+
+    /// Measure FPS, CPU and GPU of the recorded monitor and game (setting "perf_data").
+    fn start_perf(&self, cfg: &Config) {
+        let mut p = self.perf.lock().unwrap();
+        // Not with the test picture, unless a test wants it (CLIPTOOL_TEST_PERF; counts screen updates only).
+        let test = Self::test_source(cfg.fps).is_some() && std::env::var_os("CLIPTOOL_TEST_PERF").is_none();
+        if !cfg.perf_data || test {
+            if let Some((_, _, old)) = p.take() {
+                old.stop();
+            }
+            return;
+        }
+        let monitor = self.current_monitor.lock().unwrap().or_else(crate::display::primary_output).unwrap_or(0);
+        let pid = *self.game_pid.lock().unwrap();
+        if p.as_ref().map(|(m, g, _)| *m == monitor && *g == pid).unwrap_or(false) {
+            return;
+        }
+        if let Some((_, _, old)) = p.take() {
+            old.stop();
+        }
+        *p = Some((monitor, pid, crate::perf::PerfSampler::start(monitor, pid)));
+    }
+
+    /// Keep the performance data of the chunks `nums` for the clip `key`.
+    fn save_perf(&self, key: &str, nums: &[u64]) {
+        let (Some(first), Some(last)) = (nums.first(), nums.last()) else { return };
+        let index = self.chunk_index();
+        let Some(start) = index.iter().find(|c| c.0 == *first).map(|c| c.1) else { return };
+        let end = index.iter().find(|c| c.0 == last + 1).map(|c| c.1).unwrap_or_else(SystemTime::now);
+        let samples = match self.perf.lock().unwrap().as_ref() {
+            Some((_, _, p)) => p.since(start),
+            None => return,
+        };
+        if let Some(d) = crate::perflog::build(&samples, start, end) {
+            crate::perflog::save(key, &d);
         }
     }
 
@@ -1023,6 +1094,7 @@ impl Recorder {
         }
         let nums = self.save_range(seconds.unwrap_or(cfg.clip_seconds), &out)?;
         log::info!("clip saved: {} ({} chunks)", out.display(), nums.len());
+        self.save_perf(&crate::library::key(&out_dir, &out), &nums);
         if let (Some(first), Some(last)) = (nums.first(), nums.last()) {
             let times = marker_times(&self.markers.lock().unwrap(), *first, *last);
             if !times.is_empty() {
@@ -1332,12 +1404,17 @@ mod marker_tests {
     #[test]
     fn stream_output_args() {
         let st = StreamTarget { url: "rtmp://x/app/key".into(), bitrate_k: 6000, height: 1080, fps: 60 };
-        let a = Recorder::stream_args("nvenc", Frames::D3d11, 2560, 1440, 60, &st).join(" ");
+        let a = Recorder::stream_args("nvenc", Frames::D3d11, 2560, 1440, 60, &st, None).join(" ");
         assert!(a.contains("scale_d3d11=width=1920:height=1080") && a.contains("-b:v 6000k") && a.contains("-g 120"), "{a}");
-        let a = Recorder::stream_args("amf", Frames::D3d11, 1920, 1080, 144, &StreamTarget { fps: 60, ..st.clone() }).join(" ");
+        let a = Recorder::stream_args("amf", Frames::D3d11, 1920, 1080, 144, &StreamTarget { fps: 60, ..st.clone() }, None).join(" ");
         assert!(a.starts_with("-vf fps=60,hwdownload") && !a.contains("scale=") && a.contains("-r 60"), "{a}");
-        let a = Recorder::stream_args("nvenc", Frames::Hdr, 3840, 2160, 60, &st).join(" ");
+        let a = Recorder::stream_args("nvenc", Frames::Hdr, 3840, 2160, 60, &st, None).join(" ");
         assert!(a.contains("libplacebo") && a.contains("scale=1920:1080"), "{a}");
+        // Overlays need the frames in memory: after the GPU scaling.
+        let a = Recorder::stream_args("nvenc", Frames::D3d11, 2560, 1440, 60, &st, Some("drawtext=textfile=chat.txt")).join(" ");
+        assert!(a.contains("scale_d3d11=width=1920:height=1080,hwdownload,format=bgra,drawtext=textfile=chat.txt"), "{a}");
+        let a = Recorder::stream_args("amf", Frames::D3d11, 1920, 1080, 60, &st, Some("drawtext=x")).join(" ");
+        assert!(a.contains("hwdownload,format=bgra,format=nv12,drawtext=x"), "{a}");
     }
 
     #[test]
