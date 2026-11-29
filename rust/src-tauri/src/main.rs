@@ -596,6 +596,9 @@ fn begin_session(app: AppHandle, auto: bool) {
     });
 }
 
+/// Highest stream bitrate (YouTube takes up to about 50 Mbit/s for 4K; Twitch far less).
+const MAX_STREAM_KBPS: u32 = 50_000;
+
 /// RTMP address of the stream settings.
 fn stream_target(cfg: &Config) -> Result<recorder::StreamTarget, String> {
     let key = cfg.stream_key.trim();
@@ -619,7 +622,7 @@ fn stream_target(cfg: &Config) -> Result<recorder::StreamTarget, String> {
     let url = if key.is_empty() { server } else { format!("{server}/{key}") };
     let height = [480, 720, 900, 1080, 1440].into_iter().find(|h| *h == cfg.stream_height).unwrap_or(1080);
     let fps = if cfg.stream_fps <= 30 { 30 } else { 60 };
-    Ok(recorder::StreamTarget { url, bitrate_k: cfg.stream_bitrate_kbps.clamp(1000, 20000), height, fps })
+    Ok(recorder::StreamTarget { url, bitrate_k: cfg.stream_bitrate_kbps.clamp(1000, MAX_STREAM_KBPS), height, fps })
 }
 
 /// Go live / end the stream. The recording (re)starts for it; clips keep working while live.
@@ -1752,7 +1755,7 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     let mut new = cfg;
     new.fix_buffer();
     new.replay_seconds = new.replay_seconds.clamp(5, 30);
-    new.stream_bitrate_kbps = new.stream_bitrate_kbps.clamp(1000, 20000);
+    new.stream_bitrate_kbps = new.stream_bitrate_kbps.clamp(1000, MAX_STREAM_KBPS);
     let keys: Vec<&String> = [&new.hotkey, &new.hotkey_long, &new.hotkey_screenshot, &new.hotkey_marker, &new.hotkey_replay,
                               &new.hotkey_session, &new.hotkey_stream].into_iter()
         .filter(|k| !k.trim().is_empty()).collect();
@@ -2214,8 +2217,8 @@ mod tests {
         let mut c = cfg("twitch", "", "k");
         c.stream_height = 1000;
         c.stream_fps = 25;
-        c.stream_bitrate_kbps = 50_000;
+        c.stream_bitrate_kbps = 90_000;
         let t2 = stream_target(&c).unwrap();
-        assert_eq!((t2.height, t2.fps, t2.bitrate_k), (1080, 30, 20000));
+        assert_eq!((t2.height, t2.fps, t2.bitrate_k), (1080, 30, 50000));
     }
 }

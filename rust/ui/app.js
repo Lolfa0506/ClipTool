@@ -1394,6 +1394,8 @@ document.addEventListener("keydown", (e) => {
 });
 
 // --------------------------------------------------------------- settings
+/** Stream bitrates to choose from, in kbit/s (Twitch takes about 8 Mbit/s at most, YouTube up to 50). */
+const STREAM_KBPS = [2500, 3500, 4500, 6000, 8000, 10000, 12000, 15000, 20000, 25000, 30000, 40000, 50000];
 const paintRange = (el) => el.style.setProperty("--p", `${((el.value - el.min) / (el.max - el.min)) * 100}%`);
 let autostartSaved = false;
 const hotkeys = { hotkey: "", hotkey_long: "", hotkey_screenshot: "", hotkey_marker: "", hotkey_replay: "", hotkey_session: "", hotkey_stream: "" };
@@ -1513,7 +1515,7 @@ function buildSettings() {
       row(t("s_stream_key"), t("h_stream_key"), `<input id="stream_key" type="password" class="path key" autocomplete="off" spellcheck="false"><button id="stream-key-show" class="icon-btn" title="${esc(t("stream_key_show"))}"><i>&#xE7B3;</i></button>`),
       row(t("s_stream_quality"), t("h_stream_quality"), sel("stream_height", [[720, "720p"], [900, "900p"], [1080, "1080p"], [1440, "1440p"]], "tiny") +
         sel("stream_fps", [[30, "30 FPS"], [60, "60 FPS"]], "tiny") +
-        sel("stream_bitrate_kbps", [2500, 3500, 4500, 6000, 8000, 10000, 12000].map((k) => [k, `${fmtNum(k / 1000)} Mbit/s`]), "tiny")),
+        sel("stream_bitrate_kbps", STREAM_KBPS.map((k) => [k, `${fmtNum(k / 1000)} Mbit/s`]), "tiny")),
       row(t("s_hotkey_stream"), t("h_hotkey_stream"), hkBtn("hotkey_stream")),
     ]) +
     group(t("g_voice"), [
@@ -1610,7 +1612,7 @@ function fillSettings() {
     "quality", "max_bitrate_mbps", "game_audio_device", "mic_device", "discord_webhook", "cleanup_days", "cleanup_max_gb",
     "buffer_mode", "perf_profile", "audio_source", "mic_denoise", "stream_service", "stream_server", "stream_key", "share_host"]) $(`#${k}`).value = c[k] ?? "";
   for (const [k, list] of [["replay_seconds", [5, 10, 15, 20, 30]], ["stream_height", [720, 900, 1080, 1440]], ["stream_fps", [30, 60]],
-    ["stream_bitrate_kbps", [2500, 3500, 4500, 6000, 8000, 10000, 12000]]]) {
+    ["stream_bitrate_kbps", STREAM_KBPS]]) {
     // A value set by hand in config.json that is not in the list: the nearest one.
     const v = list.reduce((best, x) => (Math.abs(x - c[k]) < Math.abs(best - c[k]) ? x : best), list[0]);
     $(`#${k}`).value = v;
@@ -2207,7 +2209,7 @@ Object.assign(STR.de, {
   g_stream: "Live-Stream", s_stream_service: "Dienst", stream_custom: "Eigener Server",
   s_stream_server: "Server", h_stream_server: "RTMP-Adresse deines Servers",
   s_stream_key: "Stream-Schlüssel", h_stream_key: "Aus dem Dashboard von Twitch bzw. YouTube Studio – gib ihn niemandem",
-  stream_key_show: "Schlüssel zeigen", s_stream_quality: "Stream-Qualität", h_stream_quality: "Auflösung, Bildrate und Bitrate des Streams",
+  stream_key_show: "Schlüssel zeigen", s_stream_quality: "Stream-Qualität", h_stream_quality: "Auflösung, Bildrate und Bitrate. Twitch nimmt bis etwa 8 Mbit/s, YouTube bis 50 Mbit/s",
   s_hotkey_stream: "Live gehen", h_hotkey_stream: "Startet und beendet den Live-Stream",
   g_voice: "Sprachbefehl", s_voice: "„Clip das“ sagen", h_voice: "Sag „Clip das“ oder „Clip speichern“, um einen Clip zu speichern",
   h_voice_on: "Hört zu – sag „Clip das“", h_voice_starting: "Wird gestartet …",
@@ -2260,7 +2262,7 @@ Object.assign(STR.en, {
   g_stream: "Live stream", s_stream_service: "Service", stream_custom: "Own server",
   s_stream_server: "Server", h_stream_server: "RTMP address of your server",
   s_stream_key: "Stream key", h_stream_key: "From the Twitch dashboard or YouTube Studio – never share it",
-  stream_key_show: "Show key", s_stream_quality: "Stream quality", h_stream_quality: "Resolution, frame rate and bitrate of the stream",
+  stream_key_show: "Show key", s_stream_quality: "Stream quality", h_stream_quality: "Resolution, frame rate and bitrate. Twitch takes up to about 8 Mbit/s, YouTube up to 50 Mbit/s",
   s_hotkey_stream: "Go live", h_hotkey_stream: "Starts and ends the live stream",
   g_voice: "Voice command", s_voice: "Say “clip that”", h_voice: "Say “clip that” or “save clip” to save a clip",
   h_voice_on: "Listening – say “clip that”", h_voice_starting: "Starting …",
