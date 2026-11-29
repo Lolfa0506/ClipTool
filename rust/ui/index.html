@@ -57,6 +57,7 @@
         <button id="sel-clear" class="ghost"><span data-i18n="cancel"></span></button>
       </div>
       <div id="empty" class="empty hidden">
+        <div class="empty-icon"><i>&#xE714;</i></div>
         <h2 data-i18n="empty_title"></h2>
         <p id="empty-hint"></p>
       </div>
@@ -70,12 +71,14 @@
         <div class="spacer"></div>
         <button id="edit-btn" class="ghost"><i>&#xE70F;</i><span data-i18n="fx_edit"></span></button>
         <button id="export-menu" class="ghost"><i>&#xEDE1;</i><span data-i18n="export_menu"></span></button>
-        <button data-act="favorite" id="fav-btn" class="icon-btn" data-i18n-title="favorite"><i>&#xE734;</i></button>
-        <button data-act="phone" class="icon-btn" data-i18n-title="phone_send"><i>&#xE8EA;</i></button>
-        <button data-act="copy" class="icon-btn" data-i18n-title="tip_copy"><i>&#xE8C8;</i></button>
-        <button data-act="reveal" class="icon-btn" data-i18n-title="p_reveal"><i>&#xE838;</i></button>
-        <button data-act="rename" class="icon-btn" data-i18n-title="p_rename"><i>&#xE8AC;</i></button>
-        <button data-act="delete" class="icon-btn danger" data-i18n-title="tip_delete"><i>&#xE74D;</i></button>
+        <div class="tool-group">
+          <button data-act="favorite" id="fav-btn" class="icon-btn" data-i18n-title="favorite"><i>&#xE734;</i></button>
+          <button data-act="phone" class="icon-btn" data-i18n-title="phone_send"><i>&#xE8EA;</i></button>
+          <button data-act="copy" class="icon-btn" data-i18n-title="tip_copy"><i>&#xE8C8;</i></button>
+          <button data-act="reveal" class="icon-btn" data-i18n-title="p_reveal"><i>&#xE838;</i></button>
+          <button data-act="rename" class="icon-btn" data-i18n-title="p_rename"><i>&#xE8AC;</i></button>
+          <button data-act="delete" class="icon-btn danger" data-i18n-title="tip_delete"><i>&#xE74D;</i></button>
+        </div>
       </header>
       <div class="video-wrap" id="video-wrap"><video id="video" preload="auto"></video><div id="fx-texts" class="fx-texts"></div><div id="crop-box" class="crop-box hidden"></div></div>
       <div id="crop-bar" class="crop-bar hidden">

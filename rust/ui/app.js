@@ -240,10 +240,10 @@ function applyStaticTexts() {
 
 // ------------------------------------------------------------------ themes
 const THEMES = {
-  dark: { bg: "#111113", panel: "#161618", accent: "#ef5a5f" },
-  light: { bg: "#ffffff", panel: "#f3f3f5", accent: "#dc3e44" },
-  oled: { bg: "#000000", panel: "#0d0d0e", accent: "#ef5a5f" },
-  nord: { bg: "#22262e", panel: "#1e2128", accent: "#88c0d0" },
+  dark: { bg: "#141418", panel: "#0b0b0e", accent: "#ff5266" },
+  light: { bg: "#ffffff", panel: "#eeeef2", accent: "#e83a52" },
+  oled: { bg: "#060607", panel: "#000000", accent: "#ff5266" },
+  nord: { bg: "#272c36", panel: "#1d2129", accent: "#88c0d0" },
 };
 const systemDark = matchMedia("(prefers-color-scheme: dark)");
 function applyTheme(name) {
@@ -1297,7 +1297,7 @@ function themePicker() {
   return `<div class="themes">${opts.map(([v, l]) => {
     const th = v === "system" ? null : THEMES[v];
     const style = th ? `background:${th.bg};--sw-panel:${th.panel};--sw-accent:${th.accent}`
-      : `background:linear-gradient(135deg,#111113 50%,#ffffff 50%);--sw-panel:transparent;--sw-accent:#ef5a5f`;
+      : `background:linear-gradient(135deg,#141418 50%,#ffffff 50%);--sw-panel:transparent;--sw-accent:#ff5266`;
     return `<button class="theme-opt" data-theme-value="${v}"><span class="swatch" style="${style}"></span>${esc(l)}</button>`;
   }).join("")}</div>`;
 }

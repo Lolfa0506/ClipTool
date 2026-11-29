@@ -9,6 +9,18 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.6
+
+- **Neues Design** (`ui/style.css`): Der Inhalt liegt als abgerundete Fläche neben der Seitenleiste.
+  - Aufnahme-Karte mit pulsierendem Punkt, solange der Puffer läuft.
+  - Clip-Karten mit Hover-Effekt und Play-Symbol.
+  - Auswahl-Leiste, Menüs und Hinweise schweben mit Glas-Effekt über dem Inhalt.
+  - Player mit runder Play-Taste, Werkzeuggruppe und neuer Zeitleiste.
+  - Einstellungen als Karten.
+  - Alle vier Farbschemas (Dunkel, Hell, OLED, Nord) sind angepasst.
+  - Im kleinen Fenster rutscht die Werkzeugleiste unter den Titel.
+- Behoben: Das Rechtsklick-Menü war manchmal fast so breit wie das Fenster.
+
 ## Neu in 2.5
 
 - **Bearbeiten im Player** (`edits.rs`): Zeitlupe (0,5× oder 0,25×, der Ton wird tiefer), Zoom (1,5×, 2×, 3×, weich ein- und ausgeblendet) und Text (oben, Mitte, unten; drei Größen; mehrere Zeilen). Untertitel lassen sich aus einer `.srt`-Datei laden. Der Player zeigt alles live; „Mit Effekten speichern“ rendert einen neuen Clip `…_bearbeitet.mp4` in einem ffmpeg-Lauf: Der Clip wird an den Effekt-Grenzen in Abschnitte geteilt (jeder Abschnitt ist ein eigener Eingang mit `-ss`/`-t`, also nichts im Speicher gepuffert), Zoom per `zoompan`, Zeitlupe per `setpts`/`asetrate`, danach `concat` und `drawtext` (Text aus Dateien im Arbeitsordner, daher kein Escaping von Pfaden oder Text nötig).

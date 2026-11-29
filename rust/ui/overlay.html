@@ -6,11 +6,11 @@
     html, body { margin: 0; background: transparent; overflow: hidden; }
     body { display: flex; justify-content: flex-end; align-items: center; height: 100vh;
            font: 600 13px "Segoe UI Variable Text", "Segoe UI", sans-serif; user-select: none; }
-    .pill { display: flex; align-items: center; gap: 10px; padding: 10px 16px; margin-right: 2px;
-            background: rgba(17, 17, 19, .88); color: #ededef; border: 1px solid rgba(255, 255, 255, .08);
-            border-radius: 10px; opacity: 0; transform: translateY(-6px); transition: opacity .18s, transform .18s; }
+    .pill { display: flex; align-items: center; gap: 10px; padding: 10px 16px 10px 14px; margin-right: 2px;
+            background: rgba(20, 20, 24, .9); color: #f4f4f6; border: 1px solid rgba(255, 255, 255, .1);
+            border-radius: 12px; opacity: 0; transform: translateY(-6px); transition: opacity .18s, transform .18s; }
     .pill.show { opacity: 1; transform: none; }
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: #ef5a5f; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #ff5266; box-shadow: 0 0 8px rgba(255, 82, 102, .8); }
   </style>
 </head>
 <body>
