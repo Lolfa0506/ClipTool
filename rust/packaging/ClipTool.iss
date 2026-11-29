@@ -3,7 +3,7 @@
 ; Same AppId as the Python build, so installing this replaces it in place.
 
 #define AppName "ClipTool"
-#define AppVersion "2.8.0"
+#define AppVersion "2.8.1"
 #define AppExe "ClipTool.exe"
 #ifndef FFmpegExe
   #error FFmpegExe must be passed with /DFFmpegExe=...
