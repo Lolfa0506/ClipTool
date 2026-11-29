@@ -1529,6 +1529,7 @@ function buildSettings() {
     group(t("g_remote"), [
       row(t("s_remote"), t("h_remote"), sw("remote_enabled")),
       row(t("s_remote_qr"), t("h_remote_qr"), `<button id="remote-qr" class="ghost">${esc(t("remote_show"))}</button>`, "remote-qr-row"),
+      row(t("s_relay"), t("h_relay"), `<input id="relay_code" type="password" class="path key" autocomplete="off" spellcheck="false" placeholder="https://…#…">`, "relay-row"),
     ]) +
     group(t("g_voice"), [
       row(t("s_voice"), t("h_voice"), sw("voice_command"), "voice-row"),
@@ -1662,7 +1663,7 @@ function fillSettings() {
     "overlay", "auto_clips", "capture_window", "separate_tracks", "bestof_weekly", "watermark", "hdr_tonemap", "session_auto",
     "voice_command", "overlay_chat", "overlay_alerts", "perf_data", "session_recap", "montage_beats", "archive_favorites",
     "remote_enabled"]) $(`#${k}`).checked = !!c[k];
-  for (const k of ["twitch_channel", "overlay_text", "overlay_chat_pos", "archive_days"]) $(`#${k}`).value = c[k] ?? "";
+  for (const k of ["twitch_channel", "overlay_text", "overlay_chat_pos", "archive_days", "relay_code"]) $(`#${k}`).value = c[k] ?? "";
   if ($("#update_check")) $("#update_check").checked = c.update_check;
   $("#watermark_kind").value = c.watermark_image ? "image" : "text";
   $("#watermark_text").value = c.watermark_text || "";
@@ -1810,6 +1811,7 @@ function collect() {
     archive_days: n("archive_days"),
     archive_favorites: $("#archive_favorites").checked,
     remote_enabled: $("#remote_enabled").checked,
+    relay_code: $("#relay_code").value.replace(/\s+/g, ""),
     clip_seconds: n("clip_seconds"),
     clip_seconds_long: n("clip_seconds_long"),
     buffer_seconds: Math.max(30, n("buffer_seconds")),
@@ -2565,11 +2567,14 @@ Object.assign(STR.de, {
   s_overlay_chat: "Chat im Stream", h_overlay_chat: "Die letzten Nachrichten aus deinem Twitch-Chat",
   s_overlay_alerts: "Hinweise im Stream", h_overlay_alerts: "Neue Abos, verschenkte Abos, Raids und Bits",
   s_overlay_text: "Eigener Text im Stream", h_overlay_text: "Steht unten rechts, z. B. dein Discord", overlay_text_ph: "z. B. discord.gg/…",
-  g_remote: "Handy-Fernbedienung", s_remote: "Handy als Fernbedienung", h_remote: "Clip speichern, Session und Live vom Handy aus – im selben WLAN",
-  s_remote_qr: "Mit dem Handy verbinden", h_remote_qr: "Code scannen, dann am Handy „Zum Startbildschirm“", remote_show: "QR-Code zeigen",
-  remote_title: "Handy als Fernbedienung", remote_scan: "Richte die Kamera deines Handys auf den Code und öffne den Link. Handy und PC müssen im selben WLAN sein.",
-  remote_home: "Tipp: Im Browser „Zum Startbildschirm hinzufügen“ – dann ist die Fernbedienung eine App.",
+  g_remote: "ClipTool aufs Handy", s_remote: "Handy-App", h_remote: "Clips am iPhone oder Android-Handy ansehen und laden, dazu ClipTool fernsteuern – im selben WLAN",
+  s_remote_qr: "Mit dem Handy verbinden", h_remote_qr: "Code scannen; iPhone: in Safari Teilen → „Zum Home-Bildschirm“", remote_show: "QR-Code zeigen",
+  remote_title: "ClipTool aufs Handy", remote_scan: "Richte die Kamera deines Handys auf den Code und öffne den Link. Handy und PC müssen im selben WLAN sein, und ClipTool muss am PC laufen.",
+  remote_home: "iPhone: In Safari auf Teilen und „Zum Home-Bildschirm“ tippen – dann ist ClipTool eine App mit eigenem Symbol.",
   remote_new: "Neuen Link erstellen", remote_new_hint: "Der alte Link funktioniert dann nicht mehr.", remote_firewall: "Fragt Windows nach der Firewall, auf „Zulassen“ klicken.",
+  s_relay: "Unterwegs (über deinen Server)", h_relay: "Verbindungscode deines Weiterleitungs-Servers einfügen – dann gehen Clips und Fernbedienung überall, solange der PC an ist",
+  remote_scan_away: "Richte die Kamera deines Handys auf den Code und öffne den Link. Er geht überall – im WLAN und unterwegs –, solange ClipTool am PC läuft.",
+  away_lan: "Nur im WLAN:", away_connecting: "Unterwegs: verbinde mit dem Server …", away_error: "Unterwegs: keine Verbindung – {e}",
   s_perf_data: "Leistungsdaten mitschreiben", h_perf_data: "FPS, Frametimes, CPU und GPU zu jedem Clip – als Kurve im Player",
   s_recap: "Rückblick nach jedem Spiel", h_recap: "Die besten Momente der Session als 60-Sekunden-Video im Hochformat (TikTok, Shorts)",
   s_recap_now: "Rückblick erstellen", h_recap_now: "Aus der letzten Spiel-Session",
@@ -2586,11 +2591,14 @@ Object.assign(STR.en, {
   s_overlay_chat: "Chat in the stream", h_overlay_chat: "The latest messages from your Twitch chat",
   s_overlay_alerts: "Alerts in the stream", h_overlay_alerts: "New subs, gifted subs, raids and bits",
   s_overlay_text: "Own text in the stream", h_overlay_text: "Bottom right, e.g. your Discord", overlay_text_ph: "e.g. discord.gg/…",
-  g_remote: "Phone remote", s_remote: "Phone as a remote control", h_remote: "Save clips, sessions and go live from your phone – on the same Wi-Fi",
-  s_remote_qr: "Connect your phone", h_remote_qr: "Scan the code, then “Add to home screen” on the phone", remote_show: "Show QR code",
-  remote_title: "Phone as a remote control", remote_scan: "Point your phone's camera at the code and open the link. Phone and PC must be on the same Wi-Fi.",
-  remote_home: "Tip: “Add to home screen” in the browser – then the remote is an app.",
+  g_remote: "ClipTool on your phone", s_remote: "Phone app", h_remote: "Watch and download clips on your iPhone or Android phone and control ClipTool – on the same Wi-Fi",
+  s_remote_qr: "Connect your phone", h_remote_qr: "Scan the code; iPhone: Share → “Add to Home Screen” in Safari", remote_show: "Show QR code",
+  remote_title: "ClipTool on your phone", remote_scan: "Point your phone's camera at the code and open the link. Phone and PC must be on the same Wi-Fi, and ClipTool must run on the PC.",
+  remote_home: "iPhone: tap Share and “Add to Home Screen” in Safari – then ClipTool is an app with its own icon.",
   remote_new: "Create a new link", remote_new_hint: "The old link stops working.", remote_firewall: "If Windows asks about the firewall, click “Allow”.",
+  s_relay: "On the go (through your server)", h_relay: "Paste the connection code of your relay server – then clips and the remote work anywhere while the PC is on",
+  remote_scan_away: "Point your phone's camera at the code and open the link. It works anywhere – on Wi-Fi and on the go – while ClipTool runs on the PC.",
+  away_lan: "Wi-Fi only:", away_connecting: "On the go: connecting to the server …", away_error: "On the go: no connection – {e}",
   s_perf_data: "Record performance data", h_perf_data: "FPS, frame times, CPU and GPU with every clip – as a graph in the player",
   s_recap: "Recap after every game", h_recap: "The best moments of the session as a 60-second vertical video (TikTok, Shorts)",
   s_recap_now: "Create a recap", h_recap_now: "From the last game session",
@@ -2616,17 +2624,32 @@ async function showRemote() {
   if (!info) return;
   const box = document.createElement("div");
   box.className = "phone";
+  let cur = info;
   const fill = (i) => {
-    box.innerHTML = `<div class="qr">${i.qr}</div><div class="phone-text">
-      <p>${esc(t("remote_scan"))}</p><p class="url">${esc(i.url)}</p>
-      <p class="muted">${esc(t("remote_home"))}</p><p class="muted">${esc(t("remote_firewall"))}</p>
+    cur = i;
+    // While the relay server is connected, its link: it works at home and on the go.
+    const away = i.away_url, st = i.away ? i.away.state : "off";
+    const line = away ? "" : st === "connecting" ? t("away_connecting") : st === "error" ? t("away_error", { e: i.away.error || "" }) : "";
+    box.innerHTML = `<div class="qr">${away ? i.away_qr : i.qr}</div><div class="phone-text">
+      <p>${esc(t(away ? "remote_scan_away" : "remote_scan"))}</p><p class="url">${esc(away || i.url)}</p>
+      ${away ? `<p class="muted">${esc(t("away_lan"))} ${esc(i.url)}</p>` : ""}${line ? `<p class="muted away-state">${esc(line)}</p>` : ""}
+      <p class="muted">${esc(t("remote_home"))}</p>${away ? "" : `<p class="muted">${esc(t("remote_firewall"))}</p>`}
       <p><button class="ghost remote-new">${esc(t("remote_new"))}</button></p><p class="muted">${esc(t("remote_new_hint"))}</p></div>`;
     box.querySelector(".remote-new").onclick = async () => {
       try { const n = await invoke("remote_new_link"); if (n) fill(n); } catch (e) { toast(String(e)); }
     };
   };
   fill(info);
+  // The connection to the relay server can come up (or drop) while the code is shown.
+  const timer = setInterval(async () => {
+    try {
+      const n = await invoke("remote_info");
+      const key = (i) => JSON.stringify([i.away_url, i.away]);
+      if (n && key(n) !== key(cur)) fill(n);
+    } catch { /* shown again on the next try */ }
+  }, 2000);
   await modal({ title: t("remote_title"), body: box, ok: t("done"), cancel: null });
+  clearInterval(timer);
 }
 
 // --- performance graph in the player

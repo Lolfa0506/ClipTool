@@ -30,6 +30,7 @@ mod replay;
 mod share;
 mod stats;
 mod subtitles;
+mod tunnel;
 mod updater;
 mod upload;
 mod util;
@@ -1194,30 +1195,108 @@ fn remote_status(app: &AppHandle) -> remote::Status {
     }
 }
 
-/// Start or stop the remote control server after the setting.
+/// The clips for the phone's gallery: list, preview pictures (made if missing), favorites.
+fn phone_library(app: &AppHandle) -> remote::Library {
+    let (a, b, c) = (app.clone(), app.clone(), app.clone());
+    remote::Library {
+        list: Arc::new(move || {
+            let root = clip_root(&a);
+            let mut v: Vec<remote::ClipEntry> = library::files(&root)
+                .into_iter()
+                .map(|(p, size, mtime)| {
+                    let image = p.extension().map(|x| x.eq_ignore_ascii_case("png")).unwrap_or(false);
+                    let (game, date, title) = describe(&p, mtime);
+                    let duration = if image { None } else { cached_meta(&p).1 };
+                    let favorite = library::is_favorite(&library::key(&root, &p));
+                    remote::ClipEntry { id: remote::ClipEntry::id_of(&p), title, game, date, size, duration, favorite, image, path: p }
+                })
+                .collect();
+            v.sort_by(|x, y| y.date.cmp(&x.date));
+            v
+        }),
+        thumb: Arc::new(move |p: &Path| {
+            if let (Some(t), _) = cached_meta(p) {
+                return Some(t);
+            }
+            let ffmpeg = state(&b).recorder.ensure_ffmpeg().ok()?;
+            let key = file_key(p)?;
+            let _ = std::fs::create_dir_all(config::thumb_dir());
+            let out = config::thumb_dir().join(format!("{key}.jpg"));
+            media::make_thumbnail(&ffmpeg, p, &out);
+            let meta = config::thumb_dir().join(format!("{key}.txt"));
+            if !meta.exists() {
+                if let Some(d) = media::probe_duration(&ffmpeg, p) {
+                    let _ = std::fs::write(&meta, d.to_string());
+                }
+            }
+            out.exists().then_some(out)
+        }),
+        favorite: Arc::new(move |p: &Path, on: bool| {
+            library::set_favorite(&library::key(&clip_root(&c), p), on);
+            let _ = c.emit("clips-changed", ());
+        }),
+    }
+}
+
+/// Start or stop the phone app (remote control and gallery) after the setting.
 fn apply_remote(app: &AppHandle) -> Result<Option<remote::RemoteInfo>, String> {
     let on = state(app).cfg.lock().unwrap().remote_enabled;
     if !on {
+        tunnel::stop();
         remote::stop();
+        remote::set_library(None);
         return Ok(None);
     }
+    remote::set_library(Some(phone_library(app)));
     let (a, s) = (app.clone(), app.clone());
-    remote::start(&remote_token_file(), i18n::current(), Arc::new(move |x| remote_action(&a, x)), Arc::new(move || remote_status(&s)))
-        .map(Some)
+    let info = remote::start(&remote_token_file(), i18n::current(), Arc::new(move |x| remote_action(&a, x)), Arc::new(move || remote_status(&s)));
+    apply_tunnel(app);
+    info.map(Some)
+}
+
+/// Connect to the relay server (phone app from anywhere) if the phone app is on and a
+/// connection code is set; else disconnect.
+fn apply_tunnel(app: &AppHandle) {
+    let st = state(app);
+    let (on, code) = {
+        let c = st.cfg.lock().unwrap();
+        (c.remote_enabled, c.relay_code.clone())
+    };
+    match tunnel::Relay::parse(&code).filter(|_| on && remote::local_link().is_some()) {
+        Some(relay) => tunnel::start(relay, Arc::new(|| remote::local_link().map(|(addr, _)| addr))),
+        None => tunnel::stop(),
+    }
+}
+
+/// The phone app's links: in the home network, and from anywhere while the relay is connected.
+#[derive(Serialize)]
+struct PhoneInfo {
+    #[serde(flatten)]
+    lan: remote::RemoteInfo,
+    away: tunnel::Status,
+    away_url: Option<String>,
+    away_qr: Option<String>,
+}
+
+fn phone_info(lan: remote::RemoteInfo) -> PhoneInfo {
+    let away_url = tunnel::online_base().zip(remote::local_link()).map(|(base, (_, token))| format!("{base}/{token}/"));
+    let away_qr = away_url.as_deref().and_then(|u| phone::qr_svg(u).ok());
+    PhoneInfo { lan, away: tunnel::status(), away_url, away_qr }
 }
 
 #[tauri::command]
-fn remote_info(app: AppHandle) -> Result<Option<remote::RemoteInfo>, String> {
-    match remote::info() {
-        Some(i) => Ok(Some(i)),
-        None => apply_remote(&app),
-    }
+fn remote_info(app: AppHandle) -> Result<Option<PhoneInfo>, String> {
+    let lan = match remote::info() {
+        Some(i) => Some(i),
+        None => apply_remote(&app)?,
+    };
+    Ok(lan.map(phone_info))
 }
 
 /// New link: the old one (a bookmark on a phone) stops working.
 #[tauri::command]
-fn remote_new_link() -> Result<Option<remote::RemoteInfo>, String> {
-    remote::new_link(&remote_token_file())
+fn remote_new_link() -> Result<Option<PhoneInfo>, String> {
+    Ok(remote::new_link(&remote_token_file())?.map(phone_info))
 }
 
 /// Watermark for an export of `src`, if the settings ask for one and `src` does not carry it
@@ -2066,6 +2145,8 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
         if let Err(e) = apply_remote(&app) {
             log::warn!("remote control: {e}");
         }
+    } else if new.relay_code != old.relay_code {
+        apply_tunnel(&app);
     }
     if new.voice_command != old.voice_command || (new.voice_command && new.language != old.language) {
         apply_voice(&app);
@@ -2263,6 +2344,7 @@ fn quit_app(app: AppHandle) {
 
 fn quit(app: &AppHandle) {
     chat::stop();
+    tunnel::stop();
     remote::stop();
     ARCHIVE_STOP.store(true, Ordering::SeqCst);
     phone::stop();

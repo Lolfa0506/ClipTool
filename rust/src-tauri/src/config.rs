@@ -174,6 +174,8 @@ pub struct Config {
     pub archive_favorites: bool,
     /// Phone as a remote control (see remote.rs).
     pub remote_enabled: bool,
+    /// Phone app from anywhere: "https://<relay server>#<key>" (see tunnel.rs), empty = off.
+    pub relay_code: String,
 }
 
 impl Default for Config {
@@ -259,6 +261,7 @@ impl Default for Config {
             archive_days: 0,
             archive_favorites: false,
             remote_enabled: false,
+            relay_code: String::new(),
         }
     }
 }

@@ -232,7 +232,7 @@ pub fn disposition(name: &str) -> String {
     format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
 }
 
-fn send_file(stream: &mut TcpStream, path: &std::path::Path, req: &Request, download: bool, stop: &AtomicBool)
+pub(crate) fn send_file(stream: &mut TcpStream, path: &std::path::Path, req: &Request, download: bool, stop: &AtomicBool)
              -> std::io::Result<()> {
     let Ok(mut file) = std::fs::File::open(path) else {
         return respond(stream, "404 Not Found", &[], b"", req.method == "HEAD");

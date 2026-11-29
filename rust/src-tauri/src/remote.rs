@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -163,6 +163,20 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("busy", "Läuft schon …", "Already running …"),
     ("too_many", "Zu viele Aktionen, kurz warten", "Too many actions, wait a moment"),
     ("no_stream", "Live ist nicht eingerichtet", "Live is not set up"),
+    ("tab_clips", "Clips", "Clips"),
+    ("all", "Alle", "All"),
+    ("favs", "Favoriten", "Favorites"),
+    ("other", "Sonstige", "Other"),
+    ("screenshot", "Screenshot", "Screenshot"),
+    ("empty", "Noch keine Clips. Drück im Spiel den Hotkey oder unten in der Fernbedienung „Clip speichern“.",
+     "No clips yet. Press the hotkey in game or “Save clip” in the remote below."),
+    ("favorite", "Favorit", "Favorite"),
+    ("download", "Laden", "Download"),
+    ("close", "Schließen", "Close"),
+    ("save_hint", "In die Fotos: „Laden“, dann in der Dateien-App teilen und „Video sichern“.",
+     "To Photos: “Download”, then share it in the Files app and “Save Video”."),
+    ("cant_play", "Dieses Handy kann den Clip nicht abspielen (AV1 nach „Speicher sparen“). Am PC oder auf neueren Handys (iPhone 15 Pro und neuer) geht es.",
+     "This phone cannot play the clip (AV1 after “Save space”). It plays on the PC and on newer phones (iPhone 15 Pro and later)."),
 ];
 
 fn tr(lang: Lang, key: &str) -> &'static str {
@@ -247,6 +261,8 @@ struct Server {
     thread: Option<JoinHandle<()>>,
     info: RemoteInfo,
     port: u16,
+    /// Where this PC itself reaches the server (the relay tunnel forwards to it).
+    local: SocketAddr,
 }
 
 impl Server {
@@ -301,6 +317,11 @@ pub fn stop() {
 #[allow(dead_code)] // called from the settings UI once the remote is wired in
 pub fn info() -> Option<RemoteInfo> {
     lock(&SERVER).as_ref().map(|s| s.info.clone())
+}
+
+/// Address of the server on this PC and its token, while it runs.
+pub fn local_link() -> Option<(SocketAddr, String)> {
+    lock(&SERVER).as_ref().map(|s| (s.local, s.shared.token.clone()))
 }
 
 /// New token: the old link stops working (also writes the token file); restarts the server if running.
@@ -400,7 +421,8 @@ fn launch(token: String, cfg: Cfg, prefer: Option<u16>) -> Result<Server, String
         .spawn(move || serve(listener, s))
         .map_err(|e| e.to_string())?;
     log::info!("remote control: listening on port {port}");
-    Ok(Server { shared, thread: Some(thread), info: RemoteInfo { url, qr }, port })
+    let local = SocketAddr::new(if bind_ip.is_unspecified() { Ipv4Addr::LOCALHOST.into() } else { bind_ip }, port);
+    Ok(Server { shared, thread: Some(thread), info: RemoteInfo { url, qr }, port, local })
 }
 
 fn serve(listener: TcpListener, shared: Arc<Shared>) {
@@ -430,6 +452,69 @@ fn serve(listener: TcpListener, shared: Arc<Shared>) {
     }
 }
 
+// ------------------------------------------------------------------ clips
+/// A clip or screenshot for the phone's gallery. `id`: stable name for the address (no path).
+#[derive(Clone, Debug, Serialize)]
+pub struct ClipEntry {
+    pub id: String,
+    pub title: String,
+    pub game: String,
+    pub date: i64,
+    pub size: u64,
+    pub duration: Option<f64>,
+    pub favorite: bool,
+    pub image: bool,
+    #[serde(skip)]
+    pub path: PathBuf,
+}
+
+impl ClipEntry {
+    /// Id of a file: a hash of its path, so addresses never contain the path.
+    pub fn id_of(path: &Path) -> String {
+        format!("{:x}", md5::compute(path.to_string_lossy().as_bytes()))
+    }
+}
+
+/// What the gallery needs from the app: the clips (newest first), a preview picture of a clip
+/// (made if missing), and setting a favorite.
+#[derive(Clone)]
+pub struct Library {
+    pub list: Arc<dyn Fn() -> Vec<ClipEntry> + Send + Sync>,
+    pub thumb: Arc<dyn Fn(&Path) -> Option<PathBuf> + Send + Sync>,
+    pub favorite: Arc<dyn Fn(&Path, bool) + Send + Sync>,
+}
+
+static LIBRARY: Mutex<Option<Library>> = Mutex::new(None);
+/// The list for a few seconds: a playing video asks for many pieces of the file.
+static LIST: Mutex<Option<(Instant, Vec<ClipEntry>)>> = Mutex::new(None);
+
+/// The clips the phone may show (None: no gallery).
+pub fn set_library(lib: Option<Library>) {
+    *lock(&LIBRARY) = lib;
+    *lock(&LIST) = None;
+}
+
+fn clips() -> Vec<ClipEntry> {
+    let mut cache = lock(&LIST);
+    if let Some((at, list)) = cache.as_ref() {
+        if at.elapsed() < Duration::from_secs(3) {
+            return list.clone();
+        }
+    }
+    let Some(lib) = lock(&LIBRARY).clone() else { return Vec::new() };
+    let list = (lib.list)();
+    *cache = Some((Instant::now(), list.clone()));
+    list
+}
+
+/// Only files of the list can be reached, by their id.
+fn clip(id: &str) -> Option<ClipEntry> {
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    clips().into_iter().find(|c| c.id == id)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
     /// `/<token>` without the slash.
@@ -438,7 +523,13 @@ enum Route {
     Status,
     Manifest,
     Icon,
+    PngIcon,
     Action(Action),
+    Clips,
+    Thumb(String),
+    Media(String),
+    Download(String),
+    Favorite(String, bool),
 }
 
 /// None: wrong token or unknown path (404).
@@ -457,7 +548,22 @@ fn route(path: &str, token: &str) -> Option<Route> {
         "status" => Route::Status,
         "app.webmanifest" => Route::Manifest,
         "icon.svg" => Route::Icon,
-        _ => Route::Action(Action::from_name(rest.strip_prefix("action/")?)?),
+        "icon.png" => Route::PngIcon,
+        "clips" => Route::Clips,
+        _ => {
+            if let Some(id) = rest.strip_prefix("thumb/") {
+                Route::Thumb(id.to_string())
+            } else if let Some(id) = rest.strip_prefix("media/") {
+                Route::Media(id.to_string())
+            } else if let Some(id) = rest.strip_prefix("download/") {
+                Route::Download(id.to_string())
+            } else if let Some(f) = rest.strip_prefix("favorite/") {
+                let (id, on) = f.split_once('/')?;
+                Route::Favorite(id.to_string(), match on { "on" => true, "off" => false, _ => return None })
+            } else {
+                Route::Action(Action::from_name(rest.strip_prefix("action/")?)?)
+            }
+        }
     })
 }
 
@@ -503,6 +609,17 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
             send_json(&mut stream, status, &reply, false)
         }
         Route::Action(_) => not_allowed(&mut stream, "POST"),
+        Route::Favorite(id, on) if req.method == "POST" => match clip(&id) {
+            Some(c) => {
+                if let Some(lib) = lock(&LIBRARY).clone() {
+                    (lib.favorite)(&c.path, on);
+                }
+                *lock(&LIST) = None;
+                send_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true }), false)
+            }
+            None => send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", false),
+        },
+        Route::Favorite(..) => not_allowed(&mut stream, "POST"),
         _ if !get => not_allowed(&mut stream, "GET, HEAD"),
         Route::Redirect => {
             let location = format!("/{}/", shared.token);
@@ -512,7 +629,7 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
             let nonce = crate::phone::token().unwrap_or_default();
             let csp = format!(
                 "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; \
-                 img-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+                 img-src 'self'; media-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
             );
             let body = page(shared.cfg().lang, &nonce);
             send(&mut stream, "200 OK", "text/html; charset=utf-8", &csp, &[], body.as_bytes(), head)
@@ -526,6 +643,31 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
             send(&mut stream, "200 OK", "application/manifest+json", CSP_NONE, &[], body.as_bytes(), head)
         }
         Route::Icon => send(&mut stream, "200 OK", "image/svg+xml", CSP_NONE, &[], ICON.as_bytes(), head),
+        Route::PngIcon => send(&mut stream, "200 OK", "image/png", CSP_NONE, &[], ICON_PNG, head),
+        Route::Clips => send_json(&mut stream, "200 OK", &clips(), head),
+        Route::Thumb(id) => {
+            let picture = clip(&id).and_then(|c| {
+                if c.image {
+                    return Some(c.path);
+                }
+                let lib = lock(&LIBRARY).clone()?;
+                (lib.thumb)(&c.path)
+            });
+            match picture.and_then(|p| Some((std::fs::read(&p).ok()?, p))) {
+                Some((bytes, p)) => {
+                    let png = p.extension().map(|e| e.eq_ignore_ascii_case("png")).unwrap_or(false);
+                    let cache = [("Cache-Control", "private, max-age=86400".to_string())];
+                    send(&mut stream, "200 OK", if png { "image/png" } else { "image/jpeg" }, CSP_NONE, &cache, &bytes, head)
+                }
+                None => send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", head),
+            }
+        }
+        // The file itself, with ranges (seeking, and Safari asks for pieces before it plays).
+        Route::Media(id) | Route::Download(id) if clip(&id).is_none() => {
+            send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", head)
+        }
+        Route::Media(id) => crate::phone::send_file(&mut stream, &clip(&id).map(|c| c.path).unwrap_or_default(), &req, false, &shared.stop),
+        Route::Download(id) => crate::phone::send_file(&mut stream, &clip(&id).map(|c| c.path).unwrap_or_default(), &req, true, &shared.stop),
     }
 }
 
@@ -565,9 +707,12 @@ const ICON: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 96 9
 <rect width=\"96\" height=\"96\" rx=\"22\" fill=\"#0b0b0e\"/><circle cx=\"48\" cy=\"48\" r=\"27\" fill=\"#ff5266\"/>\
 <path d=\"M41 35v26l21-13z\" fill=\"#fff\"/></svg>";
 
+/// Home screen icon of iPhones (they take no SVG).
+const ICON_PNG: &[u8] = include_bytes!("../../ui/icon.png");
+
 fn manifest(lang: Lang) -> String {
     serde_json::json!({
-        "name": format!("ClipTool {}", tr(lang, "title")),
+        "name": "ClipTool",
         "short_name": "ClipTool",
         "lang": lang.code(),
         "start_url": "./",
@@ -576,7 +721,8 @@ fn manifest(lang: Lang) -> String {
         "orientation": "portrait",
         "background_color": "#0b0b0e",
         "theme_color": "#0b0b0e",
-        "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }],
+        "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+                  { "src": "icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }],
     })
     .to_string()
 }
@@ -606,7 +752,8 @@ const PAGE: &str = r##"<!doctype html>
 <meta name="apple-mobile-web-app-title" content="ClipTool">
 <link rel="manifest" href="app.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
-<title>ClipTool {{title}}</title>
+<link rel="apple-touch-icon" href="icon.png">
+<title>ClipTool</title>
 <style>
 :root{--bg:#0b0b0e;--s1:#1b1b20;--s2:#232329;--s0:#141418;--line:rgba(255,255,255,.07);--line2:rgba(255,255,255,.13);
 --fg:#f4f4f6;--fg2:#a7a7b0;--fg3:#6f6f79;--acc:#ff5266;--acc2:#f2344d;--ok:#3ccf91;--gold:#ffc53d;color-scheme:dark}
@@ -614,7 +761,7 @@ const PAGE: &str = r##"<!doctype html>
 html,body{margin:0;background:var(--bg);color:var(--fg)}
 body{font:16px/1.4 "Segoe UI Variable","Segoe UI",system-ui,-apple-system,Roboto,sans-serif;min-height:100vh;min-height:100dvh;
 -webkit-user-select:none;user-select:none;-webkit-text-size-adjust:100%}
-main{max-width:520px;margin:0 auto;padding:calc(14px + env(safe-area-inset-top)) 16px calc(28px + env(safe-area-inset-bottom))}
+main{max-width:720px;margin:0 auto;padding:calc(14px + env(safe-area-inset-top)) 16px calc(96px + env(safe-area-inset-bottom))}
 header{display:flex;align-items:center;gap:10px;margin:4px 2px 14px}
 .logo{width:28px;height:28px;border-radius:8px;background:var(--acc);display:grid;place-items:center;flex:none}
 .logo svg{width:14px;height:14px}
@@ -650,16 +797,65 @@ box-shadow:0 10px 30px rgba(255,82,102,.28)}
 .small{font-size:13px;font-weight:500;opacity:.85;min-height:18px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .wide{grid-column:1/-1}
-.toast{position:fixed;left:50%;bottom:calc(22px + env(safe-area-inset-bottom));transform:translate(-50%,16px);width:max-content;
+.toast{position:fixed;left:50%;bottom:calc(84px + env(safe-area-inset-bottom));transform:translate(-50%,16px);width:max-content;
 max-width:calc(100% - 32px);background:#232329;border:1px solid var(--line2);color:var(--fg);padding:12px 16px;border-radius:14px;
-font-size:15px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;box-shadow:0 14px 34px rgba(0,0,0,.5);text-align:center}
+font-size:15px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;box-shadow:0 14px 34px rgba(0,0,0,.5);text-align:center;z-index:30}
 .toast.show{opacity:1;transform:translate(-50%,0)}
 .toast.bad{border-color:var(--acc);color:#ffd5da}
 .off .card{opacity:.75}
 [hidden]{display:none!important}
+/* gallery */
+.filters{display:flex;gap:8px;overflow-x:auto;margin:0 -16px 12px;padding:2px 16px 4px;scrollbar-width:none}
+.filters::-webkit-scrollbar{display:none}
+.chip{flex:none;appearance:none;border:1px solid var(--line2);background:transparent;color:var(--fg2);font:inherit;font-size:14px;font-weight:600;
+padding:7px 14px;border-radius:18px;white-space:nowrap}
+.chip.on{background:rgba(255,82,102,.16);border-color:rgba(255,82,102,.6);color:var(--fg)}
+.gallery{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media (min-width:600px){.gallery{grid-template-columns:1fr 1fr 1fr}}
+.tile{appearance:none;border:0;background:none;color:inherit;font:inherit;text-align:left;padding:0;min-width:0}
+.th{position:relative;aspect-ratio:16/9;border-radius:12px;overflow:hidden;background:var(--s1);border:1px solid var(--line)}
+.th img{width:100%;height:100%;object-fit:cover;display:block;opacity:0;transition:opacity .2s}
+.th img.ok{opacity:1}
+.dur{position:absolute;right:6px;bottom:6px;background:rgba(0,0,0,.72);color:#fff;font-size:11.5px;font-weight:700;padding:2px 6px;
+border-radius:6px;font-variant-numeric:tabular-nums}
+.star{position:absolute;left:6px;top:5px;color:var(--gold);font-size:16px;text-shadow:0 1px 3px rgba(0,0,0,.8)}
+.badge{position:absolute;left:6px;bottom:6px;background:rgba(0,0,0,.72);color:#fff;font-size:11px;font-weight:600;padding:2px 6px;border-radius:6px}
+.tt{font-weight:600;font-size:14px;margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.td{color:var(--fg3);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.empty{color:var(--fg2);text-align:center;margin:48px 12px}
+/* viewer */
+.viewer{position:fixed;inset:0;background:#000;z-index:20;display:flex;flex-direction:column;
+padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+.vtop{display:flex;align-items:center;gap:10px;padding:10px 12px}
+.vclose{appearance:none;border:0;background:rgba(255,255,255,.12);color:#fff;width:38px;height:38px;border-radius:50%;font-size:20px;flex:none}
+.vtitle{font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.vmedia{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}
+.vmedia video,.vmedia img{width:100%;max-height:100%;background:#000}
+.vbar{padding:12px 16px 16px;background:linear-gradient(transparent,rgba(0,0,0,.6))}
+.vmeta{color:var(--fg2);font-size:13px;margin-bottom:10px}
+.vbtns{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.vbtn{appearance:none;border:1px solid var(--line2);background:var(--s1);color:var(--fg);border-radius:14px;font:inherit;font-weight:600;
+min-height:48px;display:flex;align-items:center;justify-content:center;gap:8px;text-decoration:none}
+.vbtn.on{color:var(--gold);border-color:rgba(255,197,61,.5)}
+.vhint{color:var(--fg3);font-size:12.5px;margin:10px 0 0}
+.verr{color:#ffd5da;background:rgba(255,82,102,.15);border:1px solid rgba(255,82,102,.4);border-radius:12px;padding:10px 12px;font-size:14px;margin:0 16px}
+/* tab bar */
+.tabs{position:fixed;left:0;right:0;bottom:0;display:flex;justify-content:center;gap:8px;padding:8px 16px calc(8px + env(safe-area-inset-bottom));
+background:rgba(11,11,14,.92);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border-top:1px solid var(--line);z-index:10}
+.tab{appearance:none;border:0;background:none;color:var(--fg3);font:inherit;font-size:12px;font-weight:600;display:flex;flex-direction:column;
+align-items:center;gap:3px;padding:4px 18px;min-width:96px}
+.tab svg{width:24px;height:24px}
+.tab.on{color:var(--acc)}
 </style></head>
 <body>
-<main>
+<main id="v-clips">
+<header><div class="logo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z" fill="#fff"/></svg></div>
+<div class="brand">ClipTool<small>{{tab_clips}}</small></div></header>
+<div class="filters" id="filters"></div>
+<div class="gallery" id="gallery"></div>
+<p class="empty" id="empty" hidden>{{empty}}</p>
+</main>
+<main id="v-remote" hidden>
 <header><div class="logo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z" fill="#fff"/></svg></div>
 <div class="brand">ClipTool<small>{{title}}</small></div></header>
 <section class="card" aria-live="polite">
@@ -681,12 +877,24 @@ font-size:15px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2
 <button class="btn wide" data-a="stream" id="b-stream" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M8.2 8.2a5.4 5.4 0 0 0 0 7.6m7.6-7.6a5.4 5.4 0 0 1 0 7.6M5.1 5.1a9.8 9.8 0 0 0 0 13.8m13.8-13.8a9.8 9.8 0 0 1 0 13.8"/></svg><span>{{stream}}</span></button>
 </div>
 </main>
+<div class="viewer" id="viewer" hidden>
+<div class="vtop"><button class="vclose" id="vclose" aria-label="{{close}}">&#x2715;</button><div class="vtitle" id="vtitle"></div></div>
+<div class="vmedia"><video id="vvideo" controls playsinline preload="metadata"></video><img id="vimg" alt="" hidden></div>
+<p class="verr" id="verr" hidden>{{cant_play}}</p>
+<div class="vbar"><div class="vmeta" id="vmeta"></div>
+<div class="vbtns"><button class="vbtn" id="vfav">&#9733; <span>{{favorite}}</span></button><a class="vbtn" id="vdl" download>&#8681; <span>{{download}}</span></a></div>
+<p class="vhint">{{save_hint}}</p></div>
+</div>
+<nav class="tabs">
+<button class="tab on" data-v="clips"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9.5v5l4.5-2.5z" fill="currentColor"/></svg>{{tab_clips}}</button>
+<button class="tab" data-v="remote"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="7" y="2.5" width="10" height="19" rx="3"/><circle cx="12" cy="8" r="2"/><path d="M10 14h4M10 17h4"/></svg>{{title}}</button>
+</nav>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script nonce="{{nonce}}">
 (()=>{
 const T={{texts}};
 const $=id=>document.getElementById(id);
-let timer=0,toastTimer=0,inflight=false,online=true,expired=false;
+let timer=0,toastTimer=0,inflight=false,online=true,expired=false,view='clips';
 const two=n=>String(n).padStart(2,'0');
 const fmt=s=>{s=Math.max(0,Math.floor(s));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return h?h+':'+two(m)+':'+two(x):m+':'+two(x)};
 function toast(msg,bad){const t=$('toast');t.textContent=msg;t.classList.toggle('bad',!!bad);t.classList.add('show');
@@ -712,7 +920,7 @@ $('b-stream').hidden=!(s.can_stream||s.streaming)}
 function lost(text,hint){setOnline(false);$('dot').className='dot';$('state').textContent=text;$('game').textContent=hint;
 $('stats').hidden=true;$('live').hidden=true;$('err').hidden=true;$('last').hidden=true}
 async function poll(){
-if(inflight||expired)return;clearTimeout(timer);
+if(inflight||expired||view!=='remote')return;clearTimeout(timer);
 if(document.hidden)return;
 inflight=true;
 try{const r=await fetch('status',{cache:'no-store',signal:AbortSignal.timeout?AbortSignal.timeout(4000):undefined});
@@ -720,7 +928,7 @@ if(r.status===404){expired=true;lost(T.expired,'');return}
 if(!r.ok)throw new Error(r.status);
 render(await r.json());setOnline(true)}
 catch(e){lost(T.offline,T.offline_hint)}
-finally{inflight=false;if(!expired)timer=setTimeout(poll,1000)}}
+finally{inflight=false;if(!expired&&view==='remote')timer=setTimeout(poll,1000)}}
 document.querySelectorAll('.btn[data-a]').forEach(b=>b.addEventListener('click',async()=>{
 if(b.classList.contains('busy')||!online)return;
 if(navigator.vibrate)navigator.vibrate(30);
@@ -730,8 +938,63 @@ let j=null;try{j=await r.json()}catch(e){}
 if(j)toast(j.message||(j.ok?T.done:T.offline),!j.ok);else if(r.status===404){expired=true;lost(T.expired,'')}else toast(T.offline,true)}
 catch(e){toast(T.offline,true)}
 finally{b.classList.remove('busy');poll()}}));
-document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll()});
-poll();
+/* ---- gallery */
+let clips=[],filter='*',listAt=0;
+const loc=document.documentElement.lang==='de'?'de-DE':'en-GB';
+const size=b=>b>=1e9?(b/1e9).toFixed(1)+' GB':b>=1e6?Math.round(b/1e6)+' MB':Math.round(b/1e3)+' KB';
+const when=d=>new Date(d*1000).toLocaleString(loc,{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
+/* Preview pictures one after another (the PC makes missing ones first). */
+const queue=[];let loading=0;
+function pump(){while(loading<3&&queue.length){const img=queue.shift();loading++;
+img.onload=()=>{img.classList.add('ok');loading--;pump()};img.onerror=()=>{loading--;pump()};img.src=img.dataset.src}}
+const seen=new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){seen.unobserve(e.target);queue.push(e.target);pump()}},{rootMargin:'300px'});
+function shown(){return clips.filter(c=>filter==='*'||(filter==='fav'?c.favorite:c.game===filter))}
+function renderFilters(){
+const games=[...new Set(clips.map(c=>c.game))].sort((a,b)=>(a||T.other).localeCompare(b||T.other));
+const box=$('filters');box.replaceChildren();
+const add=(v,text)=>{const b=el('button','chip'+(filter===v?' on':''),text);b.onclick=()=>{filter=v;renderFilters();renderGallery()};box.append(b)};
+add('*',T.all);if(clips.some(c=>c.favorite))add('fav','★ '+T.favs);
+for(const g of games)add(g,g||T.other)}
+function renderGallery(){
+const list=shown(),g=$('gallery');g.replaceChildren();queue.length=0;
+$('empty').hidden=list.length>0;
+for(const c of list){
+const t=el('button','tile');t.onclick=()=>open(c);
+const th=el('div','th');const img=el('img');img.alt='';img.dataset.src='thumb/'+c.id;th.append(img);seen.observe(img);
+if(c.duration)th.append(el('span','dur',fmt(c.duration)));
+if(c.image)th.append(el('span','badge',T.screenshot));
+if(c.favorite)th.append(el('span','star','★'));
+t.append(th,el('div','tt',c.title||T.other),el('div','td',when(c.date)+' · '+size(c.size)));
+g.append(t)}}
+async function loadClips(force){
+if(!force&&Date.now()-listAt<15000)return;
+try{const r=await fetch('clips',{cache:'no-store'});if(r.status===404){expired=true;toast(T.expired,true);return}
+clips=await r.json();listAt=Date.now();renderFilters();renderGallery()}catch(e){toast(T.offline,true)}}
+/* ---- viewer */
+let current=null;
+function open(c){current=c;$('vtitle').textContent=c.title||T.other;
+$('vmeta').textContent=when(c.date)+' · '+size(c.size)+(c.duration?' · '+fmt(c.duration):'');
+const v=$('vvideo'),img=$('vimg');$('verr').hidden=true;
+v.hidden=c.image;img.hidden=!c.image;
+if(c.image){img.src='media/'+c.id}else{v.src='media/'+c.id;v.play().catch(()=>{})}
+$('vdl').href='download/'+c.id;
+markFav();$('viewer').hidden=false;history.pushState({v:1},'')}
+function close(){const v=$('vvideo');v.pause();v.removeAttribute('src');v.load();$('vimg').removeAttribute('src');$('viewer').hidden=true;current=null}
+function markFav(){$('vfav').classList.toggle('on',!!(current&&current.favorite))}
+$('vvideo').addEventListener('error',()=>{if(current&&!current.image)$('verr').hidden=false});
+$('vclose').onclick=()=>history.back();
+addEventListener('popstate',()=>{if(!$('viewer').hidden)close()});
+$('vfav').onclick=async()=>{if(!current)return;const on=!current.favorite;
+try{const r=await fetch('favorite/'+current.id+'/'+(on?'on':'off'),{method:'POST'});if(!r.ok)throw 0;
+current.favorite=on;markFav();renderFilters();renderGallery();if(navigator.vibrate)navigator.vibrate(20)}catch(e){toast(T.offline,true)}};
+/* ---- tabs */
+function show(v){view=v;$('v-clips').hidden=v!=='clips';$('v-remote').hidden=v!=='remote';
+document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.v===v));
+if(v==='remote')poll();else{clearTimeout(timer);loadClips(false)}}
+document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>show(t.dataset.v));
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(view==='remote')poll();else loadClips(false)}});
+show(location.hash==='#remote'?'remote':'clips');loadClips(true);
 })();
 </script>
 </body></html>
@@ -802,6 +1065,76 @@ mod tests {
 
     fn base(url: &str) -> String {
         format!("/{}/", token_of(url))
+    }
+
+    /// Like `http`, with extra request headers and the body as bytes (videos, pictures).
+    fn http_raw(url: &str, method: &str, path: &str, extra: &str) -> Option<(u16, String, Vec<u8>)> {
+        let rest = url.strip_prefix("http://")?;
+        let addr: SocketAddr = rest[..rest.find('/')?].parse().ok()?;
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n").ok()?;
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).ok()?;
+        let end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+        let code = head.split_whitespace().nth(1)?.parse().ok()?;
+        Some((code, head, buf[end + 4..].to_vec()))
+    }
+
+    /// The phone's gallery: list without paths, preview picture, video with ranges, download,
+    /// favorite; only files of the list, by id.
+    #[test]
+    fn gallery() {
+        let _g = setup();
+        let dir = std::env::temp_dir().join(format!("cliptool-remote-{}-gallery-clips", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("VALORANT_2026-11-29_20-00-00_Ace.mp4");
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&video, &data).unwrap();
+        let thumb = dir.join("thumb.jpg");
+        std::fs::write(&thumb, b"\xff\xd8 preview").unwrap();
+        let favs: Arc<Mutex<Vec<(PathBuf, bool)>>> = Arc::default();
+        let (v, t, f) = (video.clone(), thumb.clone(), favs.clone());
+        set_library(Some(Library {
+            list: Arc::new(move || {
+                vec![ClipEntry { id: ClipEntry::id_of(&v), title: "VALORANT · Ace".into(), game: "VALORANT".into(), date: 1,
+                                 size: 100_000, duration: Some(30.0), favorite: false, image: false, path: v.clone() }]
+            }),
+            thumb: Arc::new(move |_| Some(t.clone())),
+            favorite: Arc::new(move |p, on| lock(&f).push((p.to_path_buf(), on))),
+        }));
+        let (info, _) = start_test(&token_file("gallery"));
+        let b = base(&info.url);
+        let (code, _, body) = http(&info.url, "GET", &format!("{b}clips")).unwrap();
+        assert_eq!(code, 200);
+        let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let id = list[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(list[0]["title"], "VALORANT · Ace");
+        assert!(list[0].get("path").is_none() && !body.contains("cliptool-remote"), "no paths to the phone: {body}");
+
+        let (code, head, pic) = http_raw(&info.url, "GET", &format!("{b}thumb/{id}"), "").unwrap();
+        assert!(code == 200 && head.contains("image/jpeg") && pic == b"\xff\xd8 preview", "{head}");
+        let (code, _, all) = http_raw(&info.url, "GET", &format!("{b}media/{id}"), "").unwrap();
+        assert!(code == 200 && all == data);
+        let (code, head, part) = http_raw(&info.url, "GET", &format!("{b}media/{id}"), "Range: bytes=1000-1999\r\n").unwrap();
+        assert!(code == 206 && head.contains("Content-Range: bytes 1000-1999/100000") && part == data[1000..2000], "{head}");
+        let (code, head, _) = http_raw(&info.url, "GET", &format!("{b}download/{id}"), "").unwrap();
+        assert!(code == 200 && head.to_lowercase().contains("content-disposition: attachment"), "{head}");
+
+        for bad in ["00000000000000000000000000000000", "..%2F..%2Fwindows", "x"] {
+            assert_eq!(http(&info.url, "GET", &format!("{b}media/{bad}")).unwrap().0, 404, "{bad}");
+        }
+        assert_eq!(http(&info.url, "GET", &format!("{b}favorite/{id}/on")).unwrap().0, 405);
+        assert_eq!(http(&info.url, "POST", &format!("{b}favorite/{id}/on")).unwrap().0, 200);
+        assert_eq!(lock(&favs).as_slice(), &[(video.clone(), true)]);
+        assert_eq!(http_raw(&info.url, "GET", &format!("{b}icon.png"), "").unwrap().0, 200);
+        // Wrong token: nothing, not even the list.
+        assert_eq!(http(&info.url, "GET", "/00000000000000000000000000000000/clips").unwrap().0, 404);
+        set_library(None);
+        assert_eq!(http(&info.url, "GET", &format!("{b}clips")).unwrap().2, "[]");
+        stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

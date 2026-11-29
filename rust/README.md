@@ -9,6 +9,11 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.10
+
+- **ClipTool aufs Handy** (`remote.rs`): Die Handy-Seite hat jetzt eine Galerie: Clips und Screenshots mit Vorschaubild, nach Spiel und Favoriten gefiltert, Player mit Vor- und Zurückspulen, Laden aufs Handy und Favorit setzen. Auf dem iPhone in Safari „Zum Home-Bildschirm“: ClipTool wird eine App mit eigenem Symbol.
+- **Unterwegs** (`tunnel.rs`, `relay/`): Über einen kleinen eigenen Server (z. B. auf Bot-Hosting.net) geht die Handy-App auch außerhalb vom WLAN. ClipTool hält die Verbindung selbst (WebSocket, kein offener Port am Router), die Clips bleiben auf dem PC. Einrichtung in `relay/README.md`.
+
 ## Neu in 2.9
 
 - **Stream-Overlays** (`chat.rs`): Twitch-Chat, Hinweise (neue Abos, verschenkte Abos, Raids, Bits) und ein eigener Text im Stream. Der Chat wird anonym über Twitchs IRC gelesen; ffmpegs `drawtext` liest kleine Textdateien mit `reload=1` für jedes Bild neu, ffmpeg läuft dafür im Overlay-Ordner. Clips bleiben ohne Overlays.
