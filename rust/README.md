@@ -9,6 +9,17 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.7
+
+- **Marker** (`recorder.rs`): Der Hotkey (Standard Alt + F5) merkt sich das Puffer-Segment und die Sekunde darin. Beim Speichern landen die Marker, die in den Clip fallen, in `library.json`; der Player zeigt sie als gelbe Rauten, **M** / **Umschalt + M** springen hin.
+- **Highlights** (`highlights.rs`): Pegel in 0,1-s-Schritten; laut ist, was 12 dB über dem Median des Clips liegt (mindestens -32 dBFS). Gruppen werden mit 3 s Vorlauf und 2 s Nachlauf zu 5–20 s langen Vorschlägen.
+- **Wasserzeichen** (`watermark.rs`): Text (`drawtext`) oder Bild (`movie` + `overlay`) in einer Ecke, auf allen Exporten; die Dateien liegen im Arbeitsordner des ffmpeg-Laufs, damit kein Pfad escaped werden muss.
+- **Montagen** (`exports.rs`): Übergänge per `xfade` (fade, fadewhite, zoomin, slideleft, circleopen, abwechselnd oder harter Schnitt). Musik wird per `loudnorm` auf einen festen Pegel gebracht, geloopt, ein- und ausgeblendet und per `sidechaincompress` unter lauten Spielmomenten leiser.
+- **Statistik** (`stats.rs`): Clips pro Woche (8 Wochen), Kills pro Spiel aus den Dateinamen, Speicher, bester Clip des Monats (Best-of-Punkte).
+- **Ton getrennt** (`edits.rs`): Bei Clips mit getrennten Spuren mischt der Editor Spur 2 (Spiel) und 3 (Mikrofon) mit eigenen Pegeln neu.
+- **Automatische Untertitel** (`subtitles.rs`): ffmpegs `whisper`-Filter (whisper.cpp) mit dem Modell `ggml-base.bin` (148 MB, SHA-256 geprüft, liegt in `%LOCALAPPDATA%\ClipTool\models`). Bei getrennten Spuren wird die Mikrofon-Spur erkannt.
+- **Microsoft Store** (`msix.ps1`, `packaging/msix`): MSIX-Paket, das der Store selbst signiert. Die Store-Version aktualisiert sich nicht selbst, Autostart läuft über eine Startup-Task. Anleitung: [packaging/msix/STORE.md](packaging/msix/STORE.md).
+- **Download-Seite** zweisprachig (Deutsch/Englisch nach Browser-Sprache) mit Screenshots in `docs/screenshots`.
 ## Neu in 2.6
 
 - **Neues Design** (`ui/style.css`): Der Inhalt liegt als abgerundete Fläche neben der Seitenleiste.

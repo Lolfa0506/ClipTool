@@ -4,6 +4,8 @@ Clipping-App für Games unter Windows. ClipTool nimmt im Hintergrund auf, währe
 
 *English below.*
 
+![ClipTool: Clips](docs/screenshots/de/clips.webp)
+
 ## Download
 
 **[Download-Seite](https://lolfa0506.github.io/ClipTool/)** · **[Neueste Version herunterladen](../../releases/latest)**: `ClipTool-Setup-….exe` aus den Releases starten.
@@ -27,6 +29,17 @@ Clipping-App für Games unter Windows. ClipTool nimmt im Hintergrund auf, währe
 - **Best-of der Woche:** Jeden Montag eine Montage aus Favoriten und Auto-Clips der Vorwoche.
 - **Aufs Handy:** QR-Code scannen und Clips im selben WLAN aufs Handy laden, ohne Cloud.
 - **Hochladen:** Clip für YouTube, YouTube Shorts oder TikTok (9:16) vorbereiten; die Upload-Seite öffnet sich, der Clip ist schon kopiert.
+- **Marker:** Ein Hotkey (Standard **Alt + F5**) merkt sich die Stelle; im Player springst du mit **M** hin.
+- **Highlights:** ClipTool findet laute Momente in einem Clip und schlägt sie als Ausschnitt vor, in jedem Spiel.
+- **Wasserzeichen:** Name oder Bild in einer Ecke, auf allen Exporten (die Original-Clips bleiben, wie sie sind).
+- **Montagen mit Musik:** Übergänge (Überblenden, Weiß-Blitz, Zoom, Schieben, Kreis, abwechselnd) und eigene Musik, die bei lauten Spielmomenten kurz leiser wird.
+- **Statistik:** Clips pro Woche, Aces und 4Ks pro Spiel, Speicher und bester Clip des Monats.
+- **Ton getrennt:** Spiel und Stimme im Editor einzeln lauter oder leiser (bei getrennten Tonspuren).
+- **Automatische Untertitel:** Spracherkennung (whisper.cpp in FFmpeg) direkt auf dem PC; das Sprachmodell (148 MB) wird beim ersten Mal geladen.
+
+| Editor | Statistik |
+|---|---|
+| ![Editor](docs/screenshots/de/editor.webp) | ![Statistik](docs/screenshots/de/stats.webp) |
 
 ## Projekt
 
@@ -47,4 +60,6 @@ ClipTool records in the background while you play. Press a hotkey (default **Alt
 
 **[Download the latest version](../../releases/latest)** and run `ClipTool-Setup-….exe`. If Windows says "Windows protected your PC", click **More info** → **Run anyway** (the app is not signed with a paid certificate). Choose "Install for me only", so no admin rights are needed. Requires Windows 10 or 11, 64-bit.
 
-Features: automatic game detection (recording starts and stops with the game), GPU encoding, game sound and microphone, automatic monitor and bitrate, automatic kill clips (VALORANT, CS2, League of Legends), clip gallery with player and frame-accurate trimming, slow motion, zoom and text, a weekly best-of montage, exports for Discord, TikTok and YouTube, sending clips to your phone over Wi-Fi, German and English, five themes.
+Features: automatic game detection (recording starts and stops with the game), GPU encoding, game sound and microphone, automatic monitor and bitrate, automatic kill clips (VALORANT, CS2, League of Legends), clip gallery with player and frame-accurate trimming, slow motion, zoom and text, automatic subtitles (speech recognition on your PC), separate levels for game and voice, markers, loud-moment highlights, montages with transitions and music, a weekly best-of, statistics, a watermark on exports, exports for Discord, TikTok and YouTube, sending clips to your phone over Wi-Fi, German and English, five themes.
+
+![ClipTool editor](docs/screenshots/en/editor.webp)

@@ -16,6 +16,10 @@ use crate::util;
 struct Library {
     favorites: BTreeSet<String>,
     tags: BTreeMap<String, Vec<String>>,
+    /// Marker times (seconds into the clip) set with the marker hotkey while recording.
+    markers: BTreeMap<String, Vec<f64>>,
+    /// Exports that already carry the watermark (exports made from them get no second one).
+    marked: BTreeSet<String>,
 }
 
 static LIB: OnceLock<Mutex<Library>> = OnceLock::new();
@@ -47,6 +51,33 @@ pub fn tags(k: &str) -> Vec<String> {
     lib().lock().unwrap().tags.get(k).cloned().unwrap_or_default()
 }
 
+pub fn markers(k: &str) -> Vec<f64> {
+    lib().lock().unwrap().markers.get(k).cloned().unwrap_or_default()
+}
+
+pub fn set_markers(k: &str, mut times: Vec<f64>) {
+    times.retain(|t| t.is_finite() && *t >= 0.0);
+    times.sort_by(|a, b| a.total_cmp(b));
+    let mut l = lib().lock().unwrap();
+    if times.is_empty() {
+        l.markers.remove(k);
+    } else {
+        l.markers.insert(k.to_string(), times);
+    }
+    save(&l);
+}
+
+pub fn is_marked(k: &str) -> bool {
+    lib().lock().unwrap().marked.contains(k)
+}
+
+pub fn set_marked(k: &str) {
+    let mut l = lib().lock().unwrap();
+    if l.marked.insert(k.to_string()) {
+        save(&l);
+    }
+}
+
 pub fn set_favorite(k: &str, on: bool) {
     let mut l = lib().lock().unwrap();
     if on {
@@ -68,7 +99,7 @@ pub fn set_tags(k: &str, tags: Vec<String>) {
     save(&l);
 }
 
-/// Keep favorite and tags when a clip is renamed.
+/// Keep favorite, tags and markers when a clip is renamed.
 pub fn renamed(old: &str, new: &str) {
     let mut l = lib().lock().unwrap();
     if l.favorites.remove(old) {
@@ -77,6 +108,12 @@ pub fn renamed(old: &str, new: &str) {
     if let Some(t) = l.tags.remove(old) {
         l.tags.insert(new.to_string(), t);
     }
+    if let Some(m) = l.markers.remove(old) {
+        l.markers.insert(new.to_string(), m);
+    }
+    if l.marked.remove(old) {
+        l.marked.insert(new.to_string());
+    }
     save(&l);
 }
 
@@ -84,6 +121,8 @@ pub fn removed(k: &str) {
     let mut l = lib().lock().unwrap();
     l.favorites.remove(k);
     l.tags.remove(k);
+    l.markers.remove(k);
+    l.marked.remove(k);
     save(&l);
 }
 

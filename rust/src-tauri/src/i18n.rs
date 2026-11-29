@@ -128,4 +128,15 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("phone_save", "Speichern", "Save"),
     ("shorts_too_long", "YouTube Shorts dürfen höchstens 3 Minuten lang sein. Bitte erst zuschneiden.",
      "YouTube Shorts can be 3 minutes at most. Trim the clip first."),
+    // 2.7
+    ("marker_set", "Marker gesetzt", "Marker set"),
+    ("marker_title", "Marker", "Marker"),
+    ("hl_no_audio", "Der Clip hat keinen Ton.", "The clip has no sound."),
+    ("music_invalid", "Das ist keine Musikdatei (MP3, M4A, WAV, OGG oder FLAC).", "This is not a music file (MP3, M4A, WAV, OGG or FLAC)."),
+    ("image_invalid", "Das ist kein Bild (PNG oder JPG).", "This is not a picture (PNG or JPG)."),
+    ("file_too_big", "Die Datei ist zu groß.", "The file is too big."),
+    ("model_hash", "Das Sprachmodell ist beschädigt angekommen (Prüfsumme stimmt nicht). Bitte noch einmal versuchen.",
+     "The speech model arrived damaged (checksum does not match). Please try again."),
+    ("model_missing", "Das Sprachmodell fehlt noch.", "The speech model is not downloaded yet."),
+    ("sub_none", "Keine Sprache erkannt.", "No speech found."),
 ];

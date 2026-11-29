@@ -12,6 +12,7 @@
     <div class="brand"><img src="icon.png" alt=""><span>ClipTool</span></div>
     <nav>
       <button class="nav active" data-view="clips"><i>&#xE8B9;</i><span data-i18n="nav_clips"></span></button>
+      <button class="nav" data-view="stats"><i>&#xE9D2;</i><span data-i18n="nav_stats"></span></button>
       <button class="nav" data-view="settings"><i>&#xE713;</i><span data-i18n="nav_settings"></span></button>
     </nav>
     <div class="spacer"></div>
@@ -69,6 +70,7 @@
         <button id="back" class="ghost" data-i18n-title="tip_back"><i>&#xE72B;</i><span data-i18n="nav_clips"></span></button>
         <h2 id="player-title"></h2>
         <div class="spacer"></div>
+        <button id="hl-btn" class="ghost" data-i18n-title="hl_tip"><i>&#xE945;</i><span data-i18n="hl_btn"></span></button>
         <button id="edit-btn" class="ghost"><i>&#xE70F;</i><span data-i18n="fx_edit"></span></button>
         <button id="export-menu" class="ghost"><i>&#xEDE1;</i><span data-i18n="export_menu"></span></button>
         <div class="tool-group">
@@ -95,6 +97,8 @@
         <button id="fx-zoom" class="ghost"><i>&#xE8A3;</i><span data-i18n="fx_zoom"></span></button>
         <button id="fx-text" class="ghost"><i>&#xE8D2;</i><span data-i18n="fx_text"></span></button>
         <button id="fx-srt" class="ghost" data-i18n-title="fx_srt_tip"><i>&#xE8C1;</i><span data-i18n="fx_srt"></span></button>
+        <button id="fx-autosub" class="ghost" data-i18n-title="as_tip"><i>&#xE720;</i><span data-i18n="as_btn"></span></button>
+        <button id="fx-audio" class="ghost" data-i18n-title="mix_tip"><i>&#xE767;</i><span data-i18n="mix_btn"></span></button>
         <input id="fx-srt-file" type="file" accept=".srt" class="hidden">
         <span id="fx-hint" class="muted"></span>
         <div class="spacer"></div>
@@ -105,6 +109,7 @@
         <div class="track"></div>
         <div id="sel" class="sel"></div>
         <div id="played" class="played"></div>
+        <div id="tl-marks" class="tl-marks"></div>
         <div id="handle-a" class="handle"></div>
         <div id="handle-b" class="handle"></div>
         <div id="playhead" class="playhead"></div>
@@ -122,6 +127,16 @@
         <i class="muted vol-icon">&#xE767;</i>
         <input id="volume" type="range" min="0" max="100" value="80">
         <button id="export" class="primary" disabled><span data-i18n="export"></span></button>
+      </div>
+    </section>
+
+    <!-- Statistics -->
+    <section id="view-stats" class="view">
+      <div class="stats-scroll">
+        <div class="stats-inner">
+          <header class="stats-head"><h1 data-i18n="nav_stats"></h1><span id="stats-sub" class="count"></span></header>
+          <div id="stats-body"></div>
+        </div>
       </div>
     </section>
 

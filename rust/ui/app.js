@@ -40,7 +40,7 @@ const STR = {
     s_start: "Beim Öffnen aufnehmen", h_start: "Aufnahme startet direkt mit ClipTool",
     s_sound: "Ton beim Speichern", h_sound: "Kurze Bestätigung im Spiel",
     s_autostart: "Mit Windows starten", h_autostart: "Startet unsichtbar im Infobereich",
-    s_hotkey: "Hotkey", h_hotkey: "Speichert die letzten Sekunden", hotkey_press: "Taste drücken …",
+    s_hotkey: "Hotkey", h_hotkey: "Speichert die letzten Sekunden", hotkey_press: "Taste drücken … (Rücktaste: keine)",
     s_clip_len: "Clip-Länge", s_buffer: "Buffer", h_buffer: "Wie weit zurück aufgenommen wird",
     s_folder: "Speicherort",
     s_monitor: "Monitor", mon_auto: "Automatisch – Monitor des Spiels", mon_label: "Monitor {n} · {w}×{h}", mon_primary: " · Haupt",
@@ -93,7 +93,7 @@ const STR = {
     s_start: "Record when the app opens", h_start: "Recording starts together with ClipTool",
     s_sound: "Sound when saving", h_sound: "Short confirmation in game",
     s_autostart: "Start with Windows", h_autostart: "Starts hidden in the notification area",
-    s_hotkey: "Hotkey", h_hotkey: "Saves the last seconds", hotkey_press: "Press a key …",
+    s_hotkey: "Hotkey", h_hotkey: "Saves the last seconds", hotkey_press: "Press a key … (Backspace: none)",
     s_clip_len: "Clip length", s_buffer: "Buffer", h_buffer: "How far back the recording reaches",
     s_folder: "Save to",
     s_monitor: "Monitor", mon_auto: "Automatic – the game's monitor", mon_label: "Monitor {n} · {w}×{h}", mon_primary: " · main",
@@ -224,6 +224,86 @@ Object.assign(STR.en, {
   bestof_now: "Create now", s_bestof_now: "Create a best-of", fx_sel_hint: "Drag the handles to pick the range for an effect", h_bestof_now: "From the last 7 days", bestof_making: "Creating …",
 });
 
+// Texts added in 2.7.
+Object.assign(STR.de, {
+  nav_stats: "Statistik", h_autostart_store: "Store-Version: in den Windows-Einstellungen unter Apps → Autostart einschalten",
+  s_hotkey_marker: "Marker", h_hotkey_marker: "Merkt sich die Stelle während der Aufnahme; im Player mit M hinspringen",
+  marker_tip: "Marker bei {t} – klicken zum Hinspringen",
+  hl_btn: "Highlights", hl_tip: "Laute Momente finden und als Ausschnitt vorschlagen",
+  hl_busy: "Suche laute Momente …", hl_none: "Keine lauten Momente gefunden",
+  hl_found: "{n} laute Momente gefunden", hl_found_one: "1 lauter Moment gefunden",
+  hl_item: "{a} – {b} · {db} dB lauter", hl_pick_hint: "Bereich gewählt – „Zuschnitt speichern“ macht einen Clip daraus",
+  mix_btn: "Ton", mix_tip: "Spiel und Stimme getrennt lauter oder leiser machen", mix_title: "Ton anpassen",
+  mix_game: "Spiel", mix_mic: "Stimme (Mikrofon)", mix_hint: "Wird beim Speichern angewendet; die Vorschau spielt den Ton noch unverändert.",
+  mix_unavailable: "Nur bei Clips mit getrennten Tonspuren (Einstellungen → Audio → Getrennte Tonspuren)",
+  mix_label: "Ton: Spiel {g} % · Stimme {m} %",
+  as_btn: "Auto-Untertitel", as_tip: "Erkennt, was gesagt wird, und fügt es als Untertitel ein",
+  as_model_title: "Spracherkennung laden",
+  as_model_body: "Für automatische Untertitel lädt ClipTool einmal ein Sprachmodell (148 MB). Die Erkennung läuft danach komplett auf deinem PC.",
+  as_model_ok: "Laden (148 MB)", as_loading: "Lade Sprachmodell … {p} %", as_working: "Erkenne Sprache …",
+  as_done: "{n} Untertitel eingefügt", as_done_one: "1 Untertitel eingefügt", as_none: "Keine Sprache erkannt",
+  as_lang_de: "Gesprochen auf Deutsch", as_lang_en: "Gesprochen auf Englisch", as_lang_auto: "Sprache selbst erkennen",
+  g_watermark: "Wasserzeichen", s_watermark: "Wasserzeichen auf Exporten",
+  h_watermark: "Zuschnitte, Hochformat, Discord, GIF, Montagen und bearbeitete Clips – die Original-Clips bleiben, wie sie sind",
+  s_wm_kind: "Art", wm_text: "Text", wm_image: "Bild", s_wm_text: "Text", wm_text_ph: "z. B. dein Name",
+  s_wm_image: "Bild", h_wm_image: "PNG mit durchsichtigem Hintergrund sieht am besten aus", wm_pick: "Bild wählen …", wm_none: "Noch kein Bild",
+  s_wm_pos: "Position", pos_tl: "Oben links", pos_tr: "Oben rechts", pos_bl: "Unten links", pos_br: "Unten rechts",
+  g_montage: "Montagen & Best-of", s_transition: "Übergang",
+  tr_fade: "Überblenden", tr_fadewhite: "Weiß-Blitz", tr_zoomin: "Zoom", tr_slideleft: "Schieben", tr_circleopen: "Kreis",
+  tr_mix: "Abwechselnd", tr_cut: "Harter Schnitt",
+  s_music: "Musik", h_music: "Läuft unter Montagen und Best-of und wird bei lauten Spielmomenten kurz leiser",
+  music_none: "Keine Musik", music_pick: "Musik wählen …", music_remove: "Musik entfernen",
+  s_music_vol: "Musik-Lautstärke", s_game_vol: "Spielton unter der Musik",
+  montage_title: "Montage erstellen", montage_ok: "Erstellen", montage_clips: "{n} Clips in Aufnahme-Reihenfolge",
+  upload_busy: "Lade Datei …",
+  st_clips: "Clips", st_minutes: "{m} Min. Aufnahmen", st_week: "Diese Woche",
+  st_delta_up: "{n} mehr als letzte Woche", st_delta_down: "{n} weniger als letzte Woche", st_delta_same: "so viele wie letzte Woche",
+  st_kills: "Aces & 4Ks", st_kills_sub: "3K: {k3} · Knife: {kn}", st_storage: "Speicher", st_storage_sub: "Screenshots: {s} · Favoriten: {f}",
+  st_weeks: "Clips pro Woche", st_weeks_sub: "Die letzten 8 Wochen", st_week_label: "KW {w}", st_bar: "KW {w}: {n} Clips",
+  st_games: "Nach Spiel", st_best: "Bester Clip des Monats", st_best_none: "Noch kein Favorit oder Auto-Clip in diesem Monat.",
+  st_empty: "Noch keine Clips. Die Statistik füllt sich, sobald du Clips speicherst.",
+  st_play: "Abspielen", st_n_clips: "{n} Clips", st_n_clip: "1 Clip", st_score: "{s} Punkte", st_updated: "Stand: {t}",
+});
+Object.assign(STR.en, {
+  nav_stats: "Statistics", h_autostart_store: "Store version: turn it on in Windows settings under Apps → Startup",
+  s_hotkey_marker: "Marker", h_hotkey_marker: "Marks the moment while recording; press M in the player to jump there",
+  marker_tip: "Marker at {t} – click to jump there",
+  hl_btn: "Highlights", hl_tip: "Find loud moments and suggest them as clips",
+  hl_busy: "Looking for loud moments …", hl_none: "No loud moments found",
+  hl_found: "{n} loud moments found", hl_found_one: "1 loud moment found",
+  hl_item: "{a} – {b} · {db} dB louder", hl_pick_hint: "Range selected – “Save trim” turns it into a clip",
+  mix_btn: "Sound", mix_tip: "Make game and voice louder or quieter on their own", mix_title: "Adjust sound",
+  mix_game: "Game", mix_mic: "Voice (microphone)", mix_hint: "Applied when saving; the preview still plays the original sound.",
+  mix_unavailable: "Only for clips with separate audio tracks (Settings → Audio → Separate audio tracks)",
+  mix_label: "Sound: game {g} % · voice {m} %",
+  as_btn: "Auto subtitles", as_tip: "Recognises what is said and adds it as subtitles",
+  as_model_title: "Download speech recognition",
+  as_model_body: "For automatic subtitles ClipTool downloads a speech model once (148 MB). After that, recognition runs entirely on your PC.",
+  as_model_ok: "Download (148 MB)", as_loading: "Downloading speech model … {p} %", as_working: "Recognising speech …",
+  as_done: "{n} subtitles added", as_done_one: "1 subtitle added", as_none: "No speech found",
+  as_lang_de: "Spoken in German", as_lang_en: "Spoken in English", as_lang_auto: "Detect the language",
+  g_watermark: "Watermark", s_watermark: "Watermark on exports",
+  h_watermark: "Trims, vertical, Discord, GIF, montages and edited clips – the original clips stay as they are",
+  s_wm_kind: "Type", wm_text: "Text", wm_image: "Picture", s_wm_text: "Text", wm_text_ph: "e.g. your name",
+  s_wm_image: "Picture", h_wm_image: "A PNG with a transparent background looks best", wm_pick: "Choose picture …", wm_none: "No picture yet",
+  s_wm_pos: "Position", pos_tl: "Top left", pos_tr: "Top right", pos_bl: "Bottom left", pos_br: "Bottom right",
+  g_montage: "Montages & best-of", s_transition: "Transition",
+  tr_fade: "Cross-fade", tr_fadewhite: "White flash", tr_zoomin: "Zoom", tr_slideleft: "Slide", tr_circleopen: "Circle",
+  tr_mix: "Alternating", tr_cut: "Hard cut",
+  s_music: "Music", h_music: "Plays under montages and best-ofs and dips briefly at loud game moments",
+  music_none: "No music", music_pick: "Choose music …", music_remove: "Remove music",
+  s_music_vol: "Music volume", s_game_vol: "Game sound under the music",
+  montage_title: "Create montage", montage_ok: "Create", montage_clips: "{n} clips in recording order",
+  upload_busy: "Loading file …",
+  st_clips: "Clips", st_minutes: "{m} min of recordings", st_week: "This week",
+  st_delta_up: "{n} more than last week", st_delta_down: "{n} fewer than last week", st_delta_same: "same as last week",
+  st_kills: "Aces & 4Ks", st_kills_sub: "3K: {k3} · knife: {kn}", st_storage: "Storage", st_storage_sub: "Screenshots: {s} · favorites: {f}",
+  st_weeks: "Clips per week", st_weeks_sub: "The last 8 weeks", st_week_label: "W{w}", st_bar: "Week {w}: {n} clips",
+  st_games: "By game", st_best: "Best clip this month", st_best_none: "No favorite or auto clip this month yet.",
+  st_empty: "No clips yet. The statistics fill up as soon as you save clips.",
+  st_play: "Play", st_n_clips: "{n} clips", st_n_clip: "1 clip", st_score: "{s} points", st_updated: "As of {t}",
+});
+
 /** Text for `key` in the current language, `{name}` placeholders filled from `vars`. */
 function t(key, vars = {}) {
   let s = (STR[state.lang] || STR.de)[key] ?? STR.de[key] ?? key;
@@ -332,15 +412,18 @@ async function run(cmd, args) {
 // -------------------------------------------------------------- navigation
 function go(view) {
   if (view !== "player") { releaseVideo(); exitCrop(); resetFx(); }
+  // A field of the page being left keeps the keyboard otherwise (player shortcuts would not work).
+  if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
   stopHover();
   state.view = view;
   $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${view}`));
   $$(".nav").forEach((n) => n.classList.toggle("active", n.dataset.view === (view === "player" ? "clips" : view)));
   if (view === "clips") loadClips();
+  if (view === "stats") loadStats();
 }
 /** Leave the player, but ask first if there are effects that are not saved yet. */
 async function leavePlayerTo(view) {
-  if (state.view === "player" && fx.list.length &&
+  if (state.view === "player" && (fx.list.length || fx.audio) &&
       !(await modal({ title: t("fx_discard_title"), body: t("fx_discard_body"), ok: t("fx_discard_ok") }))) return;
   go(view);
 }
@@ -652,6 +735,7 @@ $("#sel-delete").onclick = async () => {
 $("#sel-montage").onclick = async () => {
   const paths = state.clips.filter((c) => state.checked.has(c.path) && c.kind !== "image")
     .sort((a, b) => a.date - b.date).map((c) => c.path); // oldest first = story order
+  if (!(await montageDialog(paths.length))) return;
   toast(t("montage_busy"), true);
   $("#select-bar").classList.add("busy");
   try {
@@ -822,6 +906,9 @@ function openClip(path) {
   resetFx();
   state.current = path;
   state.selected = path;
+  hl.list = [];
+  fx.tracks = 0;
+  invoke("audio_tracks", { path }).then((n) => { if (state.current === path) { fx.tracks = n; drawFx(); } }).catch(() => {});
   go("player");
   $("#player-title").textContent = path.split("\\").pop().replace(/\.mp4$/i, "");
   video.src = fileUrl(path);
@@ -952,7 +1039,7 @@ $("#crop-save").onclick = () => {
 
 // ---------------------------------------------------------------- effects
 // Slow motion, zoom and texts. The player previews them live; "Save with effects" renders a new clip.
-const fx = { on: false, list: [], textKey: "", zoomCss: "" };
+const fx = { on: false, list: [], textKey: "", zoomCss: "", audio: null, tracks: 0 };
 const FX_SIZE = { s: 0.045, m: 0.07, l: 0.1 };
 
 function openFx() {
@@ -971,6 +1058,7 @@ function closeFxBar() {
 /** Forget all effects (new clip, or leaving the player). */
 function resetFx() {
   fx.list = [];
+  fx.audio = null;
   closeFxBar();
   video.playbackRate = 1;
   video.style.transform = "";
@@ -980,7 +1068,7 @@ function resetFx() {
 }
 $("#edit-btn").onclick = () => (fx.on ? $("#fx-close").onclick() : openFx());
 $("#fx-close").onclick = async () => {
-  if (fx.list.length && !(await modal({ title: t("fx_discard_title"), body: t("fx_discard_body"), ok: t("fx_discard_ok") }))) return;
+  if ((fx.list.length || fx.audio) && !(await modal({ title: t("fx_discard_title"), body: t("fx_discard_body"), ok: t("fx_discard_ok") }))) return;
   resetFx();
 };
 
@@ -1023,8 +1111,14 @@ function drawFx() {
     return b;
   }));
   const n = fx.list.length;
-  $("#fx-hint").textContent = n ? t(n === 1 ? "fx_count_one" : "fx_count", { n }) : t("fx_hint");
-  $("#fx-save").disabled = !n || $("#fx-save").dataset.busy === "1";
+  const parts = n ? [t(n === 1 ? "fx_count_one" : "fx_count", { n })] : [];
+  if (fx.audio) parts.push(t("mix_label", { g: Math.round(fx.audio.game * 100), m: Math.round(fx.audio.mic * 100) }));
+  $("#fx-hint").textContent = parts.length ? parts.join(" · ") : t("fx_hint");
+  $("#fx-save").disabled = !(n || fx.audio) || $("#fx-save").dataset.busy === "1";
+  const audioBtn = $("#fx-audio");
+  audioBtn.disabled = fx.tracks < 3;
+  audioBtn.title = fx.tracks < 3 ? t("mix_unavailable") : t("mix_tip");
+  audioBtn.classList.toggle("on", !!fx.audio);
   $("#export").classList.toggle("hidden", fx.on); // the handles pick effect ranges while editing
 }
 function fxItemMenu(x, y, i) {
@@ -1103,7 +1197,7 @@ $("#fx-srt-file").onchange = async (e) => {
 };
 
 $("#fx-save").onclick = async () => {
-  if (!fx.list.length || !state.current) return;
+  if ((!fx.list.length && !fx.audio) || !state.current) return;
   const btn = $("#fx-save"), label = $("#fx-save span");
   btn.dataset.busy = "1";
   btn.disabled = true;
@@ -1111,7 +1205,7 @@ $("#fx-save").onclick = async () => {
   video.pause();
   toast(t("exporting"), true);
   try {
-    const out = await run("render_edit", { path: state.current, effects: fx.list });
+    const out = await run("render_edit", { path: state.current, effects: fx.list, mix: fx.audio });
     resetFx();
     toast(t("exported", { f: out.split("\\").pop() }));
     await loadClips();
@@ -1171,7 +1265,7 @@ function releaseVideo() {
   video.removeAttribute("src");
   video.load();
 }
-video.onloadedmetadata = () => { tl.dur = video.duration; tl.a = 0; tl.b = tl.dur; drawTimeline(); drawFx(); };
+video.onloadedmetadata = () => { tl.dur = video.duration; tl.a = 0; tl.b = tl.dur; drawTimeline(); drawFx(); drawMarks(); };
 video.ontimeupdate = () => {
   if (trimmed() && !video.paused && video.currentTime >= tl.b) video.currentTime = tl.a; // loop inside the selection
   drawTimeline();
@@ -1259,6 +1353,7 @@ document.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   const actions = { " ": togglePlay, arrowleft: () => step(-5), arrowright: () => step(5), ",": () => step(-1 / 30),
     ".": () => step(1 / 30), i: () => setRange(video.currentTime, tl.b), o: () => setRange(tl.a, video.currentTime),
+    m: () => jumpMarker(e.shiftKey ? -1 : 1),
     escape: () => (crop.on ? exitCrop() : leavePlayerTo("clips")) };
   if (actions[k]) { e.preventDefault(); actions[k](); }
 });
@@ -1266,7 +1361,8 @@ document.addEventListener("keydown", (e) => {
 // --------------------------------------------------------------- settings
 const paintRange = (el) => el.style.setProperty("--p", `${((el.value - el.min) / (el.max - el.min)) * 100}%`);
 let autostartSaved = false;
-const hotkeys = { hotkey: "", hotkey_long: "", hotkey_screenshot: "" };
+const hotkeys = { hotkey: "", hotkey_long: "", hotkey_screenshot: "", hotkey_marker: "" };
+let musicName = "";
 let themeValue = "dark";
 let devices = [[], []];
 let monitors = [];
@@ -1305,6 +1401,7 @@ function themePicker() {
 /** (Re)build the settings form in the current language. */
 function buildSettings() {
   const cfg = state.cfg, [outs, ins] = devices;
+  const packaged = !!(state.info && state.info.packaged);
   const dev = (list, cur) => [["", t("dev_default")], ...list.map((d) => [d, d]),
     ...(cur && !list.includes(cur) ? [[cur, t("dev_missing", { d: cur })]] : [])];
   const secs = [15, 20, 30, 45, 60, 90, 120, 180, 300];
@@ -1326,7 +1423,7 @@ function buildSettings() {
       row(t("s_start"), t("h_start"), sw("start_buffer_on_launch")),
       row(t("s_sound"), t("h_sound"), sw("sound_feedback")),
       row(t("s_overlay"), t("h_overlay"), sw("overlay")),
-      row(t("s_autostart"), t("h_autostart"), sw("autostart")),
+      packaged ? row(t("s_autostart"), t("h_autostart_store"), "") : row(t("s_autostart"), t("h_autostart"), sw("autostart")),
     ]) +
     group(t("g_capture"), [
       row(t("s_hotkey"), t("h_hotkey"), hkBtn("hotkey")),
@@ -1334,6 +1431,7 @@ function buildSettings() {
       row(t("s_hotkey_long"), t("h_hotkey_long"), hkBtn("hotkey_long")),
       row(t("s_long_len"), "", sel("clip_seconds_long", longSecs.sort((a, b) => a - b).map((s) => [s, s >= 120 ? `${s / 60} min` : `${s} s`]), "narrow")),
       row(t("s_hotkey_shot"), t("h_hotkey_shot"), hkBtn("hotkey_screenshot")),
+      row(t("s_hotkey_marker"), t("h_hotkey_marker"), hkBtn("hotkey_marker")),
       row(t("s_buffer"), t("h_buffer"), `<input id="buffer_seconds" type="number" min="30" max="1800" step="30" class="narrow"><span class="unit">s</span>`),
       row(t("s_folder"), "", `<input id="output_dir" class="path">`),
     ]) +
@@ -1366,27 +1464,50 @@ function buildSettings() {
     group(t("g_share"), [
       row(t("s_webhook"), t("h_webhook"), `<input id="discord_webhook" class="path" placeholder="https://discord.com/api/webhooks/…" spellcheck="false">`),
     ]) +
+    group(t("g_watermark"), [
+      row(t("s_watermark"), t("h_watermark"), sw("watermark")),
+      row(t("s_wm_kind"), "", sel("watermark_kind", [["text", t("wm_text")], ["image", t("wm_image")]], "narrow")),
+      row(t("s_wm_text"), "", `<input id="watermark_text" class="path" maxlength="60" spellcheck="false" placeholder="${esc(t("wm_text_ph"))}">`, "wm-text-row"),
+      row(t("s_wm_image"), t("h_wm_image"), `<img id="wm-preview" class="wm-preview hidden" alt=""><span id="wm-none" class="muted">${esc(t("wm_none"))}</span><button id="wm-pick" class="ghost">${esc(t("wm_pick"))}</button><input type="file" id="wm-file" class="hidden" accept=".png,.jpg,.jpeg,.webp,.bmp">`, "wm-image-row"),
+      row(t("s_wm_pos"), "", sel("watermark_pos", [["tl", t("pos_tl")], ["tr", t("pos_tr")], ["bl", t("pos_bl")], ["br", t("pos_br")]], "narrow")),
+    ]) +
     group(t("g_storage"), [
       row(t("s_cleanup_days"), "", sel("cleanup_days", [[0, t("never")], ...[7, 14, 30, 60, 90].map((n) => [n, t("after_days", { n })])], "narrow")),
       row(t("s_cleanup_gb"), t("h_cleanup"), sel("cleanup_max_gb", [[0, t("unlimited")], ...[10, 25, 50, 100, 250].map((n) => [n, `${n} GB`])], "narrow")),
       row("", "", `<span class="muted" id="cleanup-result"></span><button id="cleanup-now" class="ghost">${esc(t("cleanup_now"))}</button>`),
     ]) +
-    group(t("g_bestof"), [
+    group(t("g_montage"), [
+      row(t("s_transition"), "", transitionSelect("montage_transition")),
+      row(t("s_music"), t("h_music"), musicPicker("set"), "music-row"),
+      row(t("s_music_vol"), "", `<span class="muted" id="montage_music_volume-label"></span><input type="range" id="montage_music_volume" min="0" max="100" step="5">`),
+      row(t("s_game_vol"), "", `<span class="muted" id="montage_game_volume-label"></span><input type="range" id="montage_game_volume" min="0" max="100" step="5">`),
       row(t("s_bestof"), t("h_bestof"), sw("bestof_weekly")),
       row(t("s_bestof_now"), t("h_bestof_now"), `<span class="muted" id="bestof-result"></span><button id="bestof-now" class="ghost">${esc(t("bestof_now"))}</button>`),
     ]) +
-    group(t("g_updates"), [
+    (packaged ? "" : group(t("g_updates"), [
       row(t("version", { v: state.info ? state.info.version : "" }), "",
         `<span class="muted" id="upd-result"></span><button id="upd-check" class="ghost">${esc(t("upd_check_now"))}</button>`),
       row(t("s_upd_check"), t("h_upd_check"), sw("update_check")),
-    ]) +
+    ])) +
     group(t("s_debug"), [
       row("cliptool.log", "", `<button id="logs" class="ghost">${esc(t("logs"))}</button>`),
     ]);
-  $("#upd-check").onclick = checkUpdateNow;
+  if (!packaged) $("#upd-check").onclick = checkUpdateNow;
+  wireMusic("set", () => musicName, (v) => { musicName = v; setDirty(true); });
+  $("#wm-pick").onclick = () => $("#wm-file").click();
+  $("#wm-file").onchange = async (e) => {
+    const f = e.target.files[0];
+    e.target.value = "";
+    if (!f) return;
+    const p = await uploadFile("store_watermark", f);
+    if (p == null) return;
+    if (state.info) state.info.watermark_file = p;
+    showWatermarkPreview();
+    setDirty(true);
+  };
   $("#preview").onclick = previewMonitor;
   $("#logs").onclick = () => invoke("clip_action", { action: "logs", path: "" });
-  for (const id of ["hotkey", "hotkey_long", "hotkey_screenshot"]) $(`#${id}`).onclick = () => captureHotkey(id);
+  for (const id of Object.keys(hotkeys)) $(`#${id}`).onclick = () => captureHotkey(id);
   $$("#settings-groups .chip-opt").forEach((b) => (b.onclick = () => { b.classList.toggle("on"); setDirty(true); }));
   $("#bestof-now").onclick = async () => {
     const btn = $("#bestof-now"), out = $("#bestof-result");
@@ -1425,18 +1546,29 @@ function fillSettings() {
   for (const k of ["language", "clip_seconds", "clip_seconds_long", "buffer_seconds", "output_dir", "fps", "codec", "encoder",
     "quality", "max_bitrate_mbps", "game_audio_device", "mic_device", "discord_webhook", "cleanup_days", "cleanup_max_gb"]) $(`#${k}`).value = c[k];
   for (const k of ["draw_mouse", "game_audio", "mic", "start_buffer_on_launch", "sound_feedback", "auto_game", "bitrate_auto",
-    "update_check", "overlay", "auto_clips", "capture_window", "separate_tracks", "bestof_weekly"]) $(`#${k}`).checked = c[k];
+    "overlay", "auto_clips", "capture_window", "separate_tracks", "bestof_weekly", "watermark"]) $(`#${k}`).checked = c[k];
+  if ($("#update_check")) $("#update_check").checked = c.update_check;
+  $("#watermark_kind").value = c.watermark_image ? "image" : "text";
+  $("#watermark_text").value = c.watermark_text || "";
+  $("#watermark_pos").value = c.watermark_pos || "br";
+  $("#montage_transition").value = c.montage_transition || "fade";
+  $("#montage_music_volume").value = Math.round((c.montage_music_volume ?? 0.5) * 100);
+  $("#montage_game_volume").value = Math.round((c.montage_game_volume ?? 0.8) * 100);
+  musicName = c.montage_music || "";
+  showMusic("set", musicName);
+  showWatermarkPreview();
   $("#monitor").value = c.monitor_auto ? "auto" : String(c.monitor);
   $("#riot_name").value = c.riot_name || "";
   for (const [game, list] of [["cs2", c.auto_cs2 || []], ["lol", c.auto_lol || []], ["valorant", c.auto_valorant || []]]) {
     $$(`.chips[data-game="${game}"] .chip-opt`).forEach((b) => b.classList.toggle("on", list.includes(b.dataset.cat)));
   }
-  $("#autostart").checked = autostartSaved;
+  if ($("#autostart")) $("#autostart").checked = autostartSaved;
   $("#game_volume").value = Math.round(c.game_volume * 100);
   $("#mic_volume").value = Math.round(c.mic_volume * 100);
   hotkeys.hotkey = c.hotkey;
   hotkeys.hotkey_long = c.hotkey_long;
   hotkeys.hotkey_screenshot = c.hotkey_screenshot;
+  hotkeys.hotkey_marker = c.hotkey_marker || "";
   for (const id of Object.keys(hotkeys)) $(`#${id}`).textContent = hotkeys[id] ? fmtHotkey(hotkeys[id]) : "–";
   themeValue = c.theme;
   state.previewTheme = null;
@@ -1458,6 +1590,12 @@ function updateLabels() {
   $("#quality-label").textContent = t(q <= 18 ? "q_vhigh" : q <= 22 ? "q_high" : q <= 26 ? "q_mid" : "q_low");
   $("#game_volume-label").textContent = `${$("#game_volume").value} %`;
   $("#mic_volume-label").textContent = `${$("#mic_volume").value} %`;
+  $("#montage_music_volume-label").textContent = `${$("#montage_music_volume").value} %`;
+  $("#montage_game_volume-label").textContent = `${$("#montage_game_volume").value} %`;
+  const wmOn = $("#watermark").checked, wmImage = $("#watermark_kind").value === "image";
+  $("#wm-text-row").classList.toggle("hidden", wmImage);
+  $("#wm-image-row").classList.toggle("hidden", !wmImage);
+  for (const id of ["#watermark_kind", "#watermark_text", "#watermark_pos", "#wm-pick"]) $(id).disabled = !wmOn;
   $$("#settings-groups input[type=range]").forEach(paintRange);
   $("#game_audio_device").disabled = $("#game_volume").disabled = !$("#game_audio").checked;
   $("#mic_device").disabled = $("#mic_volume").disabled = !$("#mic").checked;
@@ -1485,6 +1623,7 @@ function collect() {
     hotkey: hotkeys.hotkey,
     hotkey_long: hotkeys.hotkey_long,
     hotkey_screenshot: hotkeys.hotkey_screenshot,
+    hotkey_marker: hotkeys.hotkey_marker,
     clip_seconds: n("clip_seconds"),
     clip_seconds_long: n("clip_seconds_long"),
     buffer_seconds: Math.max(30, n("buffer_seconds")),
@@ -1518,7 +1657,15 @@ function collect() {
     cleanup_days: n("cleanup_days"),
     cleanup_max_gb: n("cleanup_max_gb"),
     bestof_weekly: $("#bestof_weekly").checked,
-    update_check: $("#update_check").checked,
+    update_check: $("#update_check") ? $("#update_check").checked : state.cfg.update_check,
+    watermark: $("#watermark").checked,
+    watermark_image: $("#watermark_kind").value === "image",
+    watermark_text: $("#watermark_text").value.trim(),
+    watermark_pos: $("#watermark_pos").value,
+    montage_transition: $("#montage_transition").value,
+    montage_music: musicName,
+    montage_music_volume: n("montage_music_volume") / 100,
+    montage_game_volume: n("montage_game_volume") / 100,
   };
 }
 
@@ -1538,7 +1685,7 @@ async function checkUpdateNow() {
 }
 
 $("#apply").onclick = async () => {
-  const cfg = collect(), autostart = $("#autostart").checked;
+  const cfg = collect(), autostart = $("#autostart") ? $("#autostart").checked : autostartSaved;
   try { await run("apply_settings", { cfg, autostart }); } catch { return; }
   state.cfg = await invoke("get_config");
   autostartSaved = autostart;
@@ -1569,6 +1716,7 @@ async function captureHotkey(id) {
     if (["shift", "control", "alt", "meta", "altgraph"].includes(k)) return;
     let name = null;
     if (k === "escape") name = "";
+    else if (k === "backspace") name = "-"; // no hotkey for this action
     // Numpad by physical key (e.code), so it works the same with NumLock on or off.
     else if (/^Numpad\d$/.test(e.code)) name = "num" + e.code.slice(6);
     else if (numpadCodes[e.code]) name = numpadCodes[e.code];
@@ -1580,7 +1728,7 @@ async function captureHotkey(id) {
     document.removeEventListener("keydown", onKey, true);
     if (name) {
       const mods = [e.ctrlKey && "ctrl", e.altKey && "alt", e.shiftKey && "shift", e.metaKey && "win"].filter(Boolean);
-      const combo = [...mods, name].join("+");
+      const combo = name === "-" ? "" : [...mods, name].join("+");
       if (combo !== hotkeys[id]) { hotkeys[id] = combo; setDirty(true); }
     }
     btn.classList.remove("capturing");
@@ -1602,6 +1750,282 @@ async function previewMonitor() {
     await modal({ title: `Monitor ${m + 1}`, body: img, cancel: null, ok: t("close") });
   } catch {}
   btn.disabled = false;
+}
+
+// ------------------------------------------------------------------- 2.7
+const TRANSITIONS = ["fade", "fadewhite", "zoomin", "slideleft", "circleopen", "mix", "cut"];
+const transitionSelect = (id) => sel(id, TRANSITIONS.map((v) => [v, t("tr_" + v)]));
+const fmtInt = (n) => Number(n).toLocaleString(locale());
+
+/** File picker for the montage music; settings ("set") and montage dialog ("mt") have their own. */
+function musicPicker(p) {
+  return `<div class="pick"><span class="pick-name" id="${p}-music-name"></span>` +
+    `<button class="ghost" id="${p}-music-pick">${esc(t("music_pick"))}</button>` +
+    `<button class="icon-btn" id="${p}-music-del" title="${esc(t("music_remove"))}"><i>&#xE711;</i></button>` +
+    `<input type="file" id="${p}-music-file" class="hidden" accept=".mp3,.m4a,.aac,.wav,.ogg,.opus,.flac"></div>`;
+}
+function showMusic(p, name) {
+  const label = $(`#${p}-music-name`);
+  if (!label) return;
+  label.textContent = name || t("music_none");
+  label.title = name || "";
+  label.classList.toggle("muted", !name);
+  $(`#${p}-music-del`).classList.toggle("hidden", !name);
+}
+/** `onError(text)`: show upload errors there instead of a dialog (needed inside a dialog). */
+function wireMusic(p, get, set, onError = null) {
+  $(`#${p}-music-pick`).onclick = () => $(`#${p}-music-file`).click();
+  $(`#${p}-music-del`).onclick = () => { set(""); showMusic(p, ""); };
+  $(`#${p}-music-file`).onchange = async (e) => {
+    const f = e.target.files[0];
+    e.target.value = "";
+    if (!f) return;
+    const name = await uploadFile("store_music", f, onError);
+    if (name == null) return;
+    set(name);
+    showMusic(p, name);
+  };
+  showMusic(p, get());
+}
+
+/** Send a picked file to Rust as raw bytes (its name in a header). Returns the result or null.
+ *  Errors go to `onError(text)` if given, else into a dialog. */
+async function uploadFile(cmd, file, onError = null) {
+  if (onError) onError("");
+  toast(t("upload_busy"), true);
+  try {
+    const data = new Uint8Array(await file.arrayBuffer());
+    const r = await invoke(cmd, data, { headers: { "x-name": encodeURIComponent(file.name) } });
+    $("#toast").classList.add("hidden");
+    return r;
+  } catch (e) {
+    $("#toast").classList.add("hidden");
+    if (onError) onError(String(e));
+    else await modal({ title: t("error"), body: String(e), cancel: null });
+    return null;
+  }
+}
+
+function showWatermarkPreview() {
+  const img = $("#wm-preview"), file = state.info && state.info.watermark_file;
+  if (!img) return;
+  img.classList.toggle("hidden", !file);
+  $("#wm-none").classList.toggle("hidden", !!file);
+  if (file) img.src = `${fileUrl(file)}?t=${Date.now()}`;
+}
+
+/** Transition and music before a montage; the choice is saved for the next one and the best-of. */
+async function montageDialog(n) {
+  const c = state.cfg;
+  let chosen = c.montage_music || "";
+  const box = document.createElement("div");
+  box.className = "fx-form montage-form";
+  box.innerHTML = `<p class="muted">${esc(t("montage_clips", { n }))}</p>
+    <div class="form-row"><span>${esc(t("s_transition"))}</span>${transitionSelect("mt-transition")}</div>
+    <div class="form-row"><span>${esc(t("s_music"))}</span>${musicPicker("mt")}</div>
+    <div class="form-row"><span>${esc(t("s_music_vol"))}</span><input type="range" id="mt-mvol" min="0" max="100" step="5"><b class="range-v"></b></div>
+    <div class="form-row"><span>${esc(t("s_game_vol"))}</span><input type="range" id="mt-gvol" min="0" max="100" step="5"><b class="range-v"></b></div>
+    <div class="form-error hidden" id="mt-error"></div>
+    <div class="hint">${esc(t("h_music"))}</div>`;
+  const shown = modal({ title: t("montage_title"), body: box, ok: t("montage_ok") });
+  const showError = (text) => { const el = $("#mt-error"); el.textContent = text; el.classList.toggle("hidden", !text); };
+  $("#mt-transition").value = c.montage_transition || "fade";
+  const mv = $("#mt-mvol"), gv = $("#mt-gvol");
+  mv.value = Math.round((c.montage_music_volume ?? 0.5) * 100);
+  gv.value = Math.round((c.montage_game_volume ?? 0.8) * 100);
+  const upd = () => {
+    for (const el of [mv, gv]) { paintRange(el); el.nextElementSibling.textContent = `${el.value} %`; }
+    mv.disabled = gv.disabled = !chosen;
+  };
+  mv.oninput = gv.oninput = upd;
+  wireMusic("mt", () => chosen, (v) => { chosen = v; upd(); }, showError);
+  upd();
+  if (!(await shown)) return false;
+  try {
+    state.cfg = await run("save_montage_options", {
+      transition: $("#mt-transition").value, music: chosen, musicVolume: mv.value / 100, gameVolume: gv.value / 100 });
+  } catch { return false; }
+  if ($("#apply").disabled) fillSettings(); // the settings show the new choice, unless they have unsaved edits
+  return true;
+}
+
+// --- markers and loud moments on the timeline
+const hl = { list: [], path: null };
+function drawMarks() {
+  const box = $("#tl-marks");
+  if (!tl.dur || state.view !== "player") return box.replaceChildren();
+  const c = findClip(state.current || "");
+  const marks = (c.markers || []).filter((m) => m <= tl.dur + 0.05);
+  box.replaceChildren(
+    ...hl.list.map((m, i) => {
+      const d = document.createElement("div");
+      d.className = "hl";
+      Object.assign(d.style, { left: `${(100 * m.start) / tl.dur}%`, width: `${(100 * (m.end - m.start)) / tl.dur}%` });
+      d.title = t("hl_item", { a: fmtTime(m.start), b: fmtTime(m.end), db: Math.round(m.score) });
+      return d; // only shows the range: clicks go through to the timeline
+    }),
+    ...marks.map((m) => {
+      const d = document.createElement("div");
+      d.className = "mk";
+      d.style.left = `${(100 * Math.min(m, tl.dur)) / tl.dur}%`;
+      d.title = t("marker_tip", { t: fmtTime(m) });
+      d.onpointerdown = (e) => { e.stopPropagation(); video.currentTime = m; };
+      return d;
+    }));
+}
+function pickHighlight(i) {
+  const m = hl.list[i];
+  if (!m) return;
+  setRange(m.start, m.end);
+  video.currentTime = m.start;
+  video.play().catch(() => {});
+  toast(t("hl_pick_hint"));
+}
+/** Next (dir 1) or previous (dir -1) marker or loud moment. */
+function jumpMarker(dir) {
+  const c = findClip(state.current || "");
+  const list = [...(c.markers || []), ...hl.list.map((m) => m.start)].sort((a, b) => a - b);
+  const now = video.currentTime;
+  const next = dir > 0 ? list.find((m) => m > now + 0.3) : [...list].reverse().find((m) => m < now - 0.3);
+  if (next != null) video.currentTime = next;
+}
+function highlightMenu() {
+  const r = $("#hl-btn").getBoundingClientRect();
+  popMenu(r.left, r.bottom + 4, hl.list.map((m, i) => [String(i), "&#xE945;",
+    t("hl_item", { a: fmtTime(m.start), b: fmtTime(m.end), db: Math.round(m.score) })]), (a) => pickHighlight(+a));
+}
+$("#hl-btn").onclick = async (ev) => {
+  const path = state.current;
+  if (!path) return;
+  // Already searched in this clip: just show the list again.
+  if (hl.path === path && hl.list.length) { ev.stopPropagation(); return highlightMenu(); }
+  const btn = $("#hl-btn");
+  btn.disabled = true;
+  toast(t("hl_busy"), true);
+  let list = null;
+  try { list = await run("find_highlights", { path }); } catch {}
+  btn.disabled = false;
+  if (list === null || state.current !== path) return $("#toast").classList.add("hidden");
+  hl.list = list;
+  hl.path = path;
+  drawMarks();
+  if (!list.length) return toast(t("hl_none"));
+  toast(t(list.length === 1 ? "hl_found_one" : "hl_found", { n: list.length }));
+  highlightMenu();
+};
+
+// --- editor: own levels for game and voice, automatic subtitles
+$("#fx-audio").onclick = async () => {
+  if (fx.tracks < 3) return;
+  const cur = fx.audio || { game: 1, mic: 1 };
+  const box = document.createElement("div");
+  box.className = "fx-form mix-form";
+  box.innerHTML = `<div class="form-row"><span>${esc(t("mix_game"))}</span><input type="range" min="0" max="200" step="5" class="mix-game"><b class="range-v"></b></div>
+    <div class="form-row"><span>${esc(t("mix_mic"))}</span><input type="range" min="0" max="200" step="5" class="mix-mic"><b class="range-v"></b></div>
+    <div class="hint">${esc(t("mix_hint"))}</div>`;
+  const g = box.querySelector(".mix-game"), m = box.querySelector(".mix-mic");
+  g.value = Math.round(cur.game * 100);
+  m.value = Math.round(cur.mic * 100);
+  const upd = () => { for (const el of [g, m]) { paintRange(el); el.nextElementSibling.textContent = `${el.value} %`; } };
+  g.oninput = m.oninput = upd;
+  upd();
+  if (!(await modal({ title: t("mix_title"), body: box, ok: t("ok") }))) return;
+  const v = { game: g.value / 100, mic: m.value / 100 };
+  fx.audio = v.game === 1 && v.mic === 1 ? null : v;
+  drawFx();
+};
+
+/** Spoken language for the subtitles: the app's language first, or let the recogniser decide. */
+$("#fx-autosub").onclick = (ev) => {
+  ev.stopPropagation();
+  const r = ev.currentTarget.getBoundingClientRect();
+  const langs = state.lang === "en" ? ["en", "de"] : ["de", "en"];
+  popMenu(r.left, r.bottom + 4, [...langs.map((l) => [l, "&#xE775;", t("as_lang_" + l)]), ["auto", "&#xE774;", t("as_lang_auto")]],
+    (lang) => autoSubtitles(lang));
+};
+async function autoSubtitles(lang) {
+  const path = state.current;
+  if (!path) return;
+  const btn = $("#fx-autosub");
+  if (!(await invoke("subtitle_model_ready"))) {
+    if (!(await modal({ title: t("as_model_title"), body: t("as_model_body"), ok: t("as_model_ok") }))) return;
+    btn.disabled = true;
+    toast(t("as_loading", { p: 0 }), true);
+    const stop = await T.event.listen("model-progress", (e) => toast(t("as_loading", { p: e.payload }), true));
+    let ok = true;
+    try { await run("download_subtitle_model"); } catch { ok = false; }
+    stop();
+    btn.disabled = false;
+    if (!ok) return $("#toast").classList.add("hidden");
+  }
+  btn.disabled = true;
+  toast(t("as_working"), true);
+  let srt = null;
+  try { srt = await run("auto_subtitles", { path, lang }); } catch {}
+  btn.disabled = false;
+  if (srt === null || state.current !== path) return $("#toast").classList.add("hidden");
+  const subs = parseSrt(srt).filter((s) => s.start < tl.dur).map((s) => ({ ...s, end: Math.min(s.end, tl.dur) }));
+  if (!subs.length) return toast(t("as_none"));
+  fx.list.push(...subs);
+  drawFx();
+  toast(t(subs.length === 1 ? "as_done_one" : "as_done", { n: subs.length }));
+}
+
+// --- statistics
+/** Round up to 1, 2 or 5 times a power of ten (axis top). */
+function niceMax(v) {
+  const p = Math.pow(10, Math.floor(Math.log10(Math.max(1, v))));
+  return [1, 2, 5, 10].map((k) => k * p).find((x) => x >= v);
+}
+function killChips(k) {
+  return [["Ace", k.ace], ["4K", k.k4], ["3K", k.k3], ["Knife", k.knife]].filter(([, n]) => n)
+    .map(([l, n]) => `<span class="tag">${l} ${fmtInt(n)}</span>`).join("");
+}
+async function loadStats() {
+  const body = $("#stats-body");
+  let s;
+  try { s = await invoke("get_stats"); } catch (e) { body.textContent = String(e); return; }
+  if (state.view !== "stats") return;
+  $("#stats-sub").textContent = t("st_updated", { t: new Date().toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" }) });
+  if (!s.clips && !s.screenshots) {
+    body.innerHTML = `<div class="stats-empty"><div class="empty-icon"><i>&#xE9D2;</i></div><p>${esc(t("st_empty"))}</p></div>`;
+    return;
+  }
+  const tile = (label, value, sub, cls = "") =>
+    `<div class="tile ${cls}"><div class="tile-label">${esc(label)}</div><div class="tile-value">${value}</div><div class="tile-sub">${esc(sub)}</div></div>`;
+  const delta = s.this_week - s.last_week;
+  const tiles = `<div class="tiles">${
+    tile(t("st_clips"), fmtInt(s.clips), t("st_minutes", { m: fmtInt(Math.round(s.minutes)) }))}${
+    tile(t("st_week"), fmtInt(s.this_week), delta > 0 ? t("st_delta_up", { n: delta }) : delta < 0 ? t("st_delta_down", { n: -delta }) : t("st_delta_same"), delta > 0 ? "up" : "")}${
+    tile(t("st_kills"), fmtInt(s.kills.ace + s.kills.k4), t("st_kills_sub", { k3: fmtInt(s.kills.k3), kn: fmtInt(s.kills.knife) }))}${
+    tile(t("st_storage"), esc(fmtSize(s.size)), t("st_storage_sub", { s: fmtInt(s.screenshots), f: fmtInt(s.favorites) }))}</div>`;
+  const top = niceMax(Math.max(1, ...s.weeks.map((w) => w.clips)));
+  const grid = [top, top / 2, 0].map((v) => `<div class="grid-line"><span>${fmtInt(v)}</span></div>`).join("");
+  const bars = s.weeks.map((w, i) => {
+    const now = i === s.weeks.length - 1;
+    const label = t("st_bar", { w: w.week, n: w.clips });
+    return `<div class="bar-col${now ? " now" : ""}" aria-label="${esc(label)}"><div class="bar-tip">${esc(label)}</div>` +
+      `<div class="bar-area"><div class="bar" style="height:${(100 * w.clips) / top}%">${now && w.clips ? `<b>${fmtInt(w.clips)}</b>` : ""}</div></div>` +
+      `<div class="bar-x">${esc(t("st_week_label", { w: w.week }))}</div></div>`;
+  }).join("");
+  const chart = `<section class="card chart-card"><div class="card-head"><h2>${esc(t("st_weeks"))}</h2><span class="muted">${esc(t("st_weeks_sub"))}</span></div>` +
+    `<div class="chart"><div class="grid-lines">${grid}</div><div class="bars">${bars}</div></div></section>`;
+  const b = s.best;
+  const clip = b && state.clips.find((c) => c.path === b.path);
+  const thumb = clip && clip.thumb ? `style="background-image:url('${fileUrl(clip.thumb)}')"` : "";
+  const best = `<section class="card best-card"><div class="card-head"><h2>${esc(t("st_best"))}</h2></div>${b
+    ? `<div class="best"><div class="best-thumb" ${thumb}></div><div class="best-title">${esc(b.title || t("other_game"))}</div>` +
+      `<div class="muted">${esc(niceDate(b.date))} · ${esc(t("st_score", { s: b.score }))}</div>` +
+      `<button class="primary" id="best-play"><i>&#xE768;</i><span>${esc(t("st_play"))}</span></button></div>`
+    : `<p class="muted best-none">${esc(t("st_best_none"))}</p>`}</section>`;
+  const gmax = Math.max(1, ...s.games.map((g) => g.clips));
+  const games = `<section class="card games-card"><div class="card-head"><h2>${esc(t("st_games"))}</h2></div>${s.games.slice(0, 10).map((g) =>
+    `<div class="g-row"><div class="g-name">${esc(gameName(g.game))}</div>` +
+    `<div class="g-bar"><span style="width:${(100 * g.clips) / gmax}%"></span></div>` +
+    `<div class="g-num">${esc(t(g.clips === 1 ? "st_n_clip" : "st_n_clips", { n: fmtInt(g.clips) }))}</div>` +
+    `<div class="g-kills">${killChips(g.kills)}</div><div class="g-size">${esc(fmtSize(g.size))}</div></div>`).join("")}</section>`;
+  body.innerHTML = `${tiles}<div class="stats-grid">${chart}${best}</div>${games}`;
+  if (b) $("#best-play").onclick = () => openClip(b.path);
 }
 
 // ------------------------------------------------------------------- init

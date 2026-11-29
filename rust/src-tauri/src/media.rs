@@ -46,12 +46,26 @@ pub fn encode_args(family: &str, encoder: &str, quality: u32) -> Vec<String> {
 }
 
 /// Cut [start, end] seconds out of src. Re-encodes so the cut is exact to the frame.
-pub fn export_trim(ffmpeg: &Path, src: &Path, dst: &Path, start: f64, end: f64, video_args: &[String])
-                   -> Result<(), String> {
-    let out = hidden_command(ffmpeg)
+/// All audio tracks are kept; `mark` adds the watermark.
+pub fn export_trim(ffmpeg: &Path, src: &Path, dst: &Path, start: f64, end: f64, video_args: &[String],
+                   mark: Option<&crate::watermark::Mark>) -> Result<(), String> {
+    let work = crate::watermark::Work::new("Trim")?;
+    let mut cmd = hidden_command(ffmpeg);
+    cmd.current_dir(&work.0)
         .args(["-hide_banner", "-loglevel", "error", "-y", "-ss", &format!("{start:.3}"), "-i"])
         .arg(src)
-        .args(["-t", &format!("{:.3}", (end - start).max(0.1)), "-map", "0:v:0", "-map", "0:a?"])
+        .args(["-t", &format!("{:.3}", (end - start).max(0.1))]);
+    match mark {
+        Some(m) => {
+            let p = crate::exports::probe(ffmpeg, src)?;
+            let graph = crate::watermark::complex(Some(m), &work.0, "", p.width, p.height)?;
+            cmd.args(["-filter_complex", &graph, "-map", "[vout]", "-map", "0:a?"]);
+        }
+        None => {
+            cmd.args(["-map", "0:v:0", "-map", "0:a?"]);
+        }
+    }
+    let out = cmd
         .args(video_args)
         .args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
         .arg(dst)

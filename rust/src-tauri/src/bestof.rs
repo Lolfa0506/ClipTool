@@ -48,7 +48,7 @@ fn label_score(label: &str) -> u32 {
 }
 
 /// Exports, trims and edits made from a clip (they repeat the original).
-fn is_derived(stem: &str) -> bool {
+pub fn is_derived(stem: &str) -> bool {
     let re = regex::Regex::new(r"(?i)_(discord|hochformat|vertical|schnitt|trim|bearbeitet|edit|gif)\d*$").unwrap();
     re.is_match(stem)
 }

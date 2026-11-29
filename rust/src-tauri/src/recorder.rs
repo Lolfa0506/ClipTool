@@ -69,6 +69,8 @@ pub struct Recorder {
     pub current_window: Mutex<Option<isize>>,
     /// Window whose capture failed (recorded as monitor instead; not retried).
     pub window_failed: Mutex<Option<isize>>,
+    /// Markers of this recording: (segment number, seconds into that segment).
+    markers: Mutex<Vec<(u64, f64)>>,
 }
 
 impl Recorder {
@@ -90,6 +92,7 @@ impl Recorder {
             window_override: Mutex::new(None),
             current_window: Mutex::new(None),
             window_failed: Mutex::new(None),
+            markers: Mutex::new(Vec::new()),
         })
     }
 
@@ -256,6 +259,8 @@ impl Recorder {
         *self.encoder_name.lock().unwrap() = enc.clone();
         let cfg = self.cfg();
         let buf = config::buffer_dir();
+        // Segment numbers start again with the new recording: old markers no longer fit.
+        self.markers.lock().unwrap().clear();
         let _ = std::fs::remove_dir_all(&buf);
         std::fs::create_dir_all(&buf).map_err(|e| e.to_string())?;
 
@@ -448,6 +453,27 @@ impl Recorder {
         (Self::segments().len().saturating_sub(1) as u32) * SEGMENT_S
     }
 
+    // ------------------------------------------------------------- markers
+    /// Mark this moment. The next clip that covers it shows the marker in its player.
+    pub fn add_marker(&self) -> Result<(), String> {
+        if !self.running() {
+            return Err(t("no_clip").into());
+        }
+        let (num, path) = Self::segments().pop().ok_or_else(|| t("buffer_empty").to_string())?;
+        // The segment file is created when its 2 seconds begin.
+        let into = path.metadata().and_then(|m| m.created()).ok()
+            .and_then(|c| std::time::SystemTime::now().duration_since(c).ok())
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0)
+            .clamp(0.0, SEGMENT_S as f64);
+        let mut m = self.markers.lock().unwrap();
+        let oldest = Self::segments().first().map(|s| s.0).unwrap_or(0);
+        m.retain(|x| x.0 >= oldest);
+        m.push((num, into));
+        log::info!("marker at segment {num} + {into:.2} s");
+        Ok(())
+    }
+
     // ---------------------------------------------------------------- clip
     /// Save the last `clip_seconds` before this call as MP4. Blocks ~0-2 s.
     /// `seconds`: clip length (default: clip_seconds); `label`: appended to the file name (e.g. "Ace").
@@ -504,6 +530,12 @@ impl Recorder {
                     .map_err(|e| e.to_string())?;
                 if r.status.success() && out.exists() {
                     log::info!("clip saved: {} ({} segments)", out.display(), chosen.len());
+                    if let (Some(first), Some(last)) = (nums.first(), nums.last()) {
+                        let times = marker_times(&self.markers.lock().unwrap(), *first, *last);
+                        if !times.is_empty() {
+                            crate::library::set_markers(&crate::library::key(&out_dir, &out), times);
+                        }
+                    }
                     return Ok(out);
                 }
                 last_err = String::from_utf8_lossy(&r.stderr).chars().rev().take(300).collect::<String>()
@@ -579,5 +611,84 @@ impl Recorder {
             .map(|o| o.status.success())
             .unwrap_or(false);
         if ok { Ok(()) } else { Err(tf("monitor_missing", &[("n", &monitor.to_string())])) }
+    }
+}
+
+/// Clip times of the markers that fall into segments first..=last (the segments of a clip).
+pub fn marker_times(markers: &[(u64, f64)], first: u64, last: u64) -> Vec<f64> {
+    let mut v: Vec<f64> = markers
+        .iter()
+        .filter(|(seg, _)| *seg >= first && *seg <= last)
+        .map(|(seg, into)| ((seg - first) as f64 * SEGMENT_S as f64 + into).round_to(2))
+        .collect();
+    v.sort_by(|a, b| a.total_cmp(b));
+    v.dedup_by(|b, a| *b - *a < 0.3);
+    v
+}
+
+trait Round2 {
+    fn round_to(self, digits: i32) -> f64;
+}
+impl Round2 for f64 {
+    fn round_to(self, digits: i32) -> f64 {
+        let f = 10f64.powi(digits);
+        (self * f).round() / f
+    }
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+
+    #[test]
+    fn markers_in_clip() {
+        let m = [(3, 0.5), (10, 1.25), (12, 0.0), (12, 0.1), (20, 1.0)];
+        // Clip of segments 10..=15: starts at segment 10.
+        assert_eq!(marker_times(&m, 10, 15), vec![1.25, 4.0]);
+        assert_eq!(marker_times(&m, 0, 3), vec![6.5]);
+        assert!(marker_times(&m, 21, 30).is_empty());
+    }
+
+    /// Marker -> saved clip -> marker time in the library, with real buffer segments (no screen
+    /// capture: the segments are made from a test picture). Skipped if ffmpeg is not installed.
+    #[test]
+    fn marker_lands_in_saved_clip() {
+        let Ok(ff) = find_ffmpeg("") else { return };
+        let root = std::env::temp_dir().join(format!("cliptool-marker-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let saved = (std::env::var_os("LOCALAPPDATA"), std::env::var_os("APPDATA"));
+        std::env::set_var("LOCALAPPDATA", root.join("local"));
+        std::env::set_var("APPDATA", root.join("roaming"));
+        let buf = config::buffer_dir();
+        std::fs::create_dir_all(&buf).unwrap();
+        // 12 s of video in 2 s segments, the way the recorder writes them.
+        let ok = hidden_command(&ff)
+            .current_dir(&buf)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=12", "-c:v", "libx264", "-preset",
+                   "ultrafast", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0", "-f", "segment", "-segment_time", "2",
+                   "-segment_format", "mpegts", "-reset_timestamps", "0", "seg_%06d.ts"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let clips = root.join("clips");
+        let cfg = Config { output_dir: clips.to_string_lossy().into_owned(), clip_seconds: 6, ..Config::default() };
+        let rec = Recorder::new(Arc::new(Mutex::new(cfg)), Arc::new(|_: &str, _: &str| {}));
+        rec.running.store(true, Ordering::SeqCst);
+        rec.add_marker().unwrap();
+        rec.running.store(false, Ordering::SeqCst);
+        assert!(rec.add_marker().is_err(), "no marker without a recording");
+        let out = rec.save_clip(None, Some("Test")).unwrap();
+        let marks = crate::library::markers(&crate::library::key(&clips, &out));
+        // The marker sits in the newest segment, the last of the clip's three: 4 to 6 s in.
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        assert!(marks[0] >= 4.0 && marks[0] <= 6.0, "{marks:?}");
+        let _ = std::fs::remove_dir_all(&root);
+        for (k, v) in [("LOCALAPPDATA", saved.0), ("APPDATA", saved.1)] {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
     }
 }

@@ -101,6 +101,24 @@ pub struct Config {
     pub cleanup_max_gb: u32,
     /// Every Monday a montage of the best clips of the past week ("Best-of").
     pub bestof_weekly: bool,
+    // markers, watermark, montage style
+    /// Hotkey that marks the current moment; the player of the saved clip shows the markers.
+    pub hotkey_marker: String,
+    /// Watermark on exports (the recorded clips stay untouched).
+    pub watermark: bool,
+    pub watermark_text: String,
+    /// Use the picture (watermark.png in the app folder) instead of the text.
+    pub watermark_image: bool,
+    /// Corner: "tl", "tr", "bl" or "br".
+    pub watermark_pos: String,
+    /// Montages and best-of: "fade", "fadewhite", "zoomin", "slideleft", "circleopen", "mix" or "cut".
+    pub montage_transition: String,
+    /// Background music: file name in the music folder next to config.json ("" = none).
+    pub montage_music: String,
+    /// Music level, 0..1 (0.5 = about as loud as typical game sound).
+    pub montage_music_volume: f32,
+    /// Game sound while the music plays, 0..1.
+    pub montage_game_volume: f32,
 }
 
 impl Default for Config {
@@ -148,7 +166,35 @@ impl Default for Config {
             cleanup_days: 0,
             cleanup_max_gb: 0,
             bestof_weekly: true,
+            hotkey_marker: "alt+f5".into(),
+            watermark: false,
+            watermark_text: String::new(),
+            watermark_image: false,
+            watermark_pos: "br".into(),
+            montage_transition: "fade".into(),
+            montage_music: String::new(),
+            montage_music_volume: 0.5,
+            montage_game_volume: 0.8,
         }
+    }
+}
+
+pub fn music_dir() -> PathBuf {
+    app_dir().join("music")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_hotkey_gives_way() {
+        let mut c = Config { hotkey_screenshot: "Alt+F5".into(), ..Config::default() };
+        c.fix_hotkeys();
+        assert_eq!(c.hotkey_marker, "");
+        let mut c = Config::default();
+        c.fix_hotkeys();
+        assert_eq!(c.hotkey_marker, "alt+f5");
     }
 }
 
@@ -164,8 +210,21 @@ impl Config {
     pub fn load() -> Self {
         std::fs::read_to_string(config_file())
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| serde_json::from_str::<Config>(&s).ok())
+            .map(|mut c| {
+                c.fix_hotkeys();
+                c
+            })
             .unwrap_or_default()
+    }
+
+    /// The marker hotkey came later with a default (Alt+F5): if the user already uses that
+    /// combination for something else, the marker gets none.
+    pub fn fix_hotkeys(&mut self) {
+        let m = self.hotkey_marker.trim().to_lowercase();
+        if !m.is_empty() && [&self.hotkey, &self.hotkey_long, &self.hotkey_screenshot].iter().any(|k| k.trim().to_lowercase() == m) {
+            self.hotkey_marker.clear();
+        }
     }
 
     pub fn save(&self) -> std::io::Result<()> {

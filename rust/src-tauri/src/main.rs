@@ -9,6 +9,7 @@ mod edits;
 mod events;
 mod exports;
 mod games;
+mod highlights;
 mod hotkey;
 mod i18n;
 mod library;
@@ -17,9 +18,12 @@ mod overlay;
 mod phone;
 mod recorder;
 mod share;
+mod stats;
+mod subtitles;
 mod updater;
 mod util;
 mod valorant;
+mod watermark;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,6 +94,11 @@ struct AppInfo {
     hotkey_screenshot: String,
     clip_seconds_long: u32,
     cs2: String,
+    hotkey_marker: String,
+    /// The watermark picture, if one was chosen (for the preview in the settings).
+    watermark_file: Option<String>,
+    /// Installed from the Microsoft Store: Windows updates it, autostart is a Windows setting.
+    packaged: bool,
 }
 
 #[derive(Serialize)]
@@ -106,6 +115,8 @@ struct ClipInfo {
     kind: String,
     favorite: bool,
     tags: Vec<String>,
+    /// Seconds into the clip marked with the marker hotkey.
+    markers: Vec<f64>,
 }
 
 #[derive(Serialize)]
@@ -356,7 +367,8 @@ fn update_watch(app: AppHandle) {
             && st.game.lock().unwrap().is_none() {
             weekly_bestof(&app);
         }
-        if cfg.update_check && last_check.map_or(true, |c| c.elapsed() >= std::time::Duration::from_secs(6 * 3600)) {
+        if cfg.update_check && !util::is_packaged()
+            && last_check.map_or(true, |c| c.elapsed() >= std::time::Duration::from_secs(6 * 3600)) {
             last_check = Some(std::time::Instant::now());
             let _ = check_and_store(&app);
         }
@@ -370,6 +382,9 @@ fn update_watch(app: AppHandle) {
 
 #[tauri::command]
 async fn check_update(app: AppHandle) -> Result<Option<String>, String> {
+    if util::is_packaged() {
+        return Ok(None); // the Microsoft Store updates this version
+    }
     tauri::async_runtime::spawn_blocking(move || check_and_store(&app))
         .await
         .map_err(|e| e.to_string())?
@@ -385,12 +400,13 @@ fn register_hotkey(app: &AppHandle) {
     let st = state(app);
     st.hotkeys.lock().unwrap().clear(); // unregister the old ones first
     let cfg = st.cfg.lock().unwrap().clone();
-    let (a, b, c) = (app.clone(), app.clone(), app.clone());
+    let (a, b, c, d) = (app.clone(), app.clone(), app.clone(), app.clone());
     let long = cfg.clip_seconds_long;
     let list: Vec<(String, Box<dyn Fn() + Send + Sync>)> = vec![
         (cfg.hotkey.clone(), Box::new(move || save_clip_flow(a.clone(), None, None))),
         (cfg.hotkey_long.clone(), Box::new(move || save_clip_flow(b.clone(), Some(long), None))),
         (cfg.hotkey_screenshot.clone(), Box::new(move || screenshot_flow(c.clone()))),
+        (cfg.hotkey_marker.clone(), Box::new(move || marker_flow(d.clone()))),
     ];
     let mut errors = Vec::new();
     for (combo, callback) in list {
@@ -442,6 +458,47 @@ fn screenshot_flow(app: AppHandle) {
     });
 }
 
+/// Mark the moment for the next clip (marker hotkey).
+fn marker_flow(app: AppHandle) {
+    std::thread::spawn(move || {
+        let st = state(&app);
+        let cfg = st.cfg.lock().unwrap().clone();
+        let res = st.recorder.add_marker();
+        if cfg.sound_feedback {
+            util::beep(res.is_ok());
+        }
+        match res {
+            Ok(()) => {
+                if cfg.overlay {
+                    overlay::show(&app, t("marker_set"), game_window(&app));
+                }
+                let _ = app.emit("toast", t("marker_set").to_string());
+            }
+            Err(e) => notify(&app, t("marker_title"), &e),
+        }
+    });
+}
+
+/// Watermark for an export of `src`, if the settings ask for one and `src` does not carry it
+/// already (an export of an export would get it twice).
+fn mark_for(app: &AppHandle, src: &Path) -> Option<watermark::Mark> {
+    if is_marked(app, src) {
+        return None;
+    }
+    watermark::Mark::from_config(&state(app).cfg.lock().unwrap())
+}
+
+fn is_marked(app: &AppHandle, p: &Path) -> bool {
+    library::is_marked(&library::key(&clip_root(app), p))
+}
+
+/// Remember that `dst` carries the watermark: it got one now (`applied`), or `src` had one.
+fn note_mark(app: &AppHandle, src: &Path, dst: &Path, applied: bool) {
+    if applied || is_marked(app, src) {
+        library::set_marked(&library::key(&clip_root(app), dst));
+    }
+}
+
 /// Encoder settings for re-encoded exports (vertical, montage, trim).
 fn quality_args(app: &AppHandle) -> Result<Vec<String>, String> {
     let st = state(app);
@@ -460,7 +517,9 @@ fn discord_sized(app: &AppHandle, src: &Path, start: f64, end: f64) -> Result<(P
     let ffmpeg = st.recorder.ensure_ffmpeg()?;
     let (fam, _) = st.recorder.pick_encoder()?;
     let full = start <= 0.05 && media::probe_duration(&ffmpeg, src).map(|d| end >= d - 0.05).unwrap_or(true);
-    if full && src.metadata().map(|m| m.len() <= share::DISCORD_LIMIT).unwrap_or(false) {
+    let mark = mark_for(app, src);
+    // Small enough already: sent as it is, unless the watermark has to go on.
+    if full && mark.is_none() && src.metadata().map(|m| m.len() <= share::DISCORD_LIMIT).unwrap_or(false) {
         return Ok((src.to_path_buf(), false));
     }
     let dir = std::env::temp_dir().join("ClipTool-Export");
@@ -468,11 +527,11 @@ fn discord_sized(app: &AppHandle, src: &Path, start: f64, end: f64) -> Result<(P
     let mut input = src.to_path_buf();
     if !full {
         let cut = dir.join("cut.mp4");
-        media::export_trim(&ffmpeg, src, &cut, start, end, &quality_args(app)?)?;
+        media::export_trim(&ffmpeg, src, &cut, start, end, &quality_args(app)?, None)?;
         input = cut;
     }
     let out = dir.join(src.file_name().unwrap_or_default());
-    exports::discord(&ffmpeg, &fam, &input, &out, share::DISCORD_LIMIT)?;
+    exports::discord(&ffmpeg, &fam, &input, &out, share::DISCORD_LIMIT, mark.as_ref())?;
     if !full {
         let _ = std::fs::remove_file(&input);
     }
@@ -486,6 +545,7 @@ async fn export_clip(app: AppHandle, path: String, kind: String, start: f64, end
         let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
         let dst = match kind.as_str() {
             "discord" => {
+                let applied = mark_for(&app, &src).is_some();
                 let (tmp, is_copy) = discord_sized(&app, &src, start, end)?;
                 let dst = exports::sibling(&src, "discord", "mp4");
                 if is_copy {
@@ -495,16 +555,21 @@ async fn export_clip(app: AppHandle, path: String, kind: String, start: f64, end
                 } else {
                     std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
                 }
+                note_mark(&app, &src, &dst, applied && is_copy);
                 dst
             }
             "vertical" => {
                 let dst = exports::sibling(&src, t("vertical_suffix"), "mp4");
-                exports::vertical(&ffmpeg, &quality_args(&app)?, &src, &dst, start, end, x)?;
+                let mark = mark_for(&app, &src);
+                exports::vertical(&ffmpeg, &quality_args(&app)?, &src, &dst, start, end, x, mark.as_ref())?;
+                note_mark(&app, &src, &dst, mark.is_some());
                 dst
             }
             "gif" => {
                 let dst = exports::sibling(&src, "gif", "gif");
-                exports::gif(&ffmpeg, &src, &dst, start, end)?;
+                let mark = mark_for(&app, &src);
+                exports::gif(&ffmpeg, &src, &dst, start, end, mark.as_ref())?;
+                note_mark(&app, &src, &dst, mark.is_some());
                 dst
             }
             other => return Err(format!("unknown export {other}")),
@@ -523,7 +588,13 @@ async fn make_montage(app: AppHandle, paths: Vec<String>) -> Result<String, Stri
         let clips: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
         let dst = clip_root(&app).join(format!("Montage_{stamp}.mp4"));
-        exports::montage(&ffmpeg, &quality_args(&app)?, &clips, &dst)?;
+        let cfg = state(&app).cfg.lock().unwrap().clone();
+        let mark = watermark::Mark::from_config(&cfg);
+        let marked: Vec<bool> = clips.iter().map(|c| is_marked(&app, c)).collect();
+        exports::montage(&ffmpeg, &quality_args(&app)?, &clips, &dst, &montage_opts(&cfg, mark.as_ref(), marked.clone()))?;
+        if mark.is_some() || marked.iter().all(|m| *m) {
+            library::set_marked(&library::key(&clip_root(&app), &dst));
+        }
         log::info!("montage of {} clips: {}", clips.len(), dst.display());
         Ok(dst.to_string_lossy().into_owned())
     })
@@ -559,14 +630,34 @@ async fn share_discord(app: AppHandle, path: String, start: f64, end: f64) -> Re
     .map_err(|e| e.to_string())?
 }
 
-/// Slow motion, zoom and texts, saved as a new clip next to the original.
+/// Transition, music and watermark of montages and best-ofs, from the settings.
+/// `marked`: which clips already carry the watermark.
+fn montage_opts<'a>(cfg: &'a Config, mark: Option<&'a watermark::Mark>, marked: Vec<bool>) -> exports::MontageOpts<'a> {
+    let name = &cfg.montage_music;
+    let music = (!name.is_empty() && util::safe_filename(name) == *name)
+        .then(|| config::music_dir().join(name))
+        .filter(|p| p.is_file());
+    exports::MontageOpts {
+        transition: &cfg.montage_transition,
+        music,
+        music_volume: cfg.montage_music_volume as f64,
+        game_volume: cfg.montage_game_volume as f64,
+        mark,
+        marked,
+    }
+}
+
+/// Slow motion, zoom and texts (and own levels for game and microphone), saved as a new clip
+/// next to the original.
 #[tauri::command]
-async fn render_edit(app: AppHandle, path: String, effects: Vec<edits::Effect>) -> Result<String, String> {
+async fn render_edit(app: AppHandle, path: String, effects: Vec<edits::Effect>, mix: Option<edits::AudioMix>) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let src = PathBuf::from(&path);
         let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
         let dst = exports::sibling(&src, t("edit_suffix"), "mp4");
-        edits::render(&ffmpeg, &quality_args(&app)?, &src, &dst, &effects)?;
+        let mark = mark_for(&app, &src);
+        edits::render(&ffmpeg, &quality_args(&app)?, &src, &dst, &effects, mix, mark.as_ref())?;
+        note_mark(&app, &src, &dst, mark.is_some());
         log::info!("edit with {} effects: {}", effects.len(), dst.display());
         Ok(dst.to_string_lossy().into_owned())
     })
@@ -607,7 +698,14 @@ fn bestof_flow(app: &AppHandle, from: i64, to: i64, label: &str) -> Result<Optio
         let Some(list) = bestof::pick(bestof_candidates(app, from, to)?) else { return Ok(None) };
         let ffmpeg = st.recorder.ensure_ffmpeg()?;
         let dst = clip_root(app).join(bestof::file_name(label));
-        exports::montage(&ffmpeg, &quality_args(app)?, &bestof::paths(&list), &dst)?;
+        let cfg = st.cfg.lock().unwrap().clone();
+        let mark = watermark::Mark::from_config(&cfg);
+        let clips = bestof::paths(&list);
+        let marked: Vec<bool> = clips.iter().map(|c| is_marked(app, c)).collect();
+        exports::montage(&ffmpeg, &quality_args(app)?, &clips, &dst, &montage_opts(&cfg, mark.as_ref(), marked.clone()))?;
+        if mark.is_some() || marked.iter().all(|m| *m) {
+            library::set_marked(&library::key(&clip_root(app), &dst));
+        }
         log::info!("best-of with {} clips: {}", list.len(), dst.display());
         Ok(Some((dst, list.len())))
     })();
@@ -694,11 +792,13 @@ async fn upload_prepare(app: AppHandle, path: String, target: String, start: f64
         let full = start <= 0.05 && end >= dur - 0.05;
         let (file, url) = match target.as_str() {
             "youtube" => {
-                let file = if full {
+                let mark = mark_for(&app, &src);
+                let file = if full && mark.is_none() {
                     src.clone()
                 } else {
                     let dst = exports::sibling(&src, t("trim_suffix"), "mp4");
-                    media::export_trim(&ffmpeg, &src, &dst, start, end, &quality_args(&app)?)?;
+                    media::export_trim(&ffmpeg, &src, &dst, start, end, &quality_args(&app)?, mark.as_ref())?;
+                    note_mark(&app, &src, &dst, mark.is_some());
                     dst
                 };
                 (file, "https://www.youtube.com/upload")
@@ -710,7 +810,9 @@ async fn upload_prepare(app: AppHandle, path: String, target: String, start: f64
                 let (fam, _) = st.recorder.pick_encoder()?;
                 let q = st.cfg.lock().unwrap().quality.saturating_sub(2).max(14);
                 let dst = exports::sibling(&src, t("vertical_suffix"), "mp4");
-                exports::vertical(&ffmpeg, &media::encode_args(&fam, exports::h264(&fam), q), &src, &dst, start, end, x)?;
+                let mark = mark_for(&app, &src);
+                exports::vertical(&ffmpeg, &media::encode_args(&fam, exports::h264(&fam), q), &src, &dst, start, end, x, mark.as_ref())?;
+                note_mark(&app, &src, &dst, mark.is_some());
                 (dst, if target == "shorts" { "https://www.youtube.com/upload" } else { "https://www.tiktok.com/tiktokstudio/upload" })
             }
             other => return Err(format!("unknown upload target {other}")),
@@ -722,6 +824,237 @@ async fn upload_prepare(app: AppHandle, path: String, target: String, start: f64
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn add_marker(app: AppHandle) {
+    marker_flow(app);
+}
+
+/// Loud moments of a clip, suggested as clips of their own.
+#[tauri::command]
+async fn find_highlights(app: AppHandle, path: String) -> Result<Vec<highlights::Moment>, String> {
+    let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
+    tauri::async_runtime::spawn_blocking(move || highlights::find(&ffmpeg, Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Numbers for the statistics page.
+#[tauri::command]
+async fn get_stats(app: AppHandle) -> Result<stats::Stats, String> {
+    let root = clip_root(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        let entries: Vec<stats::Entry> = library::files(&root)
+            .into_iter()
+            .map(|(p, size, mtime)| {
+                let image = p.extension().map(|x| x.eq_ignore_ascii_case("png")).unwrap_or(false);
+                let (game, date, title) = describe(&p, mtime);
+                let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                let rest = title.strip_prefix(&format!("{game} · ")).unwrap_or("").to_string();
+                let favorite = library::is_favorite(&library::key(&root, &p));
+                let montage = game.eq_ignore_ascii_case("montage") || game.eq_ignore_ascii_case("best-of");
+                stats::Entry {
+                    path: p.to_string_lossy().into_owned(),
+                    duration: if image { None } else { cached_meta(&p).1 },
+                    score: if image { None } else { bestof::score(&game, &stem, &rest, favorite) },
+                    derived: montage || bestof::is_derived(&stem),
+                    kills: stats::kill_labels(&rest),
+                    title,
+                    game,
+                    date,
+                    size,
+                    image,
+                    favorite,
+                }
+            })
+            .collect();
+        Ok(stats::compute(&entries, chrono::Local::now()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Number of audio tracks of a clip (3 = recorded with separate tracks: mix, game, microphone).
+#[tauri::command]
+async fn audio_tracks(app: AppHandle, path: String) -> Result<u32, String> {
+    let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
+    tauri::async_runtime::spawn_blocking(move || exports::probe(&ffmpeg, Path::new(&path)).map(|p| p.audio_tracks))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn subtitle_model_ready() -> bool {
+    subtitles::model_ready()
+}
+
+/// Load the speech model once (progress as "model-progress" events, 0..100).
+#[tauri::command]
+async fn download_subtitle_model(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut last = u32::MAX;
+        subtitles::download_model(|done, total| {
+            let pct = (done * 100 / total.max(1)).min(100) as u32;
+            if pct != last {
+                last = pct;
+                let _ = app.emit("model-progress", pct);
+            }
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Subtitles (SRT text) of what is said in a clip. `lang`: spoken language, "de", "en" or "auto"
+/// (default: the app's language).
+#[tauri::command]
+async fn auto_subtitles(app: AppHandle, path: String, lang: Option<String>) -> Result<String, String> {
+    let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
+    let lang = match lang.as_deref() {
+        Some("de") => "de",
+        Some("en") => "en",
+        Some("auto") => "auto",
+        _ => i18n::current(),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let src = PathBuf::from(&path);
+        let tracks = exports::probe(&ffmpeg, &src)?.audio_tracks;
+        if tracks == 0 {
+            return Err(t("hl_no_audio").to_string());
+        }
+        // With separate tracks the microphone alone gives the cleanest result.
+        subtitles::transcribe(&ffmpeg, &src, if tracks >= 3 { 2 } else { 0 }, lang)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// "%C3%A4" -> "ä" (file names come URL-encoded in a header).
+fn percent_decode(s: &str) -> String {
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Bytes and file name of a file the page sends (raw body, name in the "x-name" header).
+fn upload(request: &tauri::ipc::Request, max: usize) -> Result<(Vec<u8>, String), String> {
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else { return Err("no file".into()) };
+    if data.len() > max {
+        return Err(t("file_too_big").into());
+    }
+    let name = request.headers().get("x-name").and_then(|v| v.to_str().ok()).map(percent_decode).unwrap_or_default();
+    Ok((data.clone(), util::safe_filename(&name)))
+}
+
+/// Background music for montages: the picked file is copied into the music folder. Returns its
+/// file name. Files the settings no longer use are removed at the next start (`cleanup_music`).
+#[tauri::command]
+async fn store_music(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let (data, name) = upload(&request, 200_000_000)?;
+    let ext = Path::new(&name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if name.is_empty() || !["mp3", "m4a", "aac", "wav", "ogg", "opus", "flac"].contains(&ext.as_str()) {
+        return Err(t("music_invalid").into());
+    }
+    let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = config::music_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let tmp = dir.join(format!(".upload.{ext}"));
+        std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
+        let ok = exports::probe(&ffmpeg, &tmp).map(|p| p.audio && p.duration >= 1.0).unwrap_or(false);
+        if !ok {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(t("music_invalid").to_string());
+        }
+        let dst = dir.join(&name);
+        let _ = std::fs::remove_file(&dst);
+        std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
+        log::info!("montage music: {name} ({} bytes)", data.len());
+        Ok(name)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Watermark picture: converted to PNG (at most 1024 px wide). Returns its path for the preview.
+#[tauri::command]
+async fn store_watermark(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let (data, name) = upload(&request, 20_000_000)?;
+    let ext = Path::new(&name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !["png", "jpg", "jpeg", "webp", "bmp"].contains(&ext.as_str()) {
+        return Err(t("image_invalid").into());
+    }
+    let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let dst = watermark::image_file();
+        let dir = dst.parent().map(Path::to_path_buf).unwrap_or_else(config::local_dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let tmp = dir.join(format!("watermark-upload.{ext}"));
+        let new = dir.join("watermark-new.png");
+        std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
+        let out = util::hidden_command(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&tmp)
+            .args(["-frames:v", "1", "-vf", "scale='min(1024,iw)':-2:flags=lanczos", "-pix_fmt", "rgba"])
+            .arg(&new)
+            .output();
+        let _ = std::fs::remove_file(&tmp);
+        // The picture before stays until the new one converted fine.
+        match out {
+            Ok(o) if o.status.success() && new.metadata().map(|m| m.len() > 0).unwrap_or(false) => {
+                std::fs::rename(&new, &dst).map_err(|e| e.to_string())?;
+                Ok(dst.to_string_lossy().into_owned())
+            }
+            _ => {
+                let _ = std::fs::remove_file(&new);
+                Err(t("image_invalid").to_string())
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Transition and music of montages (dialog before a montage). `music`: file name in the music
+/// folder, "" = no music (the stored file is removed).
+#[tauri::command]
+fn save_montage_options(app: AppHandle, transition: String, music: String, music_volume: f32, game_volume: f32)
+                        -> Result<Config, String> {
+    let st = state(&app);
+    let mut cfg = st.cfg.lock().unwrap();
+    cfg.montage_transition = if exports::TRANSITIONS.contains(&transition.as_str()) { transition } else { "fade".into() };
+    let safe = util::safe_filename(&music) == music;
+    cfg.montage_music = if safe && !music.is_empty() && config::music_dir().join(&music).is_file() { music } else { String::new() };
+    cfg.montage_music_volume = if music_volume.is_finite() { music_volume.clamp(0.0, 1.0) } else { 0.5 };
+    cfg.montage_game_volume = if game_volume.is_finite() { game_volume.clamp(0.0, 1.0) } else { 0.8 };
+    cfg.save().map_err(|e| e.to_string())?;
+    Ok(cfg.clone())
+}
+
+/// Remove music files other than `keep` (the one the settings use). Only at start: while the app
+/// runs, the settings page and the montage dialog may each hold a picked file that is not saved yet.
+fn cleanup_music(keep: &str) {
+    if let Ok(rd) = std::fs::read_dir(config::music_dir()) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy() != keep {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -821,6 +1154,9 @@ fn autostart_enabled() -> bool {
 }
 
 fn set_autostart(on: bool) -> std::io::Result<()> {
+    if util::is_packaged() {
+        return Ok(()); // Store version: Windows' autostart settings (startup task in the package)
+    }
     let key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey_with_flags(RUN_KEY, winreg::enums::KEY_SET_VALUE)?;
     if on {
@@ -895,6 +1231,9 @@ fn get_info(app: AppHandle) -> AppInfo {
         hotkey_screenshot: cfg.hotkey_screenshot,
         clip_seconds_long: cfg.clip_seconds_long,
         cs2,
+        hotkey_marker: cfg.hotkey_marker,
+        watermark_file: Some(watermark::image_file()).filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()),
+        packaged: util::is_packaged(),
     }
 }
 
@@ -924,7 +1263,7 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     let old = st.cfg.lock().unwrap().clone();
     let mut new = cfg;
     new.fix_buffer();
-    let keys: Vec<&String> = [&new.hotkey, &new.hotkey_long, &new.hotkey_screenshot].into_iter()
+    let keys: Vec<&String> = [&new.hotkey, &new.hotkey_long, &new.hotkey_screenshot, &new.hotkey_marker].into_iter()
         .filter(|k| !k.trim().is_empty()).collect();
     for k in &keys {
         hotkey::parse(k)?;
@@ -950,6 +1289,7 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
         *st.cs2_status.lock().unwrap() = events::install_cs2();
     }
     if new.hotkey != old.hotkey || new.hotkey_long != old.hotkey_long || new.hotkey_screenshot != old.hotkey_screenshot
+        || new.hotkey_marker != old.hotkey_marker
         || new.clip_seconds_long != old.clip_seconds_long || st.hotkey_error.lock().unwrap().is_some() {
         register_hotkey(&app);
     }
@@ -1010,6 +1350,7 @@ fn list_clips(app: AppHandle) -> Vec<ClipInfo> {
                 kind: if image { "image" } else { "video" }.into(),
                 favorite: library::is_favorite(&k),
                 tags: library::tags(&k),
+                markers: library::markers(&k),
             })
         })
         .collect();
@@ -1060,7 +1401,7 @@ fn clip_action(app: AppHandle, action: String, path: String) -> Result<(), Strin
             let _ = std::fs::create_dir_all(&d);
             util::shell_open(&d);
         }
-        "logs" => util::shell_open(&config::app_dir()),
+        "logs" => util::shell_open(&util::real_path(&config::app_dir())),
         other => return Err(format!("unbekannte Aktion {other}")),
     }
     Ok(())
@@ -1103,7 +1444,9 @@ async fn trim_clip(app: AppHandle, path: String, start: f64, end: f64) -> Result
             dst = src.with_file_name(format!("{stem}_{suffix}{i}.mp4"));
             i += 1;
         }
-        media::export_trim(&ffmpeg, &src, &dst, start, end, &media::encode_args(&fam, &enc, quality.saturating_sub(2).max(14)))?;
+        let mark = mark_for(&app, &src);
+        media::export_trim(&ffmpeg, &src, &dst, start, end, &media::encode_args(&fam, &enc, quality.saturating_sub(2).max(14)), mark.as_ref())?;
+        note_mark(&app, &src, &dst, mark.is_some());
         Ok(dst.to_string_lossy().into_owned())
     })
     .await
@@ -1276,6 +1619,7 @@ fn main() {
                 notify(&handle, "ClipTool", &tf("updated", &[("v", env!("CARGO_PKG_VERSION"))]));
             }
             let c = cfg.lock().unwrap().clone();
+            cleanup_music(&c.montage_music);
             allow_asset_dir(&handle, Path::new(&c.output_dir));
             allow_asset_dir(&handle, &config::thumb_dir());
             allow_asset_dir(&handle, &config::local_dir());
@@ -1305,7 +1649,8 @@ fn main() {
             save_clip, hotkey_capture, list_clips, clip_meta, clip_action, rename_clip, trim_clip,
             preview_monitor, quit_app, list_monitors, check_update, install_update, export_clip, make_montage,
             share_discord, set_favorite, set_tags, cleanup_now, take_screenshot, render_edit, make_bestof,
-            phone_share, phone_stop, upload_prepare
+            phone_share, phone_stop, upload_prepare, add_marker, find_highlights, get_stats, audio_tracks,
+            subtitle_model_ready, download_subtitle_model, auto_subtitles, store_music, store_watermark, save_montage_options
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClipTool");

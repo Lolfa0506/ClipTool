@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::exports::{probe, Probe};
+use crate::watermark::Mark;
 use crate::i18n::t;
 use crate::util::hidden_command;
 
@@ -37,6 +38,21 @@ impl Effect {
                 (*start, *end)
             }
         }
+    }
+}
+
+/// Own levels for game sound and microphone (clips with separate audio tracks: 1 = game, 2 = mic).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+pub struct AudioMix {
+    pub game: f64,
+    pub mic: f64,
+}
+
+impl AudioMix {
+    /// Levels from 0 to 2; None if nothing changes.
+    pub fn clean(self) -> Option<AudioMix> {
+        let m = AudioMix { game: num(self.game, 0.0, 2.0, 1.0), mic: num(self.mic, 0.0, 2.0, 1.0) };
+        ((m.game - 1.0).abs() > 0.004 || (m.mic - 1.0).abs() > 0.004).then_some(m)
     }
 }
 
@@ -147,7 +163,7 @@ pub fn out_time(segs: &[Segment], t: f64) -> f64 {
 
 /// The filter graph. Inputs 0..n are the segments; text k is read from "t{k}.txt" and drawn
 /// with `font` (both relative to ffmpeg's working folder, so no path needs escaping).
-pub(crate) fn graph(p: &Probe, segs: &[Segment], effects: &[Effect], font: &str) -> String {
+pub(crate) fn graph(p: &Probe, segs: &[Segment], effects: &[Effect], font: &str, mix: Option<AudioMix>, mark: Option<&Mark>) -> String {
     let fps = &p.fps;
     let fpsv: f64 = fps.parse().unwrap_or(60.0);
     let mut f = String::new();
@@ -172,7 +188,16 @@ pub(crate) fn graph(p: &Probe, segs: &[Segment], effects: &[Effect], font: &str)
         }
         f += &format!(",fps={fps},setsar=1[v{i}];");
         if p.audio {
-            f += &format!("[{i}:a:0]asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=stereo");
+            match mix.filter(|_| p.audio_tracks >= 3) {
+                Some(m) => f += &format!(
+                    "[{i}:a:1]asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={:.3}[g{i}];\
+                     [{i}:a:2]asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={:.3}[m{i}];\
+                     [g{i}][m{i}]amix=inputs=2:normalize=0:duration=longest,alimiter=limit=0.98:level=0,\
+                     aformat=sample_fmts=fltp:channel_layouts=stereo",
+                    m.game, m.mic
+                ),
+                None => f += &format!("[{i}:a:0]asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=stereo"),
+            }
             if s.speed < 0.999 {
                 let sr = p.sample_rate;
                 f += &format!(",asetrate={},aresample={sr}", (sr as f64 * s.speed).round() as u32);
@@ -217,16 +242,21 @@ pub(crate) fn graph(p: &Probe, segs: &[Segment], effects: &[Effect], font: &str)
         ));
         k += 1;
     }
+    let last = if mark.is_some() { "[vt]" } else { "[vout]" };
     if draw.is_empty() {
-        f += "[vc]null[vout]";
+        f += &format!("[vc]null{last}");
     } else {
-        f += &format!("[vc]{}[vout]", draw.join(","));
+        f += &format!("[vc]{}{last}", draw.join(","));
+    }
+    if let Some(m) = mark {
+        f += ";";
+        f += &m.filter("[vt]", "[vout]", p.width, p.height, font, "e");
     }
     f
 }
 
 /// Bold Windows font copied into the work folder: "fontfile=font.ttf" (or a font name).
-fn copy_font(work: &Path) -> String {
+pub(crate) fn copy_font(work: &Path) -> String {
     let fonts = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("Fonts");
     for name in ["segoeuib.ttf", "arialbd.ttf", "arial.ttf"] {
         if std::fs::copy(fonts.join(name), work.join("font.ttf")).is_ok() {
@@ -236,11 +266,14 @@ fn copy_font(work: &Path) -> String {
     "font=Arial".into()
 }
 
-/// Render `src` with `effects` to `dst`. `video_args`: encoder settings.
-pub fn render(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, effects: &[Effect]) -> Result<(), String> {
+/// Render `src` with `effects` to `dst`. `video_args`: encoder settings; `mix`: own levels for game
+/// and microphone (only clips with separate tracks); `mark`: watermark.
+pub fn render(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, effects: &[Effect], mix: Option<AudioMix>,
+              mark: Option<&Mark>) -> Result<(), String> {
     let p = probe(ffmpeg, src)?;
     let effects = sanitize(effects, p.duration);
-    if effects.is_empty() {
+    let mix = mix.and_then(AudioMix::clean).filter(|_| p.audio_tracks >= 3);
+    if effects.is_empty() && mix.is_none() {
         return Err(t("fx_none").into());
     }
     let segs = segments(&effects, p.duration);
@@ -249,6 +282,9 @@ pub fn render(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, effe
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let result = (|| {
         let font = copy_font(&work);
+        if let Some(m) = mark {
+            m.prepare(&work)?;
+        }
         let mut k = 0;
         for e in &effects {
             if let Effect::Text { text, .. } = e {
@@ -266,7 +302,7 @@ pub fn render(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, effe
             }
             args.extend(["-i".into(), src.to_string_lossy().into_owned()]);
         }
-        args.extend(["-filter_complex".into(), graph(&p, &segs, &effects, &font), "-map".into(), "[vout]".into()]);
+        args.extend(["-filter_complex".into(), graph(&p, &segs, &effects, &font, mix, mark), "-map".into(), "[vout]".into()]);
         if p.audio {
             args.extend(["-map".into(), "[aout]".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
         }
@@ -323,6 +359,45 @@ mod tests {
         assert_eq!(segs.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(), vec![(0.0, 6.0)]);
     }
 
+    /// Game and microphone with their own levels (skipped if ffmpeg is not installed).
+    #[test]
+    fn mixes_separate_tracks() {
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        let dir = std::env::temp_dir().join(format!("cliptool-mix-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("tracks.mp4");
+        // Like a recording with separate tracks: 0 = mix, 1 = game, 2 = microphone.
+        let ok = hidden_command(&ff)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=4",
+                   "-f", "lavfi", "-i", "sine=f=660:r=48000:d=4", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=4",
+                   "-f", "lavfi", "-i", "sine=f=880:r=48000:d=4", "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:a",
+                   "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        assert_eq!(probe(&ff, &src).unwrap().audio_tracks, 3);
+        let args: Vec<String> = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"].map(String::from).to_vec();
+        let mean = |p: &Path| -> f64 {
+            let out = hidden_command(&ff).args(["-hide_banner", "-i"]).arg(p).args(["-af", "volumedetect", "-f", "null", "-"])
+                .output().unwrap();
+            let text = String::from_utf8_lossy(&out.stderr).to_string();
+            let re = regex::Regex::new(r"mean_volume: (-?[\d.]+) dB").unwrap();
+            re.captures(&text).map(|c| c[1].parse().unwrap()).unwrap_or(-200.0)
+        };
+        // Nothing to do: both levels unchanged and no effects.
+        assert!(render(&ff, &args, &src, &dir.join("same.mp4"), &[], Some(AudioMix { game: 1.0, mic: 1.0 }), None).is_err());
+        let quiet = dir.join("quiet.mp4");
+        render(&ff, &args, &src, &quiet, &[], Some(AudioMix { game: 0.0, mic: 0.0 }), None).unwrap();
+        let loud = dir.join("loud.mp4");
+        render(&ff, &args, &src, &loud, &[slow(1.0, 2.0, 0.5)], Some(AudioMix { game: 1.0, mic: 2.0 }), None).unwrap();
+        let (q, l) = (mean(&quiet), mean(&loud));
+        assert!(q < -80.0 && l > -30.0, "quiet {q} dB, loud {l} dB");
+        assert!((probe(&ff, &loud).unwrap().duration - 5.0).abs() < 0.15);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Real render with ffmpeg (skipped if ffmpeg is not installed).
     #[test]
     fn renders_all_effects() {
@@ -346,11 +421,16 @@ mod tests {
             ("slow.mp4", vec![slow(4.0, 6.0, 0.25)], 12.0),
         ] {
             let dst = dir.join(name);
-            render(&ff, &args, &src, &dst, &effects).unwrap_or_else(|e| panic!("{name}: {e}"));
+            render(&ff, &args, &src, &dst, &effects, None, None).unwrap_or_else(|e| panic!("{name}: {e}"));
             let p = probe(&ff, &dst).unwrap();
             assert!((p.duration - want).abs() < 0.15, "{name}: {} s, want {want}", p.duration);
             assert!(p.audio && p.width == 1280 && p.height == 720, "{name}");
         }
+        // Effects together with a watermark.
+        let mark = Mark { kind: crate::watermark::Kind::Text("Player".into()), pos: "tl".into() };
+        let dst = dir.join("mark.mp4");
+        render(&ff, &args, &src, &dst, &[slow(1.0, 2.0, 0.5), text(0.0, 3.0, "Hi")], None, Some(&mark)).unwrap();
+        assert!((probe(&ff, &dst).unwrap().duration - 7.0).abs() < 0.15);
         // CLIPTOOL_KEEP_TEST=1 keeps the videos for a look.
         if std::env::var_os("CLIPTOOL_KEEP_TEST").is_some() {
             println!("test videos in {}", dir.display());

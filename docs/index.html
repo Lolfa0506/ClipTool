@@ -5,104 +5,311 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ClipTool – Clips von deinen besten Spielmomenten</title>
   <meta name="description" content="ClipTool nimmt im Hintergrund auf, während du spielst. Ein Hotkey speichert die letzten 30 Sekunden. Kostenlos für Windows.">
+  <meta property="og:title" content="ClipTool">
+  <meta property="og:description" content="Game clips for Windows: records in the background, a hotkey saves the last seconds.">
+  <meta property="og:image" content="https://lolfa0506.github.io/ClipTool/screenshots/en/clips.webp">
+  <link rel="alternate" hreflang="de" href="https://lolfa0506.github.io/ClipTool/?lang=de">
+  <link rel="alternate" hreflang="en" href="https://lolfa0506.github.io/ClipTool/?lang=en">
   <link rel="icon" href="icon.png">
   <style>
-    :root { --bg: #111113; --surface: #1a1a1d; --line: #2b2b30; --text: #ededef; --text-2: #a0a0a8; --text-3: #6b6b74; --accent: #ef5a5f; }
+    :root {
+      --bg: #0b0b0e; --surface: #141418; --surface-2: #1d1d22; --line: rgba(255, 255, 255, .08); --line-strong: rgba(255, 255, 255, .14);
+      --text: #f4f4f6; --text-2: #a7a7b0; --text-3: #707079; --accent: #ff5266; --accent-2: #f2344d;
+    }
     * { box-sizing: border-box; }
-    body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+    html { scroll-behavior: smooth; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased; overflow-x: hidden; }
+    body::before { content: ""; position: fixed; inset: -20% -10% auto; height: 70vh; pointer-events: none; z-index: -1;
+      background: radial-gradient(60% 60% at 50% 0%, rgba(255, 82, 102, .16), transparent 70%); }
     a { color: inherit; }
-    .wrap { max-width: 980px; margin: 0 auto; padding: 0 24px; }
-    header { display: flex; align-items: center; gap: 10px; padding: 22px 0; font-weight: 600; }
-    header img { width: 26px; height: 26px; }
-    header nav { margin-left: auto; display: flex; gap: 22px; font-weight: 400; font-size: 15px; }
-    header nav a { color: var(--text-2); text-decoration: none; }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+    header { display: flex; align-items: center; gap: 11px; padding: 20px 0; font: 650 17px/1 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; }
+    header img { width: 28px; height: 28px; border-radius: 7px; filter: drop-shadow(0 3px 10px rgba(255, 82, 102, .4)); }
+    header nav { margin-left: auto; display: flex; align-items: center; gap: 24px; font: 400 15px/1 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+    header nav a { color: var(--text-2); text-decoration: none; transition: color .15s; }
     header nav a:hover { color: var(--text); }
-    .hero { padding: 72px 0 56px; }
-    h1 { font: 650 clamp(34px, 6vw, 56px)/1.08 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; letter-spacing: -.02em; margin: 0 0 18px; max-width: 720px; }
-    .lead { color: var(--text-2); font-size: 19px; max-width: 600px; margin: 0 0 34px; }
-    .cta { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 22px; }
-    .btn { display: inline-flex; align-items: center; gap: 10px; padding: 13px 22px; border-radius: 8px; background: var(--accent); color: #fff;
-           text-decoration: none; font-weight: 600; transition: filter .15s; }
-    .btn:hover { filter: brightness(1.08); }
+    .lang { display: flex; padding: 3px; border-radius: 9px; background: var(--surface); border: 1px solid var(--line); }
+    .lang button { border: 0; background: transparent; color: var(--text-2); font: 600 12px/1 inherit; font-family: inherit; padding: 6px 9px; border-radius: 6px; cursor: pointer; }
+    .lang button.on { background: var(--surface-2); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, .4); }
+    .hero { padding: 64px 0 40px; text-align: center; }
+    .badge { display: inline-flex; align-items: center; gap: 8px; padding: 6px 13px; border-radius: 999px; font-size: 13px; color: var(--text-2);
+      background: var(--surface); border: 1px solid var(--line); margin-bottom: 22px; }
+    .badge b { color: var(--text); font-weight: 600; }
+    .badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+    h1 { font: 650 clamp(36px, 6.4vw, 64px)/1.05 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; letter-spacing: -.03em;
+      margin: 0 auto 20px; max-width: 820px; }
+    h1 em { font-style: normal; background: linear-gradient(90deg, #ff7a88, var(--accent)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+    .lead { color: var(--text-2); font-size: 19px; max-width: 640px; margin: 0 auto 34px; }
+    .cta { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+    .btn { display: inline-flex; align-items: center; gap: 10px; padding: 14px 26px; border-radius: 12px; color: #fff; text-decoration: none; font-weight: 650;
+      background: linear-gradient(180deg, var(--accent), var(--accent-2));
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, .22), 0 10px 30px rgba(255, 82, 102, .3); transition: transform .15s, filter .15s; }
+    .btn:hover { filter: brightness(1.07); transform: translateY(-1px); }
+    .btn svg { width: 18px; height: 18px; }
     .meta { color: var(--text-3); font-size: 14px; }
-    .kbd { display: inline-block; padding: 0 6px; border: 1px solid #3a3a40; border-bottom-width: 2px; border-radius: 4px; font-size: 13px; color: var(--text-2); }
-    section { padding: 48px 0; border-top: 1px solid var(--line); }
-    h2 { font: 600 24px/1.25 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; margin: 0 0 26px; letter-spacing: -.01em; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 28px 32px; }
-    .grid h3 { font-size: 16px; margin: 0 0 6px; }
-    .grid p { margin: 0; color: var(--text-2); font-size: 15px; }
-    ol { margin: 0; padding-left: 22px; color: var(--text-2); }
-    ol li { margin: 0 0 10px; padding-left: 4px; }
-    ol b { color: var(--text); font-weight: 600; }
-    details { border-bottom: 1px solid var(--line); padding: 14px 0; }
-    summary { cursor: pointer; font-weight: 600; }
+    .kbd { display: inline-block; padding: 0 7px; border: 1px solid var(--line-strong); border-bottom-width: 2px; border-radius: 6px; font-size: .85em;
+      color: var(--text); background: var(--surface); font-weight: 600; white-space: nowrap; }
+    .shot { margin: 54px auto 0; max-width: 1080px; border-radius: 16px; overflow: hidden; background: var(--surface);
+      box-shadow: 0 0 0 1px var(--line-strong), 0 30px 80px rgba(0, 0, 0, .6), 0 0 120px rgba(255, 82, 102, .12); }
+    .shot img { display: block; width: 100%; height: auto; aspect-ratio: 16 / 10; }
+    section { padding: 72px 0 24px; }
+    .kicker { color: var(--accent); font-weight: 650; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; margin: 0 0 10px; }
+    h2 { font: 650 clamp(26px, 3.4vw, 36px)/1.15 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; margin: 0 0 30px; letter-spacing: -.02em; max-width: 680px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
+    .card { padding: 22px 22px 20px; border-radius: 16px; background: var(--surface); border: 1px solid var(--line); transition: border-color .2s, transform .2s; }
+    .card:hover { border-color: var(--line-strong); transform: translateY(-2px); }
+    .card .ico { width: 40px; height: 40px; border-radius: 11px; display: grid; place-items: center; margin-bottom: 14px; color: #ff7a88;
+      background: rgba(255, 82, 102, .12); box-shadow: inset 0 0 0 1px rgba(255, 82, 102, .25); }
+    .card .ico svg { width: 21px; height: 21px; }
+    .card h3 { font-size: 16.5px; margin: 0 0 6px; }
+    .card p { margin: 0; color: var(--text-2); font-size: 15px; }
+    .card .new { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 650; vertical-align: 2px;
+      color: #fff; background: linear-gradient(180deg, var(--accent), var(--accent-2)); }
+    .tabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px; margin-bottom: 18px; border-radius: 12px; background: var(--surface); border: 1px solid var(--line); width: fit-content; }
+    .tabs button { border: 0; background: transparent; color: var(--text-2); font: 600 14px/1 inherit; font-family: inherit; padding: 10px 16px; border-radius: 9px; cursor: pointer; }
+    .tabs button.on { background: var(--surface-2); color: var(--text); box-shadow: 0 1px 3px rgba(0, 0, 0, .4); }
+    .gallery .shot { margin: 0; }
+    .gallery p { color: var(--text-2); margin: 16px 0 0; }
+    ol.steps { list-style: none; counter-reset: s; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+    ol.steps li { counter-increment: s; padding: 22px; border-radius: 16px; background: var(--surface); border: 1px solid var(--line); color: var(--text-2); }
+    ol.steps li::before { content: counter(s); display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; margin-bottom: 12px;
+      font-weight: 700; color: var(--accent); background: rgba(255, 82, 102, .12); }
+    ol.steps b { color: var(--text); display: block; margin-bottom: 4px; }
+    details { border-bottom: 1px solid var(--line); padding: 16px 2px; }
+    summary { cursor: pointer; font-weight: 600; list-style: none; display: flex; justify-content: space-between; gap: 12px; }
+    summary::after { content: "+"; color: var(--text-3); font-size: 20px; line-height: 1; }
+    details[open] summary::after { content: "–"; }
     details p { color: var(--text-2); margin: 10px 0 0; }
-    footer { color: var(--text-3); font-size: 14px; padding: 36px 0 48px; border-top: 1px solid var(--line); }
+    .final { text-align: center; padding: 80px 0 40px; }
+    footer { color: var(--text-3); font-size: 14px; padding: 30px 0 48px; border-top: 1px solid var(--line); margin-top: 40px; display: flex; flex-wrap: wrap; gap: 8px 18px; }
     footer a { color: var(--text-2); }
+    @media (max-width: 640px) { header nav a.hide-s { display: none; } .hero { padding-top: 40px; } }
   </style>
 </head>
 <body>
   <div class="wrap">
     <header>
       <img src="icon.png" alt="">ClipTool
-      <nav><a href="#funktionen">Funktionen</a><a href="#faq">Fragen</a><a href="https://github.com/Lolfa0506/ClipTool">GitHub</a></nav>
+      <nav>
+        <a class="hide-s" href="#features" data-t="nav_features"></a>
+        <a class="hide-s" href="#screens" data-t="nav_screens"></a>
+        <a class="hide-s" href="#faq" data-t="nav_faq"></a>
+        <a href="https://github.com/Lolfa0506/ClipTool">GitHub</a>
+        <span class="lang"><button data-lang="de">DE</button><button data-lang="en">EN</button></span>
+      </nav>
     </header>
 
     <div class="hero">
-      <h1>Speicher deine besten Spielmomente mit einer Taste.</h1>
-      <p class="lead">ClipTool nimmt im Hintergrund auf, während du spielst. Drück <span class="kbd">Alt + F8</span> und die letzten 30 Sekunden liegen als Video bereit – zum Anschauen, Zuschneiden und Teilen.</p>
+      <div class="badge" id="badge"><span data-t="badge"></span></div>
+      <h1 data-t="h1"></h1>
+      <p class="lead" data-t="lead"></p>
       <div class="cta">
-        <a class="btn" id="download" href="https://github.com/Lolfa0506/ClipTool/releases/latest/download/ClipTool-Setup.exe">ClipTool herunterladen</a>
-        <span class="meta" id="version">Windows 10 und 11 · kostenlos</span>
+        <a class="btn" id="download" href="https://github.com/Lolfa0506/ClipTool/releases/latest/download/ClipTool-Setup.exe">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 20h14"/></svg>
+          <span data-t="download"></span></a>
+        <span class="meta" id="version"></span>
       </div>
+      <div class="shot"><img id="hero-img" alt="" width="1920" height="1200"></div>
     </div>
 
-    <section id="funktionen">
-      <h2>Was ClipTool kann</h2>
-      <div class="grid">
-        <div><h3>Erkennt deine Spiele</h3><p>Die Aufnahme startet mit dem Spiel und stoppt, wenn du es beendest. Steam, Epic, Riot, Xbox und mehr.</p></div>
-        <div><h3>Clips von selbst</h3><p>In VALORANT, CS2 und League of Legends speichert ClipTool deine 3Ks, 4Ks und Aces automatisch – welche Momente, stellst du selbst ein.</p></div>
-        <div><h3>Kaum FPS-Verlust</h3><p>Aufgenommen wird auf der Grafikkarte – NVIDIA, AMD oder Intel. Nur das Spielfenster, ohne Popups.</p></div>
-        <div><h3>Fertig für Discord</h3><p>Ein Klick macht den Clip kleiner als 10 MB und kopiert ihn. Oder direkt per Webhook in deinen Server.</p></div>
-        <div><h3>TikTok, Shorts und GIF</h3><p>9:16 mit frei wählbarem Ausschnitt. ClipTool öffnet die Upload-Seite von YouTube oder TikTok, der Clip ist schon kopiert.</p></div>
-        <div><h3>Zeitlupe, Zoom und Text</h3><p>Bildgenau zuschneiden, Zeitlupe und Zoom setzen, Titel und Untertitel einfügen – mit Vorschau im Player.</p></div>
-        <div><h3>Montagen und Best-of</h3><p>Mehrere Clips mit Überblendungen verbinden – und jeden Montag ein fertiges Best-of der Vorwoche.</p></div>
-        <div><h3>Direkt aufs Handy</h3><p>QR-Code scannen und Clips im selben WLAN aufs Handy laden. Ohne Cloud, ohne Konto.</p></div>
-        <div><h3>Ordnung in den Clips</h3><p>Favoriten, Tags, Suche und Sortierung. Alte Clips räumt ClipTool auf Wunsch selbst auf.</p></div>
-        <div><h3>Updates mit einem Klick</h3><p>Neue Versionen meldet ClipTool selbst. Du bestätigst, den Rest macht die App.</p></div>
-      </div>
+    <section id="features">
+      <p class="kicker" data-t="k_features"></p>
+      <h2 data-t="h_features"></h2>
+      <div class="grid" id="feature-grid"></div>
+    </section>
+
+    <section id="screens" class="gallery">
+      <p class="kicker" data-t="k_screens"></p>
+      <h2 data-t="h_screens"></h2>
+      <div class="tabs" id="tabs"></div>
+      <div class="shot"><img id="gallery-img" alt="" width="1920" height="1200"></div>
+      <p id="gallery-text"></p>
     </section>
 
     <section>
-      <h2>So startest du</h2>
-      <ol>
-        <li><b>Herunterladen und installieren.</b> Windows zeigt eventuell „Der Computer wurde durch Windows geschützt“ – dann auf „Weitere Informationen“ und „Trotzdem ausführen“ klicken.</li>
-        <li><b>Spiel starten.</b> ClipTool erkennt es und nimmt im Hintergrund auf.</li>
-        <li><b><span class="kbd">Alt + F8</span> drücken</b>, wenn etwas Gutes passiert. Ein kurzer Ton bestätigt, der Clip liegt in Videos\Clips.</li>
-      </ol>
+      <p class="kicker" data-t="k_start"></p>
+      <h2 data-t="h_start"></h2>
+      <ol class="steps"><li data-t="step1"></li><li data-t="step2"></li><li data-t="step3"></li></ol>
     </section>
 
     <section id="faq">
-      <h2>Fragen</h2>
-      <details><summary>Warum warnt Windows beim Installieren?</summary><p>ClipTool ist nicht mit einem kostenpflichtigen Zertifikat signiert. Der Quellcode ist offen auf GitHub einsehbar.</p></details>
-      <details><summary>Nimmt ClipTool ständig auf?</summary><p>Nur während ein Spiel läuft (oder wenn du die Aufnahme selbst startest). Gespeichert wird erst, wenn du den Hotkey drückst. Alles bleibt auf deinem PC.</p></details>
-      <details><summary>Was brauche ich?</summary><p>Windows 10 oder 11 (64 Bit). Am besten eine Grafikkarte von NVIDIA, AMD oder Intel – sonst nimmt ClipTool über den Prozessor auf.</p></details>
-      <details><summary>Gibt es ClipTool auf Englisch?</summary><p>Ja. In den Einstellungen unter Sprache auf English umstellen. ClipTool is available in English, too.</p></details>
+      <p class="kicker" data-t="k_faq"></p>
+      <h2 data-t="h_faq"></h2>
+      <div id="faq-list"></div>
     </section>
 
+    <div class="final">
+      <h2 style="margin: 0 auto 26px" data-t="final"></h2>
+      <a class="btn" href="https://github.com/Lolfa0506/ClipTool/releases/latest/download/ClipTool-Setup.exe"><span data-t="download"></span></a>
+    </div>
+
     <footer>
-      ClipTool · <a href="https://github.com/Lolfa0506/ClipTool">Quellcode auf GitHub</a> · enthält FFmpeg (GPLv3)
+      <span>ClipTool</span>
+      <a href="https://github.com/Lolfa0506/ClipTool" data-t="f_source"></a>
+      <a href="privacy.html" data-t="f_privacy"></a>
+      <span data-t="f_ffmpeg"></span>
     </footer>
   </div>
   <script>
-    // Show the current version next to the download button.
+    const T = {
+      de: {
+        title: "ClipTool – Clips von deinen besten Spielmomenten",
+        desc: "ClipTool nimmt im Hintergrund auf, während du spielst. Ein Hotkey speichert die letzten 30 Sekunden. Kostenlos für Windows.",
+        nav_features: "Funktionen", nav_screens: "Bilder", nav_faq: "Fragen",
+        badge: "Neu in <b>2.7</b>: Highlights, Marker, Musik und Statistik",
+        h1: "Speicher deine besten Spielmomente <em>mit einer Taste.</em>",
+        lead: "ClipTool nimmt im Hintergrund auf, während du spielst. Drück <span class=\"kbd\">Alt + F8</span> und die letzten 30 Sekunden liegen als Video bereit – zum Anschauen, Schneiden und Teilen.",
+        download: "ClipTool herunterladen", meta: "Windows 10 und 11 · kostenlos", meta_v: "Version {v} · {mb} MB · Windows 10 und 11 · kostenlos",
+        k_features: "Funktionen", h_features: "Alles, was ein guter Clip braucht",
+        k_screens: "Bilder", h_screens: "So sieht ClipTool aus",
+        k_start: "Los geht's", h_start: "In einer Minute startklar",
+        step1: "<b>Herunterladen und installieren.</b> Windows zeigt eventuell „Der Computer wurde durch Windows geschützt“ – dann „Weitere Informationen“ und „Trotzdem ausführen“.",
+        step2: "<b>Spiel starten.</b> ClipTool erkennt es und nimmt im Hintergrund auf.",
+        step3: "<b><span class=\"kbd\">Alt + F8</span> drücken,</b> wenn etwas Gutes passiert. Ein kurzer Ton bestätigt, der Clip liegt in Videos\\Clips.",
+        k_faq: "Fragen", h_faq: "Gut zu wissen",
+        final: "Bereit für deinen nächsten Clip?",
+        f_source: "Quellcode auf GitHub", f_privacy: "Datenschutz", f_ffmpeg: "enthält FFmpeg (GPLv3)",
+        features: [
+          ["game", "Erkennt deine Spiele", "Die Aufnahme startet mit dem Spiel und stoppt, wenn du es beendest. Steam, Epic, Riot, Xbox und mehr."],
+          ["bolt", "Clips von selbst", "In VALORANT, CS2 und League of Legends speichert ClipTool 3Ks, 4Ks und Aces automatisch – welche, stellst du ein."],
+          ["volume", "Highlights in jedem Spiel", "ClipTool findet laute Momente – Schreie, Explosionen, Schusswechsel – und schlägt sie als Clip vor.", true],
+          ["pin", "Marker setzen", "Ein Hotkey merkt sich die Stelle, während du spielst. Im Player springst du mit M direkt hin.", true],
+          ["film", "Zeitlupe, Zoom und Text", "Bildgenau schneiden, Zeitlupe und Zoom setzen, Titel einfügen – mit Live-Vorschau."],
+          ["captions", "Automatische Untertitel", "Die Spracherkennung schreibt mit, was du sagst. Sie läuft komplett auf deinem PC.", true],
+          ["sliders", "Spiel und Stimme getrennt", "Mikrofon lauter, Spiel leiser – oder umgekehrt. Ohne neu aufzunehmen.", true],
+          ["music", "Montagen mit Musik", "Clips mit Übergängen wie Weiß-Blitz oder Zoom verbinden, mit deiner Musik darunter. Jeden Montag ein Best-of.", true],
+          ["share", "Discord, TikTok, Shorts", "Unter 10 MB für Discord, 9:16 für TikTok und Shorts, GIF – auf Wunsch mit deinem Wasserzeichen.", true],
+          ["chart", "Statistik", "Clips pro Woche, Aces und 4Ks pro Spiel, Speicherplatz und dein bester Clip des Monats.", true],
+          ["phone", "Direkt aufs Handy", "QR-Code scannen und Clips im selben WLAN aufs Handy laden. Ohne Cloud, ohne Konto."],
+          ["gauge", "Kaum FPS-Verlust", "Aufgenommen wird auf der Grafikkarte – NVIDIA, AMD oder Intel. Nur das Spielfenster, ohne Popups."],
+        ],
+        tabs: [
+          ["clips", "Clips", "Alle Clips auf einen Blick: Vorschau beim Drüberfahren, Favoriten, Tags und Suche. Unten links siehst du, ob gerade aufgenommen wird."],
+          ["editor", "Editor", "Zeitlupe, Zoom und Text als Spuren unter der Zeitleiste. Gelbe Rauten sind deine Marker, der gelbe Bereich ein lauter Moment."],
+          ["stats", "Statistik", "Wie viel du clippst, in welchem Spiel und was dein bester Clip des Monats ist."],
+          ["settings", "Einstellungen", "Vier Farbschemas, eigene Hotkeys, Qualität, Ton – alles übersichtlich auf einer Seite."],
+        ],
+        faq: [
+          ["Warum warnt Windows beim Installieren?", "ClipTool ist nicht mit einem kostenpflichtigen Zertifikat signiert. Der Quellcode ist offen auf GitHub einsehbar."],
+          ["Nimmt ClipTool ständig auf?", "Nur während ein Spiel läuft (oder wenn du die Aufnahme selbst startest). Gespeichert wird erst, wenn du den Hotkey drückst. Alles bleibt auf deinem PC."],
+          ["Was brauche ich?", "Windows 10 oder 11 (64 Bit). Am besten eine Grafikkarte von NVIDIA, AMD oder Intel – sonst nimmt ClipTool über den Prozessor auf."],
+          ["Kostet ClipTool etwas?", "Nein. ClipTool ist kostenlos, ohne Werbung und ohne Konto."],
+          ["Gibt es ClipTool auf Englisch?", "Ja. ClipTool folgt der Sprache von Windows; in den Einstellungen kannst du sie ändern."],
+        ],
+      },
+      en: {
+        title: "ClipTool – clips of your best gaming moments",
+        desc: "ClipTool records in the background while you play. A hotkey saves the last 30 seconds. Free for Windows.",
+        nav_features: "Features", nav_screens: "Screenshots", nav_faq: "FAQ",
+        badge: "New in <b>2.7</b>: highlights, markers, music and statistics",
+        h1: "Save your best gaming moments <em>with one key.</em>",
+        lead: "ClipTool records in the background while you play. Press <span class=\"kbd\">Alt + F8</span> and the last 30 seconds are ready as a video – to watch, trim and share.",
+        download: "Download ClipTool", meta: "Windows 10 and 11 · free", meta_v: "Version {v} · {mb} MB · Windows 10 and 11 · free",
+        k_features: "Features", h_features: "Everything a great clip needs",
+        k_screens: "Screenshots", h_screens: "This is what ClipTool looks like",
+        k_start: "Get started", h_start: "Ready in a minute",
+        step1: "<b>Download and install.</b> Windows may say “Windows protected your PC” – click “More info”, then “Run anyway”.",
+        step2: "<b>Start a game.</b> ClipTool detects it and records in the background.",
+        step3: "<b>Press <span class=\"kbd\">Alt + F8</span></b> when something great happens. A short sound confirms; the clip is in Videos\\Clips.",
+        k_faq: "FAQ", h_faq: "Good to know",
+        final: "Ready for your next clip?",
+        f_source: "Source code on GitHub", f_privacy: "Privacy", f_ffmpeg: "includes FFmpeg (GPLv3)",
+        features: [
+          ["game", "Detects your games", "Recording starts with the game and stops when you close it. Steam, Epic, Riot, Xbox and more."],
+          ["bolt", "Clips by themselves", "In VALORANT, CS2 and League of Legends ClipTool saves 3Ks, 4Ks and aces automatically – you pick which."],
+          ["volume", "Highlights in every game", "ClipTool finds loud moments – shouting, explosions, firefights – and suggests them as clips.", true],
+          ["pin", "Markers", "A hotkey marks the moment while you play. In the player, press M to jump straight there.", true],
+          ["film", "Slow motion, zoom and text", "Frame-exact trimming, slow motion, zoom and titles – with a live preview."],
+          ["captions", "Automatic subtitles", "Speech recognition writes down what you say. It runs entirely on your PC.", true],
+          ["sliders", "Game and voice apart", "Voice louder, game quieter – or the other way round. No need to record again.", true],
+          ["music", "Montages with music", "Join clips with transitions like white flash or zoom, with your music underneath. A best-of every Monday.", true],
+          ["share", "Discord, TikTok, Shorts", "Below 10 MB for Discord, 9:16 for TikTok and Shorts, GIF – with your watermark if you like.", true],
+          ["chart", "Statistics", "Clips per week, aces and 4Ks per game, storage and your best clip of the month.", true],
+          ["phone", "Straight to your phone", "Scan a QR code and download clips over your Wi-Fi. No cloud, no account."],
+          ["gauge", "Hardly any FPS loss", "Recording runs on the graphics card – NVIDIA, AMD or Intel. Just the game window, no pop-ups."],
+        ],
+        tabs: [
+          ["clips", "Clips", "All clips at a glance: preview on hover, favorites, tags and search. Bottom left shows whether ClipTool is recording."],
+          ["editor", "Editor", "Slow motion, zoom and text as lanes under the timeline. Yellow diamonds are your markers, the yellow band a loud moment."],
+          ["stats", "Statistics", "How much you clip, in which game, and your best clip of the month."],
+          ["settings", "Settings", "Four themes, your own hotkeys, quality, sound – all clearly on one page."],
+        ],
+        faq: [
+          ["Why does Windows warn when installing?", "ClipTool is not signed with a paid certificate. Its source code is open on GitHub."],
+          ["Does ClipTool record all the time?", "Only while a game runs (or when you start recording yourself). Nothing is saved until you press the hotkey. Everything stays on your PC."],
+          ["What do I need?", "Windows 10 or 11 (64-bit). Ideally a graphics card from NVIDIA, AMD or Intel – otherwise ClipTool records on the processor."],
+          ["Does ClipTool cost anything?", "No. ClipTool is free, with no ads and no account."],
+          ["Is ClipTool available in German?", "Yes. ClipTool follows the Windows language; you can change it in the settings."],
+        ],
+      },
+    };
+    // Line icons for the feature cards (24 x 24, drawn with the stroke of the card).
+    const ICONS = {
+      game: '<rect x="2.5" y="7" width="19" height="11" rx="5"/><path d="M7.5 10.5v4M5.5 12.5h4"/><circle cx="15.5" cy="11.5" r=".6" fill="currentColor"/><circle cx="17.5" cy="13.5" r=".6" fill="currentColor"/>',
+      bolt: '<path d="M13 2.5 4.5 13.5H11l-1 8 8.5-11H12l1-8z"/>',
+      volume: '<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4.5 4.5 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"/>',
+      pin: '<path d="M12 21s-6.5-6-6.5-11a6.5 6.5 0 0 1 13 0c0 5-6.5 11-6.5 11z"/><circle cx="12" cy="10" r="2.3"/>',
+      film: '<rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M7.5 4.5v15M16.5 4.5v15M3 9.5h4.5M3 14.5h4.5M16.5 9.5H21M16.5 14.5H21"/>',
+      captions: '<rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M7 11h4M13 11h4M7 15h7M16 15h1"/>',
+      sliders: '<path d="M5 4v16M12 4v16M19 4v16"/><circle cx="5" cy="14" r="2" fill="var(--surface)"/><circle cx="12" cy="8" r="2" fill="var(--surface)"/><circle cx="19" cy="15.5" r="2" fill="var(--surface)"/>',
+      music: '<path d="M9 18V6l11-2.5v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="15.5" r="2.5"/>',
+      share: '<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v4.5A1.5 1.5 0 0 1 16.5 20h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/>',
+      chart: '<path d="M4 20h16"/><rect x="5.5" y="11" width="3" height="6.5" rx="1"/><rect x="10.5" y="6.5" width="3" height="11" rx="1"/><rect x="15.5" y="13.5" width="3" height="4" rx="1"/>',
+      phone: '<rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M10.5 18.5h3"/>',
+      gauge: '<path d="M4.5 17a8 8 0 1 1 15 0"/><path d="M12 13l4-4"/><circle cx="12" cy="13" r="1.2" fill="currentColor"/>',
+    };    let lang = "de", tab = "clips", release = null;
+    const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const shot = (name) => `screenshots/${lang}/${name}.webp`;
+
+    function render() {
+      const L = T[lang];
+      document.documentElement.lang = lang;
+      document.title = L.title;
+      document.querySelector('meta[name="description"]').content = L.desc;
+      // Texts from the table above (trusted, may hold <b>/<em>/<span class="kbd">).
+      document.querySelectorAll("[data-t]").forEach((el) => (el.innerHTML = L[el.dataset.t]));
+      document.querySelectorAll(".lang button").forEach((b) => b.classList.toggle("on", b.dataset.lang === lang));
+      document.getElementById("feature-grid").innerHTML = L.features.map(([ico, h, p, isNew]) =>
+        `<div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${ICONS[ico] || ""}</svg></div><h3>${esc(h)}${isNew ? '<span class="new">2.7</span>' : ""}</h3><p>${esc(p)}</p></div>`).join("");
+      document.getElementById("faq-list").innerHTML = L.faq.map(([q, a]) =>
+        `<details><summary>${esc(q)}</summary><p>${esc(a)}</p></details>`).join("");
+      document.getElementById("tabs").innerHTML = L.tabs.map(([k, name]) =>
+        `<button data-tab="${k}" class="${k === tab ? "on" : ""}">${esc(name)}</button>`).join("");
+      document.querySelectorAll("#tabs button").forEach((b) => (b.onclick = () => { tab = b.dataset.tab; render(); }));
+      const cur = L.tabs.find(([k]) => k === tab);
+      const gi = document.getElementById("gallery-img");
+      gi.src = shot(tab);
+      gi.alt = cur[1];
+      document.getElementById("gallery-text").textContent = cur[2];
+      const hi = document.getElementById("hero-img");
+      hi.src = shot("clips");
+      hi.alt = L.tabs[0][1];
+      const v = document.getElementById("version");
+      v.textContent = release ? L.meta_v.replace("{v}", release.v).replace("{mb}", release.mb) : L.meta;
+    }
+
+    function setLang(l) {
+      lang = T[l] ? l : "en";
+      try { localStorage.setItem("lang", lang); } catch {}
+      render();
+    }
+    document.querySelectorAll(".lang button").forEach((b) => (b.onclick = () => setLang(b.dataset.lang)));
+    // ?lang=, then the last choice, then the browser language.
+    const fromUrl = new URLSearchParams(location.search).get("lang");
+    let saved = null;
+    try { saved = localStorage.getItem("lang"); } catch {}
+    const browser = (navigator.languages && navigator.languages[0]) || navigator.language || "en";
+    setLang(fromUrl || saved || (browser.toLowerCase().startsWith("de") ? "de" : "en"));
+
+    // Current version and size next to the download button.
     fetch("https://api.github.com/repos/Lolfa0506/ClipTool/releases/latest")
       .then((r) => r.json())
       .then((r) => {
         if (!r.tag_name) return;
         const setup = (r.assets || []).find((a) => a.name === "ClipTool-Setup.exe");
-        const mb = setup ? ` · ${Math.round(setup.size / 1048576)} MB` : "";
-        document.getElementById("version").textContent = `Version ${r.tag_name.replace(/^v/, "")}${mb} · Windows 10 und 11 · kostenlos`;
+        release = { v: r.tag_name.replace(/^v/, ""), mb: setup ? Math.round(setup.size / 1048576) : "?" };
+        render();
       })
       .catch(() => {});
   </script>

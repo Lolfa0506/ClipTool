@@ -236,3 +236,53 @@ pub fn beep(ok: bool) {
         let _ = MessageBeep(if ok { MB_OK } else { MB_ICONHAND });
     }
 }
+
+/// True when ClipTool runs from its MSIX package (Microsoft Store): updates and autostart are then
+/// Windows' job. CLIPTOOL_FAKE_PACKAGED=1 pretends it, for tests.
+pub fn is_packaged() -> bool {
+    if std::env::var_os("CLIPTOOL_FAKE_PACKAGED").is_some() {
+        return true;
+    }
+    static PACKAGED: OnceLock<bool> = OnceLock::new();
+    *PACKAGED.get_or_init(|| {
+        let mut len = 0u32;
+        let r = unsafe { windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName(&mut len, PWSTR::null()) };
+        r != windows::Win32::Foundation::APPMODEL_ERROR_NO_PACKAGE
+    })
+}
+
+/// Family name of the package ClipTool runs from (Store version), e.g. "12345Name.ClipTool_abc".
+fn package_family_name() -> Option<String> {
+    use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFamilyName;
+    let mut len = 0u32;
+    let _ = unsafe { GetCurrentPackageFamilyName(&mut len, PWSTR::null()) };
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    let r = unsafe { GetCurrentPackageFamilyName(&mut len, PWSTR(buf.as_mut_ptr())) };
+    (r.0 == 0).then(|| String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1)]))
+}
+
+/// Where a folder under %APPDATA% or %LOCALAPPDATA% really is. The Store version writes AppData
+/// into its package folder (LocalCache); Explorer, which runs outside the package, does not see
+/// it under the usual path. Unchanged for the normal version or if the folder is not there.
+pub fn real_path(p: &Path) -> PathBuf {
+    if !is_packaged() {
+        return p.to_path_buf();
+    }
+    let (Some(family), Some(local)) = (package_family_name(), std::env::var_os("LOCALAPPDATA").map(PathBuf::from)) else {
+        return p.to_path_buf();
+    };
+    let cache = local.join("Packages").join(family).join("LocalCache");
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+    for (base, sub) in [(roaming, "Roaming"), (Some(local), "Local")] {
+        if let Some(rest) = base.as_deref().and_then(|b| p.strip_prefix(b).ok()) {
+            let q = cache.join(sub).join(rest);
+            if q.exists() {
+                return q;
+            }
+        }
+    }
+    p.to_path_buf()
+}
