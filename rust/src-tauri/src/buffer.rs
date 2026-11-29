@@ -9,6 +9,11 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+/// Input options for joined buffer chunks. ffmpeg looks at the first 5 MB to find the streams
+/// by default; at a high bitrate that is less than one keyframe, the audio tracks are not
+/// found and the clip would have no sound. It stops looking as soon as all streams are found.
+pub const TS_INPUT: [&str; 6] = ["-probesize", "400000000", "-analyzeduration", "30000000", "-f", "mpegts"];
+
 /// PID of the video stream: ffmpeg numbers the streams from here (`-mpegts_start_pid 256`) and
 /// the video is mapped first.
 pub const VIDEO_PID: u16 = 256;
@@ -237,6 +242,42 @@ mod tests {
 
     /// Real stream from ffmpeg, fed in odd-sized pieces: one chunk per keyframe (every 2 s), and
     /// chunks joined behind the header give a stream ffmpeg reads with the right length.
+    /// High bitrate (big keyframes) with four audio tracks, like a 1080p recording at 100+ Mbit/s:
+    /// joined chunks keep their sound.
+    #[test]
+    fn keeps_sound_at_high_bitrate() {
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        let dir = std::env::temp_dir().join(format!("cliptool-bitrate-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ts = dir.join("high.ts");
+        let mut args: Vec<String> = ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=60:d=5,noise=alls=80:allf=t"]
+            .map(String::from).to_vec();
+        for f in [440, 550, 660, 770] {
+            args.extend(["-f".into(), "lavfi".into(), "-i".into(), format!("sine=f={f}:r=48000:d=5")]);
+        }
+        args.extend(["-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:a", "-map", "4:a", "-c:v", "libx264", "-preset", "ultrafast",
+                     "-b:v", "150M", "-g", "120", "-c:a", "aac", "-f", "mpegts", "-mpegts_start_pid", "256"].map(String::from));
+        args.push(ts.to_string_lossy().into_owned());
+        assert!(hidden_command(&ff).args(&args).status().unwrap().success());
+        assert!(std::fs::metadata(&ts).unwrap().len() > 40_000_000, "test stream must be big");
+        let audio = |input: &[&str]| -> usize {
+            let out = dir.join("joined.mp4");
+            let _ = std::fs::remove_file(&out);
+            let ok = hidden_command(&ff).args(["-v", "error", "-y"]).args(input).arg("-i").arg(&ts)
+                .args(["-map", "0:v", "-map", "0:a?", "-c", "copy"]).arg(&out).status().unwrap().success();
+            if !ok {
+                return 0;
+            }
+            let info = hidden_command(&ff).arg("-i").arg(&out).output().unwrap();
+            String::from_utf8_lossy(&info.stderr).matches(": Audio:").count()
+        };
+        let without = audio(&["-f", "mpegts"]);
+        let with = audio(&TS_INPUT);
+        eprintln!("audio tracks found: {without} with the default probe, {with} with TS_INPUT");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(with, 4, "all four audio tracks (without the larger probe: {without})");
+    }
+
     #[test]
     fn splits_real_stream() {
         let Ok(ff) = crate::util::find_ffmpeg("") else { return };

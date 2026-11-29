@@ -934,7 +934,9 @@ impl Recorder {
         // the MP4 muxer refuses it.
         for maps in [&["-map", "0:v", "-map", "0:a?"][..], &["-map", "0:v"][..]] {
             let mut child = hidden_command(ffmpeg)
-                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "mpegts", "-i", "pipe:0"])
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(buffer::TS_INPUT)
+                .args(["-i", "pipe:0"])
                 .args(maps)
                 .args(["-c", "copy", "-movflags", "+faststart"])
                 .arg(out)
@@ -1166,7 +1168,9 @@ impl Recorder {
                 i += 1;
             }
             let ok = hidden_command(&ffmpeg)
-                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "mpegts", "-i"])
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(buffer::TS_INPUT)
+                .arg("-i")
                 .arg(&p.ts)
                 .args(["-map", "0:v", "-map", "0:a?", "-c", "copy", "-movflags", "+faststart"])
                 .arg(&out)

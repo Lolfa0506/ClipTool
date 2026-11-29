@@ -502,6 +502,7 @@ mod tests {
 
     #[test]
     fn proc_audio_captures_only_target_process() {
+        let _turn = crate::util::audio_test_turn();
         if !supported() {
             eprintln!("proc_audio: process loopback not supported, skipping");
             return;

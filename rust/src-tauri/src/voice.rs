@@ -683,10 +683,10 @@ mod tests {
         );
     }
 
-    /// The app runs one recognizer at a time; tests that start one take turns.
-    static ENGINE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// The app runs one recognizer at a time; tests that start one take turns (also with the
+    /// test tone of proc_audio, which the microphone would hear).
     fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-        ENGINE.lock().unwrap_or_else(|e| e.into_inner())
+        crate::util::audio_test_turn()
     }
 
     fn list(items: &[&str]) -> Vec<String> {

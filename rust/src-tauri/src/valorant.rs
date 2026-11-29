@@ -40,41 +40,87 @@ pub struct Word {
     pub h: f32,
 }
 
-/// Group recognized words into kill feed rows and split each row into (left, right)
-/// at its widest gap (the weapon icon sits between killer and victim).
+/// A name in the kill feed: words close together on one line.
+struct Seg {
+    text: String,
+    x: f32,
+    end: f32,
+    cy: f32,
+    h: f32,
+}
+
+/// Group recognized words into kill feed rows (killer, victim), top row first.
+///
+/// Killer and victim are separated by the weapon and headshot icons, much wider than a space.
+/// In some frames (the picture moving) OCR places the right column a little higher or lower
+/// than the left one, by the same amount in every row: that offset is found first, then each
+/// name on the left is paired with the next name to its right at that offset.
 pub fn rows(words: &[Word]) -> Vec<(String, String)> {
-    let mut sorted: Vec<&Word> = words.iter().filter(|w| !w.text.trim().is_empty()).collect();
-    sorted.sort_by(|a, b| (a.y + a.h / 2.0).total_cmp(&(b.y + b.h / 2.0)));
-    let mut groups: Vec<Vec<&Word>> = Vec::new();
-    for w in sorted {
+    // Without the multikill count and marks from icons: they are no names and would be read
+    // as the killer ("111 -> Luna" looked like the player's death).
+    let mut ws: Vec<&Word> = words.iter().filter(|w| !junk(&w.text) && numeral(&w.text).is_none()).collect();
+    ws.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let mut segs: Vec<Seg> = Vec::new();
+    for w in ws {
         let cy = w.y + w.h / 2.0;
-        match groups.last_mut() {
-            Some(g) if {
-                let r = g[0];
-                (cy - (r.y + r.h / 2.0)).abs() < r.h.max(w.h) * 0.6
-            } => g.push(w),
-            _ => groups.push(vec![w]),
+        let h = w.h.max(1.0);
+        let near = segs.iter_mut().find(|s| {
+            let gap = w.x - s.end;
+            (cy - s.cy).abs() < s.h.max(h) * 0.5 && gap > -s.h.max(h) * 0.5 && gap < s.h.max(h) * 1.5
+        });
+        match near {
+            Some(s) => {
+                s.text.push(' ');
+                s.text.push_str(&w.text);
+                s.end = s.end.max(w.x + w.w);
+                s.h = s.h.max(h);
+            }
+            None => segs.push(Seg { text: w.text.clone(), x: w.x, end: w.x + w.w, cy, h }),
         }
     }
-    let mut out = Vec::new();
-    for mut g in groups {
-        g.sort_by(|a, b| a.x.total_cmp(&b.x));
-        let h = g.iter().map(|w| w.h).fold(0.0f32, f32::max).max(1.0);
-        let mut best = (0.0f32, 0usize);
-        for i in 1..g.len() {
-            let gap = g[i].x - (g[i - 1].x + g[i - 1].w);
-            if gap > best.0 {
-                best = (gap, i);
+    // b lies to the right of a, beyond the icons.
+    let right_of = |a: &Seg, b: &Seg| b.x - a.end >= a.h.max(b.h) * 1.5;
+    let mut offsets = Vec::new();
+    for a in &segs {
+        for b in &segs {
+            if right_of(a, b) && (b.cy - a.cy).abs() <= a.h.max(b.h) * 2.5 {
+                offsets.push(b.cy - a.cy);
             }
         }
-        // Killer and victim are separated by icons, much wider than a space between words.
-        if best.1 == 0 || best.0 < h * 1.5 {
+    }
+    let fits = |a: &Seg, b: &Seg, d: f32| right_of(a, b) && (b.cy - a.cy - d).abs() < a.h.max(b.h) * 0.5;
+    // The offset that pairs the most names; on a tie the smallest one.
+    let mut best: Option<(usize, f32)> = None;
+    for &d in &offsets {
+        let score = segs.iter().filter(|a| segs.iter().any(|b| fits(a, b, d))).count();
+        let better = match best {
+            None => true,
+            Some((s, bd)) => score > s || (score == s && d.abs() < bd.abs()),
+        };
+        if better {
+            best = Some((score, d));
+        }
+    }
+    let Some((_, d)) = best else { return Vec::new() };
+    let mut order: Vec<usize> = (0..segs.len()).collect();
+    order.sort_by(|&i, &j| segs[i].x.total_cmp(&segs[j].x));
+    let mut used = vec![false; segs.len()];
+    let mut out: Vec<(f32, String, String)> = Vec::new();
+    for &i in &order {
+        if used[i] {
             continue;
         }
-        let join = |ws: &[&Word]| ws.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-        out.push((join(&g[..best.1]), join(&g[best.1..])));
+        let partner = (0..segs.len())
+            .filter(|&j| j != i && !used[j] && fits(&segs[i], &segs[j], d))
+            .min_by(|&j, &k| segs[j].x.total_cmp(&segs[k].x));
+        if let Some(j) = partner {
+            used[i] = true;
+            used[j] = true;
+            out.push((segs[i].cy, segs[i].text.clone(), segs[j].text.clone()));
+        }
     }
-    out
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out.into_iter().map(|(_, l, r)| (l, r)).collect()
 }
 
 fn normalize(s: &str) -> String {
@@ -103,28 +149,104 @@ fn levenshtein(a: &[char], b: &[char]) -> usize {
     prev[b.len()]
 }
 
-/// OCR-tolerant name comparison (a letter or two may be misread).
-pub fn same_name(read: &str, name: &str) -> bool {
-    let (a, b) = (normalize(read), normalize(name));
-    if a.is_empty() || b.is_empty() {
-        return false;
+/// The multikill count VALORANT shows next to the player's own kills (II, III, IV, V; OCR
+/// reads them as 11, 111, lV …). Not a name.
+pub fn numeral(text: &str) -> Option<u32> {
+    let t: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if t.is_empty() || t.len() > 4 {
+        return None;
     }
-    if a == b || (b.len() >= 4 && a.contains(&b)) {
-        return true;
-    }
-    let (ca, cb): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-    let dist = levenshtein(&ca, &cb) as f32;
-    b.len() >= 4 && 1.0 - dist / ca.len().max(cb.len()) as f32 >= 0.75
+    let roman: String = t
+        .iter()
+        .map(|c| match c {
+            'I' | 'i' | 'l' | '1' | '|' | '!' => 'I',
+            'V' | 'v' => 'V',
+            'X' | 'x' => 'X',
+            _ => '?',
+        })
+        .collect();
+    let n = match roman.as_str() {
+        "I" => 1,
+        "II" => 2,
+        "III" => 3,
+        "IV" => 4,
+        "V" => 5,
+        "VI" => 6,
+        "VII" => 7,
+        "VIII" => 8,
+        "IX" => 9,
+        "X" => 10,
+        _ => return None,
+    };
+    Some(n)
 }
 
-/// Same victim in two frames? Stricter than `same_name`: different players often have
-/// similar names ("Bot A" / "Bot B"), so only one misread letter in longer names is allowed.
+/// Marks read from icons ("-", "_") and numbers (an FPS counter on screen): no letters.
+fn junk(text: &str) -> bool {
+    !text.chars().any(|c| c.is_alphabetic())
+}
+
+/// Is `text` (one side of a kill feed row) the player's name `name`? Stray words from icons
+/// next to the name are skipped, up to two stray characters may stick to it, and in longer
+/// names a letter may be misread. Short names must match exactly ("Luna" is not "Lunatic").
+pub fn is_name(text: &str, name: &str) -> bool {
+    let want: Vec<char> = normalize(name).chars().collect();
+    if want.len() < 2 {
+        return false;
+    }
+    let want_s: String = want.iter().collect();
+    let words: Vec<String> = text.split_whitespace().map(normalize).filter(|w| !w.is_empty()).collect();
+    for i in 0..words.len() {
+        let mut span = String::new();
+        for w in &words[i..] {
+            span.push_str(w);
+            let sc: Vec<char> = span.chars().collect();
+            if sc.len() > want.len() + 4 {
+                break;
+            }
+            if span == want_s {
+                return true;
+            }
+            if want.len() >= 4 && sc.len() <= want.len() + 2 && span.contains(&want_s) {
+                return true;
+            }
+            let allowed = if want.len() >= 10 { 2 } else { 1 };
+            if want.len() >= 6 && levenshtein(&sc, &want) <= allowed {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Same victim in two frames, for sure? Only one misread letter in longer names.
 fn same_victim(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
     let (ca, cb): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     ca.len().min(cb.len()) >= 6 && levenshtein(&ca, &cb) <= 1
+}
+
+/// Could two reads be the same name? OCR reads names with other alphabets differently in
+/// every frame ("AinZ 世界は跪" -> "AinZ", "Ainz t*liåt", ...): a common start, one name inside
+/// the other, mostly the same letters, or too little readable to tell them apart.
+fn maybe_same(a: &str, b: &str) -> bool {
+    let (ca, cb): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let short = ca.len().min(cb.len());
+    if short < 3 {
+        return true;
+    }
+    let prefix = ca.iter().zip(&cb).take_while(|(x, y)| x == y).count();
+    if prefix >= 4 || (prefix >= 3 && short <= 4) || a.contains(b) || b.contains(a) {
+        return true;
+    }
+    // The start of one inside the other (a stray letter in front: "eAinz").
+    let head = |c: &[char]| c.iter().take(4).collect::<String>();
+    if short >= 4 && (b.contains(&head(&ca)) || a.contains(&head(&cb))) {
+        return true;
+    }
+    1.0 - levenshtein(&ca, &cb) as f32 / ca.len().max(cb.len()) as f32 >= 0.6
 }
 
 /// What the kill feed showed since the last frame.
@@ -134,34 +256,98 @@ pub enum Seen {
     Death,
 }
 
-/// Remembers recent rows so a row seen in many frames counts once.
+/// A row of the player's own kills, followed over the frames it is on screen.
+struct Track {
+    victim: String,
+    first: Instant,
+    last: Instant,
+    reads: u32,
+    counted: bool,
+}
+
+/// A row read within this time is still on screen (OCR misses it in some frames).
+const VISIBLE: Duration = Duration::from_secs(3);
+/// A row counts once it was read in a second frame within this time: a single frame may be
+/// caught mid-animation and pair the wrong names.
+const CONFIRM: Duration = Duration::from_millis(1500);
+
+/// Turns kill feed rows into kills and deaths, each counted once.
 #[derive(Default)]
 pub struct Feed {
-    kills: Vec<(String, Instant)>,
+    tracks: Vec<Track>,
+    /// Death row read once, waiting for a second read.
+    death_seen: Option<Instant>,
     death: Option<Instant>,
 }
 
 impl Feed {
     pub fn update(&mut self, rows: &[(String, String)], me: &str, now: Instant) -> Vec<Seen> {
-        self.kills.retain(|(_, t)| now.duration_since(*t) < SAME_ROW);
+        self.tracks.retain(|t| {
+            now.duration_since(t.last) < SAME_ROW && (t.counted || now.duration_since(t.first) <= CONFIRM)
+        });
         let mut out = Vec::new();
+        let mut mine = Vec::new();
+        let mut died = false;
         for (left, right) in rows {
-            if same_name(left, me) && !same_name(right, me) {
-                let victim = normalize(right);
-                let known = self.kills.iter_mut().find(|(v, _)| same_victim(v, &victim));
-                match known {
-                    Some(k) => k.1 = now,
-                    None => {
-                        self.kills.push((victim, now));
-                        out.push(Seen::Kill);
+            let (me_left, me_right) = (is_name(left, me), is_name(right, me));
+            if me_left && !me_right {
+                mine.push(normalize(right));
+            } else if me_right && !me_left && left.chars().filter(|c| c.is_alphanumeric()).count() >= 2 {
+                // A real killer name (Riot names have at least 3 characters), not a stray mark.
+                died = true;
+            }
+        }
+        // Each row belongs to at most one track: sure matches first, then likely ones.
+        let mut used = vec![false; self.tracks.len()];
+        let mut open: Vec<&String> = Vec::new();
+        for v in &mine {
+            let hit = (0..self.tracks.len()).find(|&i| !used[i] && same_victim(&self.tracks[i].victim, v));
+            match hit {
+                Some(i) => used[i] = true,
+                None => open.push(v),
+            }
+            if let Some(i) = hit {
+                self.read(i, now, &mut out);
+            }
+        }
+        for v in open {
+            let hit = (0..self.tracks.len())
+                .filter(|&i| !used[i] && now.duration_since(self.tracks[i].last) <= VISIBLE && maybe_same(&self.tracks[i].victim, v))
+                .max_by_key(|&i| self.tracks[i].last);
+            match hit {
+                Some(i) => {
+                    used[i] = true;
+                    self.read(i, now, &mut out);
+                }
+                None => {
+                    self.tracks.push(Track { victim: v.clone(), first: now, last: now, reads: 1, counted: false });
+                    used.push(true);
+                }
+            }
+        }
+        if died {
+            match self.death_seen {
+                Some(t) if now.duration_since(t) <= CONFIRM => {
+                    self.death_seen = None;
+                    if self.death.map_or(true, |d| now.duration_since(d) > SAME_ROW) {
+                        self.death = Some(now);
+                        out.push(Seen::Death);
                     }
                 }
-            } else if same_name(right, me) && self.death.map_or(true, |t| now.duration_since(t) > SAME_ROW) {
-                self.death = Some(now);
-                out.push(Seen::Death);
+                _ => self.death_seen = Some(now),
             }
         }
         out
+    }
+
+    fn read(&mut self, i: usize, now: Instant, out: &mut Vec<Seen>) {
+        let t = &mut self.tracks[i];
+        t.last = now;
+        t.reads += 1;
+        if !t.counted && t.reads >= 2 {
+            t.counted = true;
+            out.push(Seen::Kill);
+        }
     }
 }
 
@@ -263,7 +449,9 @@ fn session(hwnd: isize, ffmpeg: PathBuf, me: &NameFn, window: &WindowFn, active:
         let Ok(words) = recognize(&engine, &frame, ow, oh) else { continue };
         for seen in feed.update(&rows(&words), &name, Instant::now()) {
             match seen {
-                Seen::Kill => events::kill(Game::Valorant, None, false, Duration::from_secs(25)),
+                // Kills of a round belong together: the group ends with the round or the death,
+                // the long wait only covers a missed round end.
+                Seen::Kill => events::kill(Game::Valorant, None, false, Duration::from_secs(60)),
                 Seen::Death => {
                     log::info!("valorant: death");
                     events::finish(Game::Valorant);
@@ -313,11 +501,16 @@ mod tests {
 
     #[test]
     fn names_tolerate_ocr_mistakes() {
-        assert!(same_name("TestPIayer", "TestPlayer"));
-        assert!(same_name("Test Player", "TestPlayer"));
-        assert!(same_name("Ka1zen", "Kaizen"));
-        assert!(!same_name("Enemy", "TestPlayer"));
-        assert!(!same_name("Bo", "Bob"));
+        assert!(is_name("TestPIayer", "TestPlayer"));
+        assert!(is_name("Test Player", "TestPlayer"));
+        assert!(is_name("Ka1zen", "Kaizen"));
+        assert!(!is_name("Enemy", "TestPlayer"));
+        assert!(!is_name("Bo", "Bob"));
+        // Short names exactly; stray words from icons next to it do not matter.
+        assert!(is_name("Luna", "Luna") && is_name("h Luna", "Luna") && is_name("hLuna", "Luna"));
+        assert!(!is_name("Lunatic", "Luna") && !is_name("Lina", "Luna") && !is_name("Leloch", "Luna"));
+        // The multikill count is no name.
+        assert_eq!((numeral("111"), numeral("11"), numeral("lV"), numeral("V"), numeral("Luna")), (Some(3), Some(2), Some(4), Some(5), None));
     }
 
     #[test]
@@ -325,13 +518,94 @@ mod tests {
         let mut f = Feed::default();
         let t0 = Instant::now();
         let me = "TestPlayer";
-        let one = vec![("TestPlayer".to_string(), "BotA".to_string())];
-        assert_eq!(f.update(&one, me, t0), vec![Seen::Kill]);
-        assert_eq!(f.update(&one, me, t0 + Duration::from_millis(250)), vec![]);
-        let two = vec![one[0].clone(), ("TestPIayer".to_string(), "BotB".to_string())];
-        assert_eq!(f.update(&two, me, t0 + Duration::from_secs(1)), vec![Seen::Kill]);
-        let dead = vec![("Enemy".to_string(), "TestPlayer".to_string())];
-        assert_eq!(f.update(&dead, me, t0 + Duration::from_secs(2)), vec![Seen::Death]);
-        assert_eq!(f.update(&dead, me, t0 + Duration::from_secs(3)), vec![]);
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let row = |l: &str, r: &str| (l.to_string(), r.to_string());
+        // A row counts once it is read in a second frame, and only once.
+        let one = vec![row("TestPlayer", "BotA")];
+        assert_eq!(f.update(&one, me, ms(0)), vec![]);
+        assert_eq!(f.update(&one, me, ms(250)), vec![Seen::Kill]);
+        assert_eq!(f.update(&one, me, ms(500)), vec![]);
+        let two = vec![one[0].clone(), row("TestPIayer", "BotB")];
+        assert_eq!(f.update(&two, me, ms(1000)), vec![]);
+        assert_eq!(f.update(&two, me, ms(1250)), vec![Seen::Kill]);
+        assert_eq!(f.update(&two, me, ms(4000)), vec![]);
+        // A name in another alphabet, read differently in every frame, is one kill.
+        for (i, v) in ["AinZ t*liåt", "AinZ", "_ - Ainz t!$liåt", "Ainz", "e Ainz"].iter().enumerate() {
+            let k = f.update(&[row("TestPlayer", v)], me, ms(5000 + 250 * i as u64));
+            assert_eq!(k, if i == 1 { vec![Seen::Kill] } else { vec![] }, "{v}");
+        }
+        // A wrong pair from a single frame (caught mid-animation) does not count.
+        assert_eq!(f.update(&[row("TestPlayer", "Hush")], me, ms(7000)), vec![]);
+        assert_eq!(f.update(&[], me, ms(7250)), vec![]);
+        assert_eq!(f.update(&[], me, ms(9000)), vec![]);
+        // Death: also read twice.
+        let dead = vec![row("Enemy", "TestPlayer")];
+        assert_eq!(f.update(&dead, me, ms(9250)), vec![]);
+        assert_eq!(f.update(&dead, me, ms(9500)), vec![Seen::Death]);
+        assert_eq!(f.update(&dead, me, ms(10000)), vec![]);
+    }
+
+    #[test]
+    fn multikill_count_is_no_killer() {
+        // "III" next to the player's own kill, read as "111" and a bit higher than the names:
+        // it must not turn into "111 killed TestPlayer".
+        let words = vec![word("111", 702.0, 123.0), word("TestPlayer", 873.0, 116.0), word("-", 1100.0, 120.0)];
+        assert!(rows(&words).is_empty());
+        let words = vec![word("111", 702.0, 123.0), word("TestPlayer", 873.0, 118.0), word("Bot", 1258.0, 120.0)];
+        assert_eq!(rows(&words), vec![("TestPlayer".to_string(), "Bot".to_string())]);
+    }
+
+    /// A recorded VALORANT clip through the same capture size, OCR and feed as in the game.
+    /// Not part of the normal run (needs a clip):
+    /// CLIPTOOL_VALO_CLIP=<mp4> CLIPTOOL_VALO_NAME=<riot name> cargo test --release real_clip -- --ignored --nocapture
+    /// Optional CLIPTOOL_VALO_KILLS=<n> checks the count.
+    #[test]
+    #[ignore]
+    fn real_clip() {
+        let (Ok(clip), Ok(name)) = (std::env::var("CLIPTOOL_VALO_CLIP"), std::env::var("CLIPTOOL_VALO_NAME")) else { return };
+        let ff = crate::util::find_ffmpeg("").unwrap();
+        let p = crate::exports::probe(&ff, std::path::Path::new(&clip)).unwrap();
+        let (w, h) = (p.width, p.height);
+        let (l, t) = ((w as f64 * AREA.0) as u32, (h as f64 * AREA.1) as u32);
+        let (r, b) = ((w as f64 * (1.0 - AREA.2)) as u32, (h as f64 * (1.0 - AREA.3)) as u32);
+        let (rw, rh) = (w - l - r, h - t - b);
+        let scale = if h <= 1440 { 2.0 } else { 1.0 };
+        let (ow, oh) = (((rw as f64 * scale) as u32) & !1, ((rh as f64 * scale) as u32) & !1);
+        let raw = hidden_command(&ff)
+            .args(["-v", "error", "-i", &clip, "-vf",
+                   &format!("fps=4,crop={rw}:{rh}:{l}:{t},scale={ow}:{oh}:flags=bicubic,format=bgra"), "-f", "rawvideo", "pipe:1"])
+            .output()
+            .unwrap()
+            .stdout;
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        }
+        let engine = ocr_engine().unwrap();
+        let size = (ow * oh * 4) as usize;
+        let t0 = Instant::now();
+        let mut feed = Feed::default();
+        let mut kills = 0;
+        for (i, frame) in raw.chunks_exact(size).enumerate() {
+            let words = recognize(&engine, frame, ow, oh).unwrap();
+            let rs = rows(&words);
+            let at = i as f64 / 4.0;
+            if std::env::var("CLIPTOOL_VALO_WORDS").ok().and_then(|v| v.split_once('-').map(|(x, y)| (x.parse::<f64>().unwrap(), y.parse::<f64>().unwrap())))
+                .map_or(false, |(x, y)| at >= x && at <= y) {
+                let ws: Vec<String> = words.iter().map(|w| format!("{}@{:.0},{:.0} w{:.0} h{:.0}", w.text, w.x, w.y, w.w, w.h)).collect();
+                println!("{at:6.2} s words: {}", ws.join(" | "));
+                println!("{at:6.2} s rows: {rs:?}");
+            }
+            let now = t0 + Duration::from_millis(250 * i as u64);
+            for seen in feed.update(&rs, &name, now) {
+                if seen == Seen::Kill {
+                    kills += 1;
+                }
+                println!("{:6.2} s  {seen:?}  rows: {rs:?}", i as f64 / 4.0);
+            }
+        }
+        println!("{clip}: {kills} kills");
+        if let Ok(want) = std::env::var("CLIPTOOL_VALO_KILLS") {
+            assert_eq!(kills, want.parse::<u32>().unwrap(), "{clip}");
+        }
     }
 }

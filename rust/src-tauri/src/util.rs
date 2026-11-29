@@ -300,3 +300,11 @@ pub fn real_path(p: &Path) -> PathBuf {
     }
     p.to_path_buf()
 }
+
+/// Tests that use the speakers or the microphone take turns: a test tone would reach the
+/// speech recognizer of another test.
+#[cfg(test)]
+pub fn audio_test_turn() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}

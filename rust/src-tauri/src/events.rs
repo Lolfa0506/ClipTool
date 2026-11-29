@@ -21,8 +21,11 @@ pub const CS2_PORT: u16 = 27532;
 const CFG_NAME: &str = "gamestate_integration_cliptool.cfg";
 /// Seconds before the first kill that belong in the clip.
 const PRE_ROLL: u64 = 6;
-/// A group never runs longer than this (then it is decided anyway).
-const MAX_GROUP: Duration = Duration::from_secs(120);
+/// A group never runs longer than this (then it is decided anyway). VALORANT: a whole round
+/// (100 s plus 45 s after the spike is planted).
+fn max_group(game: Game) -> Duration {
+    Duration::from_secs(if game == Game::Valorant { 150 } else { 120 })
+}
 
 /// Called with (label, clip seconds) when an auto clip is due.
 pub type SaveFn = Arc<dyn Fn(String, u32) + Send + Sync>;
@@ -71,7 +74,7 @@ pub fn kill(game: Game, total: Option<u32>, knife: bool, wait: Duration) {
         Some(cur) if cur.game == game => {
             cur.kills = total.unwrap_or(cur.kills + 1).max(cur.kills);
             cur.knife |= knife;
-            cur.due = (now + wait).min(cur.first + MAX_GROUP);
+            cur.due = (now + wait).min(cur.first + max_group(game));
         }
         _ => {
             *g = Some(Group { game, first: now, kills: total.unwrap_or(1).max(1), knife, due: now + wait });
