@@ -18,7 +18,8 @@ BENUTZEN
    Ist das Spiel beendet, stoppt die Aufnahme wieder.
 3. Nach einem guten Moment Alt + F8 drücken. Ein kurzer Ton bestätigt.
    Alt + F6 speichert einen langen Clip (2 Minuten), Alt + F7 macht einen Screenshot.
-   In CS2 und League of Legends speichert ClipTool Kills und Aces sogar von selbst.
+   In VALORANT, CS2 und League of Legends speichert ClipTool Kills und Aces sogar von selbst
+   (VALORANT: in den Einstellungen deinen Riot-Namen eintragen, Streamer-Modus im Spiel aus).
 4. Clips stehen in ClipTool unter "Clips" und im Ordner Videos\Clips.
    Dort kannst du sie abspielen, zuschneiden und mit "Kopieren" direkt in Discord einfügen.
 

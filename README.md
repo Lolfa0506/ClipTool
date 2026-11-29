@@ -20,7 +20,7 @@ Clipping-App für Games unter Windows. ClipTool nimmt im Hintergrund auf, währe
 - **Automatisch:** Aufgenommen wird der Monitor, auf dem das Spiel läuft. Die Bitrate passt sich an Bildrate und Auflösung an. Clips heißen nach dem Spiel, z. B. `VALORANT_2026-11-28_21-40-12.mp4`.
 - **Galerie und Player:** Vorschaubilder, Suche, Filter nach Spiel. Bildgenauer Zuschnitt, Kopieren zum Einfügen in Discord.
 - **Sprachen:** Deutsch und Englisch. **Designs:** Wie Windows, Dunkel, Hell, OLED, Nord.
-- **Automatische Kill-Clips** in CS2 und League of Legends, **Screenshot-Hotkey**, **zweiter Hotkey** für lange Clips.
+- **Automatische Kill-Clips** in CS2, League of Legends und VALORANT (wählbar: 1K bis Ace, Knife in CS2), **Screenshot-Hotkey**, **zweiter Hotkey** für lange Clips.
 - **Exporte:** für Discord unter 10 MB, Hochformat 9:16, GIF, Montage. **An Discord senden** per Webhook.
 - **Favoriten, Tags, Sortierung**, automatisches Aufräumen alter Clips, Hinweis im Spiel beim Speichern.
 

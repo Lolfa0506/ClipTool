@@ -16,6 +16,7 @@ mod recorder;
 mod share;
 mod updater;
 mod util;
+mod valorant;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1059,6 +1060,7 @@ fn main() {
                 *state(&handle).cs2_status.lock().unwrap() = events::install_cs2();
             }
             let (hs, ha, hr) = (handle.clone(), handle.clone(), handle.clone());
+            let (hv, hw, hn, hf) = (handle.clone(), handle.clone(), handle.clone(), handle.clone());
             events::start(
                 // `secs` covers the whole group of kills plus a few seconds before the first one.
                 Arc::new(move |label: String, secs: u32| save_clip_flow(hs.clone(), Some(secs.max(10)), Some(label))),
@@ -1069,8 +1071,24 @@ fn main() {
                 }),
                 Arc::new(move |game: &str| {
                     let cfg = state(&hr).cfg.lock().unwrap().clone();
-                    if game == "lol" { cfg.auto_lol } else { cfg.auto_cs2 }
+                    match game {
+                        "lol" => cfg.auto_lol,
+                        "valorant" => cfg.auto_valorant,
+                        _ => cfg.auto_cs2,
+                    }
                 }),
+            );
+            valorant::start(
+                Arc::new(move || {
+                    let st = state(&hv);
+                    let on = st.cfg.lock().unwrap().auto_clips;
+                    on && st.recorder.running()
+                }),
+                Arc::new(move || {
+                    state(&hw).game.lock().unwrap().as_ref().filter(|g| g.name == "VALORANT").map(|g| g.hwnd)
+                }),
+                Arc::new(move || state(&hn).cfg.lock().unwrap().riot_name.clone()),
+                Arc::new(move || state(&hf).recorder.ensure_ffmpeg().ok()),
             );
             let watcher = handle.clone();
             std::thread::spawn(move || game_watch(watcher));

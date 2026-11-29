@@ -89,6 +89,9 @@ pub struct Config {
     /// Kill moments that become clips, per game: "knife", "1k", "2k", "3k", "4k", "ace".
     pub auto_cs2: Vec<String>,
     pub auto_lol: Vec<String>,
+    pub auto_valorant: Vec<String>,
+    /// Riot name (without #tag) as shown in VALORANT's kill feed.
+    pub riot_name: String,
     // sharing and storage
     /// Discord webhook URL for "send to Discord" (empty = off).
     pub discord_webhook: String,
@@ -137,6 +140,8 @@ impl Default for Config {
             auto_clips: true,
             auto_cs2: ["3k", "4k", "ace", "knife"].map(String::from).to_vec(),
             auto_lol: ["3k", "4k", "ace"].map(String::from).to_vec(),
+            auto_valorant: ["3k", "4k", "ace"].map(String::from).to_vec(),
+            riot_name: String::new(),
             discord_webhook: String::new(),
             cleanup_days: 0,
             cleanup_max_gb: 0,

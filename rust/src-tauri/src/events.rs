@@ -5,7 +5,8 @@
 //!   clip is decided when the player dies, the round ends, or 25 s pass without a kill.
 //! - League of Legends: Live Client Data API on https://127.0.0.1:2999 while a match runs.
 //!   Kills are counted over the multikill window (11 s, 31 s from a quadra kill).
-//! - VALORANT has no such interface (its log has no kills), so it is not supported.
+//! - VALORANT has no such interface (its log has no kills): see valorant.rs, which reads the
+//!   kill feed on screen and calls `kill` / `finish` here.
 //!
 //! Categories: "knife" (CS2), "1k", "2k", "3k", "4k", "ace" (5 kills / pentakill). A clip
 //! starts a few seconds before the first kill, so a 4K spread over 30 s is complete.
@@ -34,6 +35,7 @@ pub type RulesFn = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
 pub enum Game {
     Cs2,
     Lol,
+    Valorant,
 }
 
 impl Game {
@@ -41,6 +43,7 @@ impl Game {
         match self {
             Game::Cs2 => "cs2",
             Game::Lol => "lol",
+            Game::Valorant => "valorant",
         }
     }
 }
@@ -61,7 +64,7 @@ fn group() -> &'static Mutex<Option<Group>> {
 }
 
 /// The local player got a kill; `total` = kills in this group so far (if the game tells).
-fn kill(game: Game, total: Option<u32>, knife: bool, wait: Duration) {
+pub fn kill(game: Game, total: Option<u32>, knife: bool, wait: Duration) {
     let now = Instant::now();
     let mut g = group().lock().unwrap();
     match g.as_mut() {
@@ -78,7 +81,7 @@ fn kill(game: Game, total: Option<u32>, knife: bool, wait: Duration) {
 }
 
 /// No more kills possible for now (death, round over): decide right away.
-fn finish(game: Game) {
+pub fn finish(game: Game) {
     if let Some(cur) = group().lock().unwrap().as_mut() {
         if cur.game == game {
             cur.due = Instant::now();

@@ -132,7 +132,8 @@ Object.assign(STR.de, {
   exp_gif: "GIF (max. 15 s)", exp_send: "An Discord senden", exporting: "Exportiere …", discord_ready: "Kopiert – in Discord mit Strg+V einfügen",
   sending: "Sende an Discord …", sent: "An Discord gesendet", crop_hint: "Ausschnitt mit der Maus verschieben", crop_save: "Hochformat speichern",
   g_auto: "Automatische Clips", s_autoclips: "Kills automatisch clippen", h_autoclips: "Nur die angehakten Momente werden gespeichert",
-  h_auto_valo: "VALORANT gibt keine Kill-Ereignisse heraus – dort per Hotkey clippen", not_possible: "Nicht möglich",
+  h_auto_valo: "Liest den Killfeed am Bildschirm – Streamer-Modus im Spiel ausschalten",
+  s_riot_name: "Dein Riot-Name", h_riot_name: "Für VALORANT: so wie er im Killfeed steht, ohne #Tag", riot_name_ph: "Name",
   cs2_ok: "CS2 eingerichtet – aktiv ab dem nächsten CS2-Start", cs2_missing: "CS2 nicht gefunden", cs2_error: "CS2: {e}",
   g_share: "Teilen", s_webhook: "Discord-Webhook", h_webhook: "Server-Einstellungen → Integrationen → Webhooks → URL kopieren",
   g_storage: "Speicher", s_cleanup_days: "Alte Clips löschen", s_cleanup_gb: "Ordner höchstens", h_cleanup: "Favoriten werden nie gelöscht, alles landet im Papierkorb",
@@ -154,7 +155,8 @@ Object.assign(STR.en, {
   exp_gif: "GIF (max. 15 s)", exp_send: "Send to Discord", exporting: "Exporting …", discord_ready: "Copied – paste into Discord with Ctrl+V",
   sending: "Sending to Discord …", sent: "Sent to Discord", crop_hint: "Drag the frame to choose the cut-out", crop_save: "Save vertical",
   g_auto: "Automatic clips", s_autoclips: "Clip kills automatically", h_autoclips: "Only the moments you pick are saved",
-  h_auto_valo: "VALORANT does not expose kill events – use the hotkey there", not_possible: "Not possible",
+  h_auto_valo: "Reads the kill feed on screen – turn off streamer mode in the game",
+  s_riot_name: "Your Riot name", h_riot_name: "For VALORANT: as shown in the kill feed, without #tag", riot_name_ph: "Name",
   cs2_ok: "CS2 set up – active from the next CS2 start", cs2_missing: "CS2 not found", cs2_error: "CS2: {e}",
   g_share: "Sharing", s_webhook: "Discord webhook", h_webhook: "Server settings → Integrations → Webhooks → Copy URL",
   g_storage: "Storage", s_cleanup_days: "Delete old clips", s_cleanup_gb: "Folder at most", h_cleanup: "Favorites are never deleted; everything goes to the recycle bin",
@@ -959,7 +961,8 @@ function buildSettings() {
       row(t("s_autoclips"), t("h_autoclips"), sw("auto_clips")),
       row("Counter-Strike 2", cs2Text, chips("cs2", [["knife", "Knife"], ["1k", "1K"], ["2k", "2K"], ["3k", "3K"], ["4k", "4K"], ["ace", "Ace"]])),
       row("League of Legends", "", chips("lol", [["1k", "Kill"], ["2k", "Double"], ["3k", "Triple"], ["4k", "Quadra"], ["ace", "Penta"]])),
-      row("VALORANT", t("h_auto_valo"), `<span class="muted">${esc(t("not_possible"))}</span>`),
+      row("VALORANT", t("h_auto_valo"), chips("valorant", [["1k", "1K"], ["2k", "2K"], ["3k", "3K"], ["4k", "4K"], ["ace", "Ace"]])),
+      row(t("s_riot_name"), t("h_riot_name"), `<input id="riot_name" class="narrow" style="width:200px" placeholder="${esc(t("riot_name_ph"))}" spellcheck="false">`),
     ]) +
     group(t("g_video"), [
       row(t("s_monitor"), "", `${sel("monitor", monOpts)}<button id="preview" class="ghost">${esc(t("preview"))}</button>`),
@@ -1028,7 +1031,8 @@ function fillSettings() {
   for (const k of ["draw_mouse", "game_audio", "mic", "start_buffer_on_launch", "sound_feedback", "auto_game", "bitrate_auto",
     "update_check", "overlay", "auto_clips", "capture_window", "separate_tracks"]) $(`#${k}`).checked = c[k];
   $("#monitor").value = c.monitor_auto ? "auto" : String(c.monitor);
-  for (const [game, list] of [["cs2", c.auto_cs2 || []], ["lol", c.auto_lol || []]]) {
+  $("#riot_name").value = c.riot_name || "";
+  for (const [game, list] of [["cs2", c.auto_cs2 || []], ["lol", c.auto_lol || []], ["valorant", c.auto_valorant || []]]) {
     $$(`.chips[data-game="${game}"] .chip-opt`).forEach((b) => b.classList.toggle("on", list.includes(b.dataset.cat)));
   }
   $("#autostart").checked = autostartSaved;
@@ -1112,6 +1116,8 @@ function collect() {
     auto_clips: $("#auto_clips").checked,
     auto_cs2: $$('.chips[data-game="cs2"] .chip-opt.on').map((b) => b.dataset.cat),
     auto_lol: $$('.chips[data-game="lol"] .chip-opt.on').map((b) => b.dataset.cat),
+    auto_valorant: $$('.chips[data-game="valorant"] .chip-opt.on').map((b) => b.dataset.cat),
+    riot_name: $("#riot_name").value.split("#")[0].trim(),
     discord_webhook: $("#discord_webhook").value.trim(),
     cleanup_days: n("cleanup_days"),
     cleanup_max_gb: n("cleanup_max_gb"),
