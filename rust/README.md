@@ -9,6 +9,21 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.8
+
+- **Puffer im Arbeitsspeicher** (`buffer.rs`): ffmpeg schreibt einen MPEG-TS-Strom nach stdout. ClipTool schneidet ihn an jedem Video-Keyframe (alle 2 s) in Stücke und hält die neuesten im RAM; ein Clip kopiert sie nur in eine MP4. „Automatisch“ nimmt den RAM, wenn der Puffer höchstens 2 GB und ein Sechstel des Arbeitsspeichers braucht, sonst wie bisher Dateien auf der SSD.
+- **HDR** (`display.rs`, `recorder.rs`): Ist der Monitor im HDR-Modus (DXGI-Farbraum G2084), kommt das Bild mit 10 Bit und wird auf der Grafikkarte per `libplacebo` (BT.2390) in normales Video umgerechnet. Geht das nicht (kein Vulkan), startet die Aufnahme ohne Umrechnung.
+- **Leistungsprofile**: Leistung, Ausgewogen, Qualität (NVENC p2/p5/p7, AMF speed/balanced/quality, Quick Sync und x264 entsprechend).
+- **Ton pro App** (`proc_audio.rs`, `audio.rs`): Mit „Nur Spiel und Sprach-Chat“ nimmt ClipTool per WASAPI-Process-Loopback nur das Spiel (mit allen Unterprozessen) und Sprach-Apps (Discord, TeamSpeak, Mumble, Guilded) auf; Spotify, Browser und Systemtöne bleiben draußen. Mit getrennten Spuren hat ein Clip vier Tonspuren: Mix, Spiel, Mikrofon, Sprach-Chat.
+- **Rauschfilter** fürs Mikrofon: RNNoise (`nnnoiseless`), „Stark“ schaltet zusätzlich Pausen stumm.
+- **Sessions**: Nimmt die ganze Session auf (Knopf, Hotkey oder automatisch pro Spiel). Die fertigen Puffer-Stücke werden laufend in eine Datei geschrieben und am Ende ohne Neu-Kodierung zu `…_Session.mp4`; Marker kommen mit.
+- **Live-Stream** zu Twitch, YouTube oder einem eigenen RTMP-Server: ein zweiter Encoder (eigene Auflösung, Bildrate, Bitrate) über ffmpegs `tee`-Muxer. Bricht die Verbindung ab, läuft die Aufnahme weiter und die Seitenleiste zeigt den Fehler. Der Stream-Schlüssel steht in keinem Log.
+- **Sprachbefehl** (`voice.rs`): „Clip das“, „Clip speichern“ (Englisch: „clip that“, „save clip“) über die Windows-Spracherkennung mit fester Grammatik, komplett auf dem PC.
+- **Editor**: Tempo 0,25× bis 4× (schneller behält die Tonhöhe, `atempo`), weiche Rampen, Rückwärts (bis 10 s), Sticker (Emojis oder eigene Bilder, im Player verschiebbar) und Sound-Effekte (Hitmarker, Airhorn, Boom, Whoosh, Ding – von ffmpeg erzeugt – oder eigene Sounds).
+- **Teilen-Link** (`upload.rs`): Lädt den Clip (oder den Zuschnitt) zu Litterbox (72 Stunden) oder Catbox hoch und kopiert den Link. Zu große Clips werden vorher verkleinert. Beim ersten Mal fragt ClipTool nach.
+- **Sofort-Replay** (`replay.rs`, `ui/replay.html`): Hotkey (Standard Alt + F12) spielt die letzten Sekunden in einem kleinen Fenster unten rechts über dem Spiel; das Fenster nimmt keinen Fokus und lässt Klicks durch.
+- Tests ohne Bildschirm und Mikrofon: `CLIPTOOL_TEST_SOURCE=1` (oder `hdr`) und `CLIPTOOL_TEST_AUDIO=1` ersetzen Bild und Ton durch Testsignale, `CLIPTOOL_UPLOAD_URL` lenkt Uploads auf einen lokalen Server.
+
 ## Neu in 2.7
 
 - **Marker** (`recorder.rs`): Der Hotkey (Standard Alt + F5) merkt sich das Puffer-Segment und die Sekunde darin. Beim Speichern landen die Marker, die in den Clip fallen, in `library.json`; der Player zeigt sie als gelbe Rauten, **M** / **Umschalt + M** springen hin.

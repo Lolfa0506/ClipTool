@@ -1,0 +1,272 @@
+//! Replay buffer in memory (instead of 2-second files on the disk).
+//!
+//! ffmpeg writes one MPEG-TS stream to stdout. It is cut into chunks at every video keyframe
+//! (the encoder places one every 2 seconds), so a chunk is exactly what a segment file used to
+//! be. Joining chunks byte by byte gives a valid stream again; saving a clip only copies them
+//! into an MP4 container. The newest chunks are kept, the rest is dropped.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+/// PID of the video stream: ffmpeg numbers the streams from here (`-mpegts_start_pid 256`) and
+/// the video is mapped first.
+pub const VIDEO_PID: u16 = 256;
+const PKT: usize = 188;
+
+#[derive(Clone)]
+pub struct Chunk {
+    pub num: u64,
+    /// When its first packet arrived (about when the keyframe was captured).
+    pub start: SystemTime,
+    pub data: Arc<Vec<u8>>,
+}
+
+/// Cuts a transport stream into chunks that each begin with a video keyframe.
+pub struct Splitter {
+    partial: Vec<u8>,
+    current: Option<(u64, SystemTime, Vec<u8>)>,
+    next_num: u64,
+    pmt_pid: Option<u16>,
+    pat: Option<Vec<u8>>,
+    pmt: Option<Vec<u8>>,
+}
+
+fn pid(p: &[u8]) -> u16 {
+    (((p[1] & 0x1f) as u16) << 8) | p[2] as u16
+}
+
+fn payload_start(p: &[u8]) -> bool {
+    p[1] & 0x40 != 0
+}
+
+/// Packet carries the random access flag (ffmpeg sets it on the first packet of a keyframe).
+fn random_access(p: &[u8]) -> bool {
+    let afc = (p[3] >> 4) & 3;
+    (afc == 2 || afc == 3) && p[4] > 0 && p[5] & 0x40 != 0
+}
+
+/// PMT PID from a PAT packet.
+fn pmt_pid_of(p: &[u8]) -> Option<u16> {
+    let afc = (p[3] >> 4) & 3;
+    let mut i = 4;
+    if afc == 2 || afc == 3 {
+        i += 1 + p[4] as usize;
+    }
+    if !payload_start(p) || i >= PKT {
+        return None;
+    }
+    i += 1 + p[i] as usize; // pointer field
+    // table_id(1) section_length(2) ts_id(2) version(1) section(1) last_section(1), then programs
+    let start = i + 8;
+    let len = (((p.get(i + 1)? & 0x0f) as usize) << 8) | *p.get(i + 2)? as usize;
+    let end = (i + 3 + len).saturating_sub(4).min(PKT); // without CRC
+    let mut j = start;
+    while j + 4 <= end {
+        let program = ((p[j] as u16) << 8) | p[j + 1] as u16;
+        let pid = (((p[j + 2] & 0x1f) as u16) << 8) | p[j + 3] as u16;
+        if program != 0 {
+            return Some(pid);
+        }
+        j += 4;
+    }
+    None
+}
+
+impl Default for Splitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Splitter {
+    pub fn new() -> Self {
+        Splitter { partial: Vec::new(), current: None, next_num: 0, pmt_pid: None, pat: None, pmt: None }
+    }
+
+    /// PAT and PMT, to put in front of chunks when they are written out (a chunk may begin
+    /// before the stream repeats them).
+    pub fn header(&self) -> Vec<u8> {
+        let mut h = Vec::with_capacity(2 * PKT);
+        if let (Some(a), Some(b)) = (&self.pat, &self.pmt) {
+            h.extend_from_slice(a);
+            h.extend_from_slice(b);
+        }
+        h
+    }
+
+    /// Number and start of the chunk being written right now.
+    pub fn current(&self) -> Option<(u64, SystemTime)> {
+        self.current.as_ref().map(|c| (c.0, c.1))
+    }
+
+    /// Feed bytes from ffmpeg. Returns the chunks this data completed.
+    pub fn feed(&mut self, data: &[u8], now: SystemTime) -> Vec<Chunk> {
+        self.partial.extend_from_slice(data);
+        let mut done = Vec::new();
+        let mut i = 0;
+        while i + PKT <= self.partial.len() {
+            if self.partial[i] != 0x47 {
+                // Lost sync (should not happen on a pipe): look for the next packet start.
+                i += 1;
+                continue;
+            }
+            let p: Vec<u8> = self.partial[i..i + PKT].to_vec();
+            let id = pid(&p);
+            if id == 0 {
+                if let Some(pm) = pmt_pid_of(&p) {
+                    self.pmt_pid = Some(pm);
+                }
+                self.pat = Some(p.clone());
+            } else if Some(id) == self.pmt_pid && payload_start(&p) {
+                self.pmt = Some(p.clone());
+            }
+            if id == VIDEO_PID && payload_start(&p) && random_access(&p) {
+                if let Some((num, start, bytes)) = self.current.take() {
+                    done.push(Chunk { num, start, data: Arc::new(bytes) });
+                }
+                self.current = Some((self.next_num, now, Vec::with_capacity(4 << 20)));
+                self.next_num += 1;
+            }
+            if let Some(c) = self.current.as_mut() {
+                c.2.extend_from_slice(&p);
+            }
+            i += PKT;
+        }
+        self.partial.drain(..i);
+        done
+    }
+
+    /// The chunk still being written (at the end of the stream).
+    pub fn finish(&mut self) -> Option<Chunk> {
+        self.current.take().map(|(num, start, bytes)| Chunk { num, start, data: Arc::new(bytes) })
+    }
+}
+
+/// The newest chunks, at most `keep` of them and at most `max_bytes`.
+pub struct Ring {
+    pub chunks: VecDeque<Chunk>,
+    bytes: usize,
+    pub keep: usize,
+    pub max_bytes: usize,
+}
+
+impl Ring {
+    pub fn new(keep: usize, max_bytes: usize) -> Self {
+        Ring { chunks: VecDeque::new(), bytes: 0, keep: keep.max(2), max_bytes }
+    }
+
+    pub fn push(&mut self, c: Chunk) {
+        self.bytes += c.data.len();
+        self.chunks.push_back(c);
+        while self.chunks.len() > self.keep || (self.bytes > self.max_bytes && self.chunks.len() > 2) {
+            if let Some(old) = self.chunks.pop_front() {
+                self.bytes -= old.data.len();
+            }
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+/// Memory for the buffer: `seconds` of video at `bitrate_mbps` (the encoder's upper limit),
+/// with 15 % headroom and the audio.
+pub fn estimate_bytes(seconds: u32, bitrate_mbps: u32) -> u64 {
+    let per_s = bitrate_mbps as u64 * 1_000_000 / 8 + 40_000;
+    per_s * seconds as u64 * 115 / 100
+}
+
+/// Physical memory of this PC in bytes (0 if unknown).
+pub fn total_ram() -> u64 {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() { m.ullTotalPhys } else { 0 }
+}
+
+/// Keep the buffer in memory? "ram" / "disk" as set; "auto": in memory if it needs at most
+/// 2 GB and at most a sixth of the PC's memory, otherwise on the disk.
+pub fn use_ram(setting: &str, seconds: u32, bitrate_mbps: u32, ram: u64) -> bool {
+    match setting {
+        "ram" => true,
+        "disk" => false,
+        _ => {
+            let need = estimate_bytes(seconds, bitrate_mbps);
+            need <= 2_000_000_000 && (ram == 0 || need <= ram / 6)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::hidden_command;
+
+    fn ts(ff: &std::path::Path, secs: u32) -> Vec<u8> {
+        hidden_command(ff)
+            .args(["-v", "error", "-f", "lavfi", "-i", &format!("testsrc2=s=320x180:r=30:d={secs}"), "-f", "lavfi", "-i",
+                   &format!("sine=r=48000:d={secs}"), "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "ultrafast",
+                   "-g", "60", "-force_key_frames", "expr:gte(t,n_forced*2)", "-c:a", "aac", "-f", "mpegts",
+                   "-mpegts_start_pid", "256", "pipe:1"])
+            .output()
+            .unwrap()
+            .stdout
+    }
+
+    #[test]
+    fn decisions() {
+        assert!(use_ram("ram", 1800, 50, 1));
+        assert!(!use_ram("disk", 30, 5, 64_000_000_000));
+        // 2 min at 40 Mbit/s is about 690 MB: in memory on a 16 GB PC, not on a 2 GB one.
+        assert!(use_ram("auto", 120, 40, 16_000_000_000));
+        assert!(!use_ram("auto", 120, 40, 2_000_000_000));
+        assert!(!use_ram("auto", 1800, 40, 64_000_000_000)); // 30 min would be 10 GB
+        let mut r = Ring::new(3, usize::MAX);
+        for n in 0..5 {
+            r.push(Chunk { num: n, start: SystemTime::now(), data: Arc::new(vec![0; 10]) });
+        }
+        assert_eq!(r.chunks.iter().map(|c| c.num).collect::<Vec<_>>(), vec![2, 3, 4]);
+        assert_eq!(r.bytes(), 30);
+        let mut r = Ring::new(100, 25);
+        for n in 0..5 {
+            r.push(Chunk { num: n, start: SystemTime::now(), data: Arc::new(vec![0; 10]) });
+        }
+        assert_eq!(r.chunks.len(), 2);
+    }
+
+    /// Real stream from ffmpeg, fed in odd-sized pieces: one chunk per keyframe (every 2 s), and
+    /// chunks joined behind the header give a stream ffmpeg reads with the right length.
+    #[test]
+    fn splits_real_stream() {
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        let data = ts(&ff, 9);
+        assert!(data.len() > 100_000);
+        let mut s = Splitter::new();
+        let mut chunks = Vec::new();
+        for piece in data.chunks(7_777) {
+            chunks.extend(s.feed(piece, SystemTime::now()));
+        }
+        chunks.extend(s.finish());
+        assert_eq!(chunks.len(), 5, "keyframes at 0, 2, 4, 6, 8 s");
+        assert!(chunks.iter().enumerate().all(|(i, c)| c.num == i as u64 && c.data.len() % PKT == 0));
+        assert_eq!(s.header().len(), 2 * PKT);
+        // The last two chunks (6..9 s) as a file of their own.
+        let dir = std::env::temp_dir().join(format!("cliptool-buffer-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("part.ts");
+        let mut bytes = s.header();
+        for c in &chunks[3..] {
+            bytes.extend_from_slice(&c.data);
+        }
+        std::fs::write(&part, &bytes).unwrap();
+        let mp4 = dir.join("part.mp4");
+        let ok = hidden_command(&ff).args(["-v", "error", "-y", "-i"]).arg(&part)
+            .args(["-map", "0:v", "-map", "0:a", "-c", "copy"]).arg(&mp4).status().unwrap().success();
+        assert!(ok);
+        let d = crate::media::probe_duration(&ff, &mp4).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // About 3 s; a little audio from around the cut comes along (as with segment files).
+        assert!((2.8..3.5).contains(&d), "{d}");
+    }
+}

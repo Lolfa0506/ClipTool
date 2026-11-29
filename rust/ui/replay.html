@@ -1,0 +1,57 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    html, body { margin: 0; background: transparent; overflow: hidden; }
+    body { height: 100vh; display: flex; align-items: flex-end; justify-content: flex-end;
+           font: 600 12px "Segoe UI Variable Text", "Segoe UI", sans-serif; user-select: none; }
+    .box { width: calc(100vw - 4px); margin: 2px; border-radius: 14px; overflow: hidden;
+           background: rgba(14, 14, 18, .94); border: 1px solid rgba(255, 255, 255, .12);
+           opacity: 0; transform: translateY(8px) scale(.98); transition: opacity .2s, transform .2s; }
+    .box.show { opacity: 1; transform: none; }
+    .bar { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px; color: #f4f4f6; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: #ff5266; box-shadow: 0 0 8px rgba(255, 82, 102, .8); }
+    .title { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .time { color: #a0a0aa; font-variant-numeric: tabular-nums; }
+    video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #000; object-fit: contain; }
+    .progress { height: 3px; background: rgba(255, 255, 255, .08); }
+    .progress i { display: block; height: 100%; width: 0; background: #ff5266; }
+  </style>
+</head>
+<body>
+  <div class="box" id="box">
+    <div class="bar"><span class="dot"></span><span class="title" id="title"></span><span class="time" id="time"></span></div>
+    <video id="video" muted playsinline></video>
+    <div class="progress"><i id="bar"></i></div>
+  </div>
+  <script>
+    const { event, core } = window.__TAURI__;
+    const box = document.getElementById("box");
+    const video = document.getElementById("video");
+    const bar = document.getElementById("bar");
+    const time = document.getElementById("time");
+    const fmt = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+    event.listen("replay", (e) => {
+      document.getElementById("title").textContent = e.payload.title;
+      video.src = core.convertFileSrc(e.payload.path);
+      video.currentTime = 0;
+      video.play().catch(() => {});
+      box.classList.add("show");
+    });
+    event.listen("replay-stop", () => {
+      box.classList.remove("show");
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    });
+    video.addEventListener("timeupdate", () => {
+      if (video.duration) {
+        bar.style.width = `${(100 * video.currentTime) / video.duration}%`;
+        time.textContent = `${fmt(video.currentTime)} / ${fmt(video.duration)}`;
+      }
+    });
+    video.addEventListener("ended", () => box.classList.remove("show"));
+  </script>
+</body>
+</html>

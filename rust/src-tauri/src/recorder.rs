@@ -1,24 +1,94 @@
-//! Replay buffer: ffmpeg records the screen into short .ts segments; saving a clip
-//! joins the newest segments into one MP4 (no re-encode, takes about a second).
+//! Replay buffer: ffmpeg encodes the screen (and the audio from audio.rs) all the time. The
+//! newest minutes are kept either in memory (buffer.rs: one MPEG-TS stream cut at keyframes,
+//! no writes to the SSD) or as 2-second .ts files on the disk. Saving a clip joins the newest
+//! chunks into one MP4 without re-encoding (about a second). The same chunks feed session
+//! recordings; a second output can stream live to Twitch or YouTube.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::audio::{self, AudioMixer, RATE};
+use crate::buffer::{self, Ring, Splitter};
 use crate::config::{self, Config};
-use crate::i18n::{t, tf};
 use crate::display;
 use crate::games;
+use crate::i18n::{t, tf};
 use crate::util::{find_ffmpeg, foreground_app_name, hidden_command, kill_with_app};
 
 pub const SEGMENT_S: u32 = 2; // keyframe interval = segment length
 
 pub type StatusFn = Arc<dyn Fn(&str, &str) + Send + Sync>; // (state, message) state: running|stopped|error
+
+/// Things the app shows the user that happen inside the recorder.
+pub enum RecEvent {
+    SessionSaved(PathBuf),
+    SessionFailed(String),
+    StreamFailed(String),
+}
+pub type EventFn = Arc<dyn Fn(RecEvent) + Send + Sync>;
+
+/// Session files being finished right now (quitting waits for them).
+static FINISHING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// What went wrong with the stream, from ffmpeg's log line.
+fn stream_reason(line: &str) -> String {
+    let l = line.to_lowercase();
+    if l.contains("-138") || l.contains("-10061") || l.contains("refused") || l.contains("failed to connect") {
+        return t("stream_unreachable").to_string();
+    }
+    if l.contains("reset") || l.contains("broken pipe") || l.contains("-10054") || l.contains("number -32 ") {
+        return t("stream_dropped").to_string();
+    }
+    // "[tee @ 000001...] Slave muxer #0 failed: ..." without the part for developers.
+    let text = match line.find("] ") {
+        Some(i) if line.starts_with('[') => &line[i + 2..],
+        _ => line,
+    };
+    text.chars().take(200).collect()
+}
+
+/// Copy ffmpeg's messages to its log with the stream address (and the key alone) replaced.
+fn mask_log(err: impl Read, mut logf: std::fs::File, url: &str) {
+    use std::io::BufRead;
+    let key = url.rsplit('/').next().unwrap_or("").to_string();
+    for line in std::io::BufReader::new(err).split(b'\n') {
+        let Ok(line) = line else { break };
+        let mut text = String::from_utf8_lossy(&line).replace(url, "[stream]");
+        if key.len() >= 8 {
+            text = text.replace(&key, "[key]");
+        }
+        if logf.write_all(text.as_bytes()).and_then(|_| logf.write_all(b"\n")).is_err() {
+            break;
+        }
+    }
+}
+
+/// Wait until all session files are finished, at most `max`.
+pub fn wait_finishing(max: Duration) {
+    let until = Instant::now() + max;
+    while FINISHING.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Live stream: full RTMP address (server + key), bitrate, picture height and frame rate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamTarget {
+    pub url: String,
+    pub bitrate_k: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+/// HDR screens: 10-bit HDR10 frames, tone mapped on the GPU (libplacebo) to normal video.
+const HDR_TONEMAP: &str = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=gbr,\
+    libplacebo=tonemapping=bt.2390:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p";
 
 /// Encoder families: nvenc, nvenc-dl (NVENC fed through RAM, for laptops whose screen hangs
 /// on another GPU), amf, qsv, cpu.
@@ -40,10 +110,50 @@ fn encoder_for(family: &str, codec: &str) -> &'static str {
     }
 }
 
+/// What the capture source delivers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Frames {
+    /// D3D11 textures from ddagrab / gfxcapture (normal case).
+    D3d11,
+    /// 10-bit HDR10 textures from ddagrab (HDR screen).
+    Hdr,
+    /// Frames in memory (test source).
+    Soft,
+    /// 10-bit HDR10 frames in memory (HDR test source).
+    SoftHdr,
+}
+
+/// The chunks of a running recording kept in memory.
+struct MemState {
+    ring: Ring,
+    header: Vec<u8>,
+    current: Option<(u64, SystemTime)>,
+}
+
+/// One file of a session recording (a new part starts when the recording restarts).
+struct Part {
+    ts: PathBuf,
+    file: std::fs::File,
+    first: Option<u64>,
+    markers: Vec<f64>,
+}
+
+struct Session {
+    name: String,
+    stamp: String,
+    part: u32,
+    /// First chunk that belongs to the session (chunk numbers start again after a restart).
+    from: u64,
+    current: Option<Part>,
+    started: Instant,
+    bytes: u64,
+}
+
 #[derive(Default)]
 struct Inner {
     child: Option<Child>,
     mixer: Option<AudioMixer>,
+    reader: Option<JoinHandle<()>>,
 }
 
 pub struct Recorder {
@@ -63,14 +173,31 @@ pub struct Recorder {
     pub current_monitor: Mutex<Option<u32>>,
     /// Name of the detected game, used for clip file names.
     pub game_name: Mutex<Option<String>>,
+    /// Process of the detected game (its sound only, see audio.rs).
+    pub game_pid: Mutex<Option<u32>>,
     /// Window of the detected game (recorded alone when capture_window is on).
     pub window_override: Mutex<Option<isize>>,
     /// Window of the running recording (None = whole monitor).
     pub current_window: Mutex<Option<isize>>,
     /// Window whose capture failed (recorded as monitor instead; not retried).
     pub window_failed: Mutex<Option<isize>>,
-    /// Markers of this recording: (segment number, seconds into that segment).
+    /// Markers of this recording: (chunk number, seconds into that chunk).
     markers: Mutex<Vec<(u64, f64)>>,
+    /// Chunks in memory (RAM buffer); None while the buffer is on the disk.
+    mem: Arc<Mutex<Option<MemState>>>,
+    ram_mode: AtomicBool,
+    /// HDR tone mapping failed on this PC (libplacebo/Vulkan): record without it.
+    hdr_failed: AtomicBool,
+    /// The running recording converts HDR.
+    pub hdr_active: AtomicBool,
+    session: Mutex<Option<Session>>,
+    /// Disk buffer: last segment handed to the session.
+    last_emitted: Mutex<Option<u64>>,
+    stream: Mutex<Option<StreamTarget>>,
+    stream_since: Mutex<Option<Instant>>,
+    pub stream_error: Mutex<Option<String>>,
+    restarting: AtomicBool,
+    events: Mutex<Option<EventFn>>,
 }
 
 impl Recorder {
@@ -89,15 +216,44 @@ impl Recorder {
             monitor_override: Mutex::new(None),
             current_monitor: Mutex::new(None),
             game_name: Mutex::new(None),
+            game_pid: Mutex::new(None),
             window_override: Mutex::new(None),
             current_window: Mutex::new(None),
             window_failed: Mutex::new(None),
             markers: Mutex::new(Vec::new()),
+            mem: Arc::new(Mutex::new(None)),
+            ram_mode: AtomicBool::new(false),
+            hdr_failed: AtomicBool::new(false),
+            hdr_active: AtomicBool::new(false),
+            session: Mutex::new(None),
+            last_emitted: Mutex::new(None),
+            stream: Mutex::new(None),
+            stream_since: Mutex::new(None),
+            stream_error: Mutex::new(None),
+            restarting: AtomicBool::new(false),
+            events: Mutex::new(None),
         })
+    }
+
+    /// Where session results and stream errors are reported.
+    pub fn set_events(&self, f: EventFn) {
+        *self.events.lock().unwrap() = Some(f);
+    }
+
+    fn event(&self, e: RecEvent) {
+        let f = self.events.lock().unwrap().clone();
+        if let Some(f) = f {
+            f(e);
+        }
     }
 
     pub fn running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+
+    /// The buffer of the running recording is in memory.
+    pub fn in_ram(&self) -> bool {
+        self.ram_mode.load(Ordering::SeqCst)
     }
 
     fn cfg(&self) -> Config {
@@ -183,31 +339,100 @@ impl Recorder {
         let _ = std::fs::remove_file(Self::cache_file());
     }
 
-    fn video_args(cfg: &Config, fam: &str, enc: &str, bitrate: u32) -> Vec<String> {
+    /// Video filter in front of the encoder: frames from the GPU to memory where the encoder
+    /// needs that, HDR tone mapping. None = the encoder takes the frames as they are.
+    fn video_filter(fam: &str, frames: Frames) -> Option<String> {
+        match frames {
+            Frames::Hdr => Some(format!("hwdownload,format=x2bgr10le,{HDR_TONEMAP}")),
+            Frames::SoftHdr => Some(HDR_TONEMAP.into()),
+            Frames::Soft => (fam != "nvenc").then(|| "format=nv12".into()),
+            Frames::D3d11 => (fam != "nvenc").then(|| "hwdownload,format=bgra,format=nv12".into()),
+        }
+    }
+
+    /// Encoder settings of the recording. `profile`: "performance", "balanced" or "quality".
+    pub fn video_args(cfg: &Config, fam: &str, enc: &str, bitrate: u32, frames: Frames) -> Vec<String> {
         let q = cfg.quality.to_string();
         let maxrate = format!("{bitrate}M");
         let bufsize = format!("{}M", bitrate * 2);
-        let mut a: Vec<String> = Vec::new();
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        if fam == "nvenc" || fam == "nvenc-dl" {
-            // ddagrab delivers D3D11 frames; NVENC takes them without a copy to RAM,
-            // unless the screen is driven by another GPU (nvenc-dl).
-            if fam == "nvenc-dl" {
-                a.extend(s(&["-vf", "hwdownload,format=bgra,format=nv12"]));
+        let profile = cfg.perf_profile.as_str();
+        let mut a: Vec<String> = Vec::new();
+        if let Some(f) = Self::video_filter(fam, frames) {
+            a.extend(s(&["-vf", &f]));
+        }
+        a.extend(s(&["-c:v", enc]));
+        match fam.trim_end_matches("-dl") {
+            "nvenc" => {
+                // p2 leaves the most GPU time to the game, p7 gives the best picture per bit.
+                let preset = match profile { "performance" => "p2", "quality" => "p7", _ => "p5" };
+                a.extend(s(&["-preset", preset, "-tune", "hq", "-rc", "vbr", "-cq", &q, "-b:v", "0",
+                             "-maxrate", &maxrate, "-bufsize", &bufsize, "-forced-idr", "1"]));
             }
-            a.extend(s(&["-c:v", enc, "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", &q, "-b:v", "0",
-                         "-maxrate", &maxrate, "-bufsize", &bufsize, "-forced-idr", "1"]));
-        } else {
-            a.extend(s(&["-vf", "hwdownload,format=bgra,format=nv12", "-c:v", enc]));
-            match fam {
-                "amf" => a.extend(s(&["-rc", "qvbr", "-qvbr_quality_level", &q])),
-                "qsv" => a.extend(s(&["-global_quality", &q])),
-                _ => a.extend(s(&["-preset", if enc == "libsvtav1" { "8" } else { "veryfast" }, "-crf", &q])),
+            "amf" => {
+                let quality = match profile { "performance" => "speed", "quality" => "quality", _ => "balanced" };
+                a.extend(s(&["-quality", quality, "-rc", "qvbr", "-qvbr_quality_level", &q, "-maxrate", &maxrate, "-bufsize", &bufsize]));
             }
-            a.extend(s(&["-maxrate", &maxrate, "-bufsize", &bufsize]));
+            "qsv" => {
+                let preset = match profile { "performance" => "veryfast", "quality" => "slower", _ => "medium" };
+                a.extend(s(&["-preset", preset, "-global_quality", &q, "-maxrate", &maxrate, "-bufsize", &bufsize]));
+            }
+            _ => {
+                let preset = if enc == "libsvtav1" {
+                    match profile { "performance" => "10", "quality" => "7", _ => "8" }
+                } else {
+                    match profile { "performance" => "superfast", "quality" => "faster", _ => "veryfast" }
+                };
+                a.extend(s(&["-preset", preset, "-crf", &q, "-maxrate", &maxrate, "-bufsize", &bufsize]));
+            }
         }
         a.extend(s(&["-g", &(cfg.fps * SEGMENT_S).to_string(), "-force_key_frames",
                      &format!("expr:gte(t,n_forced*{SEGMENT_S})")]));
+        a
+    }
+
+    /// The live stream output: H.264 at a fixed bitrate (what Twitch and YouTube expect),
+    /// scaled to the stream height. `w`/`h`: size of the captured picture.
+    pub fn stream_args(fam: &str, frames: Frames, w: u32, h: u32, fps: u32, st: &StreamTarget) -> Vec<String> {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let height = st.height.min(h).max(240) / 2 * 2;
+        let width = ((w as f64 * height as f64 / h.max(1) as f64).round() as u32 / 2 * 2).max(2);
+        let sfps = st.fps.clamp(10, 120).min(fps);
+        let mut chain: Vec<String> = Vec::new();
+        if sfps < fps {
+            chain.push(format!("fps={sfps}"));
+        }
+        let gpu_frames = matches!(frames, Frames::D3d11) && fam == "nvenc";
+        match Self::video_filter(fam, frames) {
+            Some(f) if !gpu_frames => {
+                chain.push(f);
+                if height != h {
+                    chain.push(format!("scale={width}:{height}:flags=bicubic"));
+                }
+            }
+            _ => {
+                if height != h {
+                    chain.push(format!("scale_d3d11=width={width}:height={height}"));
+                }
+            }
+        }
+        let mut a = Vec::new();
+        if !chain.is_empty() {
+            a.extend(s(&["-vf", &chain.join(",")]));
+        }
+        let k = format!("{}k", st.bitrate_k);
+        let buf = format!("{}k", st.bitrate_k * 2);
+        let gop = (sfps * 2).to_string();
+        let enc = encoder_for(fam, "h264");
+        a.extend(s(&["-c:v", enc]));
+        match fam.trim_end_matches("-dl") {
+            "nvenc" => a.extend(s(&["-preset", "p4", "-tune", "ll", "-rc", "cbr", "-b:v", &k, "-maxrate", &k, "-bufsize", &buf,
+                                    "-profile:v", "high", "-bf", "2"])),
+            "amf" => a.extend(s(&["-usage", "lowlatency", "-rc", "cbr", "-b:v", &k, "-maxrate", &k, "-bufsize", &buf])),
+            "qsv" => a.extend(s(&["-preset", "veryfast", "-b:v", &k, "-maxrate", &k, "-bufsize", &buf])),
+            _ => a.extend(s(&["-preset", "veryfast", "-tune", "zerolatency", "-b:v", &k, "-maxrate", &k, "-bufsize", &buf])),
+        }
+        a.extend(s(&["-g", &gop, "-keyint_min", &gop, "-r", &sfps.to_string()]));
         a
     }
 
@@ -219,6 +444,13 @@ impl Recorder {
         }
         self.stopping.store(false, Ordering::SeqCst);
         let mut result = self.start_locked(&mut inner, true);
+        if result.is_err() && self.hdr_active.load(Ordering::SeqCst) {
+            // libplacebo needs Vulkan; without it record without the HDR conversion.
+            log::warn!("HDR tone mapping failed, recording without it");
+            self.hdr_failed.store(true, Ordering::SeqCst);
+            Self::cleanup(&mut inner);
+            result = self.start_locked(&mut inner, true);
+        }
         if result.is_err() && self.current_window.lock().unwrap().is_some() {
             log::warn!("window capture failed, recording the monitor instead");
             *self.window_failed.lock().unwrap() = *self.current_window.lock().unwrap();
@@ -245,24 +477,48 @@ impl Recorder {
         let gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
         drop(inner);
         let cfg = self.cfg();
-        (self.on_status)("running", &format!("{} FPS · {}", cfg.fps, self.encoder_name.lock().unwrap()));
+        let where_ = if self.in_ram() { t("buffer_ram") } else { t("buffer_disk") };
+        (self.on_status)("running", &format!("{} FPS · {} · {where_}", cfg.fps, self.encoder_name.lock().unwrap()));
 
         let me = self.clone();
         std::thread::spawn(move || me.watch(gen));
         let me = self.clone();
         std::thread::spawn(move || me.cleanup_loop(gen));
+        if self.stream.lock().unwrap().is_some() {
+            *self.stream_since.lock().unwrap() = Some(Instant::now());
+            *self.stream_error.lock().unwrap() = None;
+            let me = self.clone();
+            std::thread::spawn(move || me.stream_watch(gen));
+        }
     }
 
-    fn start_locked(&self, inner: &mut Inner, allow_window: bool) -> Result<(), String> {
+    /// Restart (new settings, other window, stream on/off). A running session goes on in a new part.
+    pub fn restart(self: &Arc<Self>) {
+        self.restarting.store(true, Ordering::SeqCst);
+        self.stop();
+        self.restarting.store(false, Ordering::SeqCst);
+        self.start();
+    }
+
+    /// Test source instead of the screen (CLIPTOOL_TEST_SOURCE=1, or "hdr" for 10-bit HDR10
+    /// frames): lets automated tests run the whole recorder without capturing anything.
+    fn test_source(fps: u32) -> Option<(String, Frames)> {
+        let v = std::env::var("CLIPTOOL_TEST_SOURCE").ok()?;
+        let hdr = v == "hdr";
+        let fmt = if hdr { "x2bgr10le" } else { "bgra" };
+        Some((format!("testsrc2=s=1280x720:r={fps},format={fmt},realtime"), if hdr { Frames::SoftHdr } else { Frames::Soft }))
+    }
+
+    fn start_locked(self: &Arc<Self>, inner: &mut Inner, allow_window: bool) -> Result<(), String> {
         let ffmpeg = self.ensure_ffmpeg()?;
         let (fam, enc) = self.pick_encoder()?;
         *self.encoder_name.lock().unwrap() = enc.clone();
         let cfg = self.cfg();
         let buf = config::buffer_dir();
-        // Segment numbers start again with the new recording: old markers no longer fit.
+        // Chunk numbers start again with the new recording: old markers no longer fit.
         self.markers.lock().unwrap().clear();
+        *self.last_emitted.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&buf);
-        std::fs::create_dir_all(&buf).map_err(|e| e.to_string())?;
 
         // Monitor: the game's (detection), else the primary one in auto mode, else the chosen one.
         let monitor = if cfg.monitor_auto {
@@ -271,70 +527,155 @@ impl Recorder {
             cfg.monitor
         };
         *self.current_monitor.lock().unwrap() = Some(monitor);
+        // HDR screen: the monitor in 10 bit, tone mapped (window capture has no HDR10 path).
+        let hdr = cfg.hdr_tonemap && !self.hdr_failed.load(Ordering::SeqCst) && display::is_hdr(monitor);
         // Only the game window (Windows Graphics Capture): notifications and other windows stay out.
-        let window = if allow_window && cfg.capture_window {
+        let window = if allow_window && cfg.capture_window && !hdr {
             self.window_override.lock().unwrap().filter(|h| display::window_alive(*h))
         } else {
             None
         };
         *self.current_window.lock().unwrap() = window;
         let cursor = if cfg.draw_mouse { 1 } else { 0 };
-        let (grab, (w, h)) = match window {
-            Some(hwnd) => (
+        let (grab, (w, h), frames) = match (Self::test_source(cfg.fps), window) {
+            (Some((src, frames)), _) => (src, (1280, 720), frames),
+            (None, Some(hwnd)) => (
                 format!("gfxcapture=hwnd={hwnd}:max_framerate={}:capture_cursor={cursor}:width=-2:height=-2", cfg.fps),
                 display::window_size(hwnd).unwrap_or_else(|| display::size_of(monitor)),
+                Frames::D3d11,
             ),
-            None => (
-                format!("ddagrab=output_idx={monitor}:framerate={}:draw_mouse={cursor}", cfg.fps),
+            (None, None) => (
+                format!("ddagrab=output_idx={monitor}:framerate={}:draw_mouse={cursor}{}", cfg.fps,
+                        if hdr { ":output_fmt=10bit" } else { "" }),
                 display::size_of(monitor),
+                if hdr { Frames::Hdr } else { Frames::D3d11 },
             ),
         };
+        self.hdr_active.store(matches!(frames, Frames::Hdr | Frames::SoftHdr), Ordering::SeqCst);
+        let (w, h) = (w - w % 2, h - h % 2);
         let bitrate = if cfg.bitrate_auto { display::auto_bitrate(cfg.fps, w, h) } else { cfg.max_bitrate_mbps };
-        log::info!("recording {} ({w}x{h}), bitrate cap {bitrate} Mbit/s",
-                   if window.is_some() { "game window".to_string() } else { format!("monitor {monitor}") });
+        let ram = buffer::use_ram(&cfg.buffer_mode, cfg.buffer_seconds, bitrate, buffer::total_ram());
+        self.ram_mode.store(ram, Ordering::SeqCst);
+        let stream = self.stream.lock().unwrap().clone();
+        log::info!("recording {} ({w}x{h}{}), bitrate cap {bitrate} Mbit/s, buffer in {}{}",
+                   if window.is_some() { "game window".to_string() } else { format!("monitor {monitor}") },
+                   if self.hdr_active.load(Ordering::SeqCst) { ", HDR" } else { "" },
+                   if ram { "memory" } else { "files" },
+                   if stream.is_some() { ", streaming" } else { "" });
+        if !ram {
+            std::fs::create_dir_all(&buf).map_err(|e| e.to_string())?;
+        }
+
         let use_audio = audio::enabled(&cfg);
-        let mut args: Vec<String> = ["-hide_banner", "-loglevel", "warning", "-nostats", "-y", "-f", "lavfi", "-i"]
-            .iter().map(|s| s.to_string()).collect();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let mut args = s(&["-hide_banner", "-loglevel", "warning", "-nostats", "-y", "-f", "lavfi", "-i"]);
         args.push(grab);
         let channels = audio::channels(&cfg);
         if use_audio {
-            let layout = if channels == 6 { "6.0" } else { "stereo" };
-            args.extend(["-probesize", "32", "-analyzeduration", "0", "-f", "f32le", "-ar", &RATE.to_string(),
-                         "-ac", &channels.to_string(), "-ch_layout", layout, "-i", "pipe:0"].iter().map(|s| s.to_string()));
+            let layout = match channels { 8 => "octagonal", 6 => "6.0", _ => "stereo" };
+            args.extend(s(&["-probesize", "32", "-analyzeduration", "0", "-f", "f32le", "-ar", &RATE.to_string(),
+                            "-ac", &channels.to_string(), "-ch_layout", layout, "-i", "pipe:0"]));
         }
-        args.extend(["-map", "0:v"].iter().map(|s| s.to_string()));
-        if use_audio {
-            if channels == 6 {
-                // Track 1 = mix (what players play), track 2 = game only, track 3 = microphone only.
-                args.extend(["-filter_complex",
-                             "[1:a]asplit=3[a][b][c];[a]pan=stereo|c0=c0|c1=c1[mix];[b]pan=stereo|c0=c2|c1=c3[game];[c]pan=stereo|c0=c4|c1=c5[mic]",
-                             "-map", "[mix]", "-map", "[game]", "-map", "[mic]",
-                             "-metadata:s:a:0", "title=Mix", "-metadata:s:a:1", "title=Game", "-metadata:s:a:2", "title=Mic"]
-                    .iter().map(|s| s.to_string()));
-            } else {
-                args.extend(["-map", "1:a"].iter().map(|s| s.to_string()));
+        // Audio tracks: 1 = mix (what players play); with separate tracks also game, microphone
+        // and (8 channels) voice chat, each a stereo pair of the input. The stream gets a mix of its own.
+        let names = ["Mix", "Game", "Mic", "Voice"];
+        let tracks = (channels / 2) as usize;
+        let split = use_audio && tracks > 1;
+        let mut audio_maps: Vec<String> = Vec::new();
+        let mut stream_audio = "1:a".to_string();
+        if split {
+            let outs = tracks + stream.is_some() as usize;
+            let mut f = format!("[1:a]asplit={outs}");
+            for i in 0..outs {
+                f += &format!("[s{i}]");
             }
-            args.extend(["-c:a", "aac", "-b:a", &format!("{}k", cfg.audio_bitrate_kbps)].iter().map(|s| s.to_string()));
+            f += ";";
+            for i in 0..tracks {
+                f += &format!("[s{i}]pan=stereo|c0=c{}|c1=c{}[t{i}];", 2 * i, 2 * i + 1);
+                audio_maps.extend([format!("-map"), format!("[t{i}]")]);
+            }
+            if stream.is_some() {
+                f += &format!("[s{tracks}]pan=stereo|c0=c0|c1=c1[smix];");
+                stream_audio = "[smix]".into();
+            }
+            f.pop();
+            args.extend(s(&["-filter_complex", &f]));
+        } else if use_audio {
+            audio_maps.extend(s(&["-map", "1:a"]));
         }
-        args.extend(Self::video_args(&cfg, &fam, &enc, bitrate));
-        args.extend(["-fps_mode", "cfr", "-r", &cfg.fps.to_string(), "-f", "segment", "-segment_time",
-                     &SEGMENT_S.to_string(), "-segment_format", "mpegts", "-reset_timestamps", "0"]
-            .iter().map(|s| s.to_string()));
-        args.push(buf.join("seg_%06d.ts").to_string_lossy().into_owned());
+        // Output 1: the buffer.
+        args.extend(s(&["-map", "0:v"]));
+        args.extend(audio_maps);
+        if use_audio {
+            if split {
+                for i in 0..tracks {
+                    args.extend([format!("-metadata:s:a:{i}"), format!("title={}", names[i])]);
+                }
+            }
+            args.extend(s(&["-c:a", "aac", "-b:a", &format!("{}k", cfg.audio_bitrate_kbps)]));
+        }
+        args.extend(Self::video_args(&cfg, &fam, &enc, bitrate, frames));
+        args.extend(s(&["-fps_mode", "cfr", "-r", &cfg.fps.to_string()]));
+        if ram {
+            args.extend(s(&["-f", "mpegts", "-mpegts_start_pid", "256", "pipe:1"]));
+        } else {
+            args.extend(s(&["-f", "segment", "-segment_time", &SEGMENT_S.to_string(), "-segment_format", "mpegts",
+                            "-reset_timestamps", "0"]));
+            args.push(buf.join("seg_%06d.ts").to_string_lossy().into_owned());
+        }
+        // Output 2: the live stream. Through "tee" with onfail=ignore, so a dropped connection
+        // does not end the recording (the null slave keeps the tee alive).
+        if let Some(st) = &stream {
+            args.extend(s(&["-map", "0:v"]));
+            if use_audio {
+                args.extend(["-map".to_string(), stream_audio.clone()]);
+                args.extend(s(&["-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2"]));
+            }
+            args.extend(Self::stream_args(&fam, frames, w, h, cfg.fps, st));
+            args.extend(s(&["-f", "tee", "-flags", "+global_header"]));
+            args.push(format!("[f=flv:onfail=ignore:flvflags=no_duration_filesize]{}|[f=null]-", st.url.replace('|', "%7C")));
+        }
 
         std::fs::create_dir_all(config::app_dir()).map_err(|e| e.to_string())?;
         let mut logf = std::fs::File::create(config::ffmpeg_log()).map_err(|e| e.to_string())?;
-        let _ = writeln!(logf, "{} {}\n", ffmpeg.display(), args.join(" "));
-        log::info!("starting ffmpeg: {} {}", ffmpeg.display(), args.join(" "));
+        let shown: Vec<String> = args.iter().map(|a| match &stream {
+            Some(st) if a.contains(&st.url) => "[stream]".to_string(), // the key stays out of the logs
+            _ => a.clone(),
+        }).collect();
+        let _ = writeln!(logf, "{} {}\n", ffmpeg.display(), shown.join(" "));
+        log::info!("starting ffmpeg: {} {}", ffmpeg.display(), shown.join(" "));
+        // While streaming, ffmpeg's messages go through a filter: its errors name the stream
+        // address, and with it the key.
+        let (err_out, mask) = match &stream {
+            Some(st) => (Stdio::piped(), Some((logf, st.url.clone()))),
+            None => (Stdio::from(logf), None),
+        };
 
         let mut child = hidden_command(&ffmpeg)
             .args(&args)
             .stdin(if use_audio { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(logf))
+            .stdout(if ram { Stdio::piped() } else { Stdio::null() })
+            .stderr(err_out)
             .spawn()
             .map_err(|e| tf("ffmpeg_start", &[("e", &e.to_string())]))?;
         kill_with_app(&child);
+        if let (Some((logf, url)), Some(err)) = (mask, child.stderr.take()) {
+            std::thread::spawn(move || mask_log(err, logf, &url));
+        }
+        if ram {
+            let keep = (cfg.buffer_seconds as f64 / SEGMENT_S as f64).ceil() as usize + 2;
+            let max = (buffer::estimate_bytes(cfg.buffer_seconds, bitrate) as usize).max(64 << 20) * 2;
+            *self.mem.lock().unwrap() = Some(MemState { ring: Ring::new(keep, max), header: Vec::new(), current: None });
+            if let Some(out) = child.stdout.take() {
+                let mem = self.mem.clone();
+                let me = self.clone();
+                inner.reader = Some(std::thread::Builder::new().name("buffer-read".into())
+                    .spawn(move || Self::read_stream(&me, out, mem))
+                    .map_err(|e| e.to_string())?);
+            }
+        } else {
+            *self.mem.lock().unwrap() = None;
+        }
         if use_audio {
             let stdin: Arc<Mutex<Option<ChildStdin>>> = Arc::new(Mutex::new(child.stdin.take()));
             let sink: audio::Sink = Box::new(move |data: &[u8]| {
@@ -344,7 +685,8 @@ impl Recorder {
                     None => Err(std::io::ErrorKind::BrokenPipe.into()),
                 }
             });
-            inner.mixer = Some(AudioMixer::start(&cfg, sink));
+            let pid = *self.game_pid.lock().unwrap();
+            inner.mixer = Some(AudioMixer::start(&cfg, pid, sink));
         }
         inner.child = Some(child);
 
@@ -354,6 +696,43 @@ impl Recorder {
             return Err(tf("ffmpeg_died", &[("e", &Self::last_ffmpeg_error())]));
         }
         Ok(())
+    }
+
+    /// RAM buffer: read ffmpeg's stream, cut it into chunks, keep the newest.
+    fn read_stream(rec: &Recorder, mut out: impl Read, mem: Arc<Mutex<Option<MemState>>>) {
+        let mut splitter = Splitter::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = match out.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let done = splitter.feed(&buf[..n], SystemTime::now());
+            let header = splitter.header();
+            {
+                let mut m = mem.lock().unwrap();
+                let Some(st) = m.as_mut() else { break };
+                if st.header.is_empty() && !header.is_empty() {
+                    st.header = header.clone();
+                }
+                for c in &done {
+                    st.ring.push(c.clone());
+                }
+                st.current = splitter.current();
+            }
+            for c in done {
+                rec.chunk_done(c.num, &c.data, &header);
+            }
+        }
+        // ffmpeg ended: the last chunk is complete as far as it goes.
+        if let Some(c) = splitter.finish() {
+            let header = splitter.header();
+            if let Some(st) = mem.lock().unwrap().as_mut() {
+                st.ring.push(c.clone());
+                st.current = None;
+            }
+            rec.chunk_done(c.num, &c.data, &header);
+        }
     }
 
     fn last_ffmpeg_error() -> String {
@@ -384,6 +763,7 @@ impl Recorder {
                 Self::cleanup(&mut inner);
                 self.running.store(false, Ordering::SeqCst);
                 drop(inner);
+                self.end_session_part(false);
                 (self.on_status)("error", &tf("rec_aborted", &[("e", &err)]));
                 return;
             }
@@ -396,6 +776,13 @@ impl Recorder {
         let was = self.running.swap(false, Ordering::SeqCst);
         Self::cleanup(&mut inner);
         drop(inner);
+        // Session: the current part is done; it goes on after a restart, ends otherwise.
+        let restarting = self.restarting.load(Ordering::SeqCst);
+        self.end_session_part(restarting);
+        *self.stream_since.lock().unwrap() = None;
+        if !restarting {
+            *self.stream.lock().unwrap() = None; // the stream ends with the recording
+        }
         if was {
             log::info!("buffer stopped");
         }
@@ -410,6 +797,9 @@ impl Recorder {
         }
         if let Some(m) = inner.mixer.take() {
             m.stop();
+        }
+        if let Some(r) = inner.reader.take() {
+            let _ = r.join();
         }
     }
 
@@ -430,18 +820,52 @@ impl Recorder {
         v
     }
 
+    /// (number, start) of the chunks there are, oldest first. The last one is still being written.
+    fn chunk_index(&self) -> Vec<(u64, SystemTime)> {
+        if self.in_ram() {
+            let m = self.mem.lock().unwrap();
+            let Some(st) = m.as_ref() else { return Vec::new() };
+            let mut v: Vec<(u64, SystemTime)> = st.ring.chunks.iter().map(|c| (c.num, c.start)).collect();
+            if let Some(cur) = st.current {
+                v.push(cur);
+            }
+            v
+        } else {
+            Self::segments()
+                .into_iter()
+                .map(|(n, p)| (n, p.metadata().and_then(|m| m.created()).unwrap_or(SystemTime::UNIX_EPOCH)))
+                .collect()
+        }
+    }
+
     fn cleanup_loop(self: Arc<Self>, gen: u64) {
         loop {
-            std::thread::sleep(Duration::from_secs(SEGMENT_S as u64));
+            std::thread::sleep(Duration::from_millis(500));
             if self.stopping.load(Ordering::SeqCst) || gen != self.gen.load(Ordering::SeqCst) {
                 return;
             }
-            let keep = (self.cfg().buffer_seconds as f64 / SEGMENT_S as f64).ceil() as usize + 2;
+            if self.in_ram() {
+                continue; // the ring drops old chunks itself
+            }
             let segs = Self::segments();
+            // Hand finished segments to a running session.
+            if let Some((last, _)) = segs.last() {
+                let from = *self.last_emitted.lock().unwrap();
+                for (num, path) in segs.iter().filter(|(n, _)| n < last && from.map_or(true, |f| *n > f)) {
+                    if self.session.lock().unwrap().is_some() {
+                        if let Ok(data) = std::fs::read(path) {
+                            self.chunk_done(*num, &data, &[]);
+                        }
+                    }
+                    *self.last_emitted.lock().unwrap() = Some(*num);
+                }
+            }
+            let keep = (self.cfg().buffer_seconds as f64 / SEGMENT_S as f64).ceil() as usize + 2;
             if segs.len() > keep {
                 let protected = self.protected.lock().unwrap().clone();
+                let emitted = self.last_emitted.lock().unwrap().unwrap_or(0);
                 for (num, path) in &segs[..segs.len() - keep] {
-                    if !protected.contains(num) {
+                    if !protected.contains(num) && *num <= emitted {
                         let _ = std::fs::remove_file(path);
                     }
                 }
@@ -450,7 +874,12 @@ impl Recorder {
     }
 
     pub fn buffered_seconds(&self) -> u32 {
-        (Self::segments().len().saturating_sub(1) as u32) * SEGMENT_S
+        (self.chunk_index().len().saturating_sub(1) as u32) * SEGMENT_S
+    }
+
+    /// Memory the buffer uses right now (0 for the disk buffer).
+    pub fn buffer_bytes(&self) -> usize {
+        self.mem.lock().unwrap().as_ref().map(|m| m.ring.bytes()).unwrap_or(0)
     }
 
     // ------------------------------------------------------------- markers
@@ -459,106 +888,363 @@ impl Recorder {
         if !self.running() {
             return Err(t("no_clip").into());
         }
-        let (num, path) = Self::segments().pop().ok_or_else(|| t("buffer_empty").to_string())?;
-        // The segment file is created when its 2 seconds begin.
-        let into = path.metadata().and_then(|m| m.created()).ok()
-            .and_then(|c| std::time::SystemTime::now().duration_since(c).ok())
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0)
-            .clamp(0.0, SEGMENT_S as f64);
+        let (num, start) = self.chunk_index().pop().ok_or_else(|| t("buffer_empty").to_string())?;
+        // The chunk began with its keyframe at `start`.
+        let into = SystemTime::now().duration_since(start).map(|d| d.as_secs_f64()).unwrap_or(0.0).clamp(0.0, SEGMENT_S as f64);
         let mut m = self.markers.lock().unwrap();
-        let oldest = Self::segments().first().map(|s| s.0).unwrap_or(0);
+        let oldest = self.chunk_index().first().map(|s| s.0).unwrap_or(0);
         m.retain(|x| x.0 >= oldest);
         m.push((num, into));
-        log::info!("marker at segment {num} + {into:.2} s");
+        drop(m);
+        if let Some(sess) = self.session.lock().unwrap().as_mut() {
+            if num >= sess.from {
+                let first = sess.current.as_ref().and_then(|p| p.first).unwrap_or(sess.from);
+                let t = (num.saturating_sub(first)) as f64 * SEGMENT_S as f64 + into;
+                if let Some(p) = sess.current.as_mut() {
+                    p.markers.push(t);
+                } else {
+                    // The part file opens with its first chunk; keep the marker until then.
+                    self.markers.lock().unwrap().push((u64::MAX - num, t));
+                }
+            }
+        }
+        log::info!("marker at chunk {num} + {into:.2} s");
         Ok(())
     }
 
     // ---------------------------------------------------------------- clip
-    /// Save the last `clip_seconds` before this call as MP4. Blocks ~0-2 s.
-    /// `seconds`: clip length (default: clip_seconds); `label`: appended to the file name (e.g. "Ace").
-    pub fn save_clip(&self, seconds: Option<u32>, label: Option<&str>) -> Result<PathBuf, String> {
-        let cfg = self.cfg();
-        let name = self.game_name.lock().unwrap().clone()
-            .or_else(|| games::foreground_game().map(|g| g.name))
-            .unwrap_or_else(foreground_app_name);
-        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-        let ffmpeg = self.ensure_ffmpeg()?;
+    /// Join chunks `nums` into an MP4 at `out` (stream copy, no re-encode).
+    fn write_chunks(&self, ffmpeg: &Path, nums: &[u64], out: &Path) -> Result<(), String> {
+        // The chunk data first (memory: cheap shared copies; disk: the files are read while writing).
+        enum Src {
+            Mem(Vec<u8>, Vec<Arc<Vec<u8>>>),
+            Disk(Vec<PathBuf>),
+        }
+        let src = if self.in_ram() {
+            let m = self.mem.lock().unwrap();
+            let st = m.as_ref().ok_or_else(|| t("buffer_empty").to_string())?;
+            let data: Vec<Arc<Vec<u8>>> = st.ring.chunks.iter().filter(|c| nums.contains(&c.num)).map(|c| c.data.clone()).collect();
+            Src::Mem(st.header.clone(), data)
+        } else {
+            let segs = Self::segments();
+            Src::Disk(segs.into_iter().filter(|(n, _)| nums.contains(n)).map(|(_, p)| p).collect())
+        };
+        let mut last_err = String::new();
+        // Second try without audio: if the audio feed died, the audio track has no packets and
+        // the MP4 muxer refuses it.
+        for maps in [&["-map", "0:v", "-map", "0:a?"][..], &["-map", "0:v"][..]] {
+            let mut child = hidden_command(ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "mpegts", "-i", "pipe:0"])
+                .args(maps)
+                .args(["-c", "copy", "-movflags", "+faststart"])
+                .arg(out)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let mut stdin = child.stdin.take().ok_or("no stdin")?;
+            let feed: Result<(), std::io::Error> = (|| {
+                match &src {
+                    Src::Mem(header, data) => {
+                        stdin.write_all(header)?;
+                        for d in data {
+                            stdin.write_all(d)?;
+                        }
+                    }
+                    Src::Disk(paths) => {
+                        for p in paths {
+                            stdin.write_all(&std::fs::read(p)?)?;
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            drop(stdin);
+            let r = child.wait_with_output().map_err(|e| e.to_string())?;
+            if feed.is_ok() && r.status.success() && out.exists() {
+                return Ok(());
+            }
+            last_err = String::from_utf8_lossy(&r.stderr).chars().rev().take(300).collect::<String>().chars().rev().collect();
+            if let Err(e) = feed {
+                last_err = format!("{e} {last_err}");
+            }
+            log::warn!("joining chunks failed ({maps:?}): {last_err}");
+            let _ = std::fs::remove_file(out);
+        }
+        Err(tf("save_failed", &[("e", &last_err)]))
+    }
 
-        let current = Self::segments().last().map(|s| s.0).ok_or_else(|| t("buffer_empty").to_string())?;
-        // Wait until the segment that contains "now" is closed, so the moment the
-        // hotkey was pressed is in the clip.
+    /// The last `seconds` before this call into `out`. Returns the chunk numbers used.
+    fn save_range(&self, seconds: u32, out: &Path) -> Result<Vec<u64>, String> {
+        let ffmpeg = self.ensure_ffmpeg()?;
+        let current = self.chunk_index().last().map(|s| s.0).ok_or_else(|| t("buffer_empty").to_string())?;
+        // Wait until the chunk that contains "now" is closed, so the moment the hotkey was
+        // pressed is in the clip.
         let deadline = Instant::now() + Duration::from_millis(SEGMENT_S as u64 * 1000 + 2500);
         while self.running()
             && Instant::now() < deadline
-            && Self::segments().last().map(|s| s.0).unwrap_or(0) <= current
+            && self.chunk_index().last().map(|s| s.0).unwrap_or(0) <= current
         {
             std::thread::sleep(Duration::from_millis(50));
         }
-        let count = (seconds.unwrap_or(cfg.clip_seconds) as f64 / SEGMENT_S as f64).ceil() as usize;
-        // If ffmpeg stopped meanwhile, the last segment may be cut short; still usable.
-        let all: Vec<(u64, PathBuf)> = Self::segments().into_iter().filter(|s| s.0 <= current).collect();
+        let count = (seconds as f64 / SEGMENT_S as f64).ceil() as usize;
+        // If ffmpeg stopped meanwhile, the last chunk may be cut short; still usable.
+        let all: Vec<u64> = self.chunk_index().into_iter().map(|s| s.0).filter(|n| *n <= current).collect();
         let chosen = all[all.len().saturating_sub(count)..].to_vec();
-        let nums: Vec<u64> = chosen.iter().map(|s| s.0).collect();
-        self.protected.lock().unwrap().extend(nums.iter().copied());
-        let result = (|| {
-            let out_dir = PathBuf::from(&cfg.output_dir);
-            std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-            let base = match label { Some(l) => format!("{name}_{stamp}_{l}"), None => format!("{name}_{stamp}") };
-            let mut out = out_dir.join(format!("{base}.mp4"));
-            let mut i = 2;
-            while out.exists() {
-                out = out_dir.join(format!("{base}_{i}.mp4"));
-                i += 1;
-            }
-            let concat = format!(
-                "concat:{}",
-                chosen.iter().map(|(_, p)| p.file_name().unwrap().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>().join("|")
-            );
-            // Second try without audio: if the audio feed died, the audio track has
-            // no packets and the MP4 muxer refuses it.
-            let mut last_err = String::new();
-            for maps in [&["-map", "0:v", "-map", "0:a?"][..], &["-map", "0:v"][..]] {
-                let r = hidden_command(&ffmpeg)
-                    .current_dir(config::buffer_dir())
-                    .args(["-hide_banner", "-loglevel", "error", "-y", "-i", &concat])
-                    .args(maps)
-                    .args(["-c", "copy", "-movflags", "+faststart"])
-                    .arg(&out)
-                    .output()
-                    .map_err(|e| e.to_string())?;
-                if r.status.success() && out.exists() {
-                    log::info!("clip saved: {} ({} segments)", out.display(), chosen.len());
-                    if let (Some(first), Some(last)) = (nums.first(), nums.last()) {
-                        let times = marker_times(&self.markers.lock().unwrap(), *first, *last);
-                        if !times.is_empty() {
-                            crate::library::set_markers(&crate::library::key(&out_dir, &out), times);
-                        }
-                    }
-                    return Ok(out);
-                }
-                last_err = String::from_utf8_lossy(&r.stderr).chars().rev().take(300).collect::<String>()
-                    .chars().rev().collect();
-                log::warn!("concat failed ({maps:?}): {last_err}");
-                let _ = std::fs::remove_file(&out);
-            }
-            Err(tf("save_failed", &[("e", &last_err)]))
-        })();
-        let mut p = self.protected.lock().unwrap();
-        for n in nums {
-            p.remove(&n);
+        if chosen.is_empty() {
+            return Err(t("buffer_empty").into());
         }
-        result
+        self.protected.lock().unwrap().extend(chosen.iter().copied());
+        let r = self.write_chunks(&ffmpeg, &chosen, out);
+        let mut p = self.protected.lock().unwrap();
+        for n in &chosen {
+            p.remove(n);
+        }
+        r.map(|_| chosen)
     }
 
+    /// Save the last `clip_seconds` (or `seconds`) before this call as MP4. Blocks ~0-2 s.
+    /// `label`: appended to the file name (e.g. "Ace").
+    pub fn save_clip(&self, seconds: Option<u32>, label: Option<&str>) -> Result<PathBuf, String> {
+        let cfg = self.cfg();
+        let name = self.clip_name();
+        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+        let out_dir = PathBuf::from(&cfg.output_dir);
+        std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+        let base = match label { Some(l) => format!("{name}_{stamp}_{l}"), None => format!("{name}_{stamp}") };
+        let mut out = out_dir.join(format!("{base}.mp4"));
+        let mut i = 2;
+        while out.exists() {
+            out = out_dir.join(format!("{base}_{i}.mp4"));
+            i += 1;
+        }
+        let nums = self.save_range(seconds.unwrap_or(cfg.clip_seconds), &out)?;
+        log::info!("clip saved: {} ({} chunks)", out.display(), nums.len());
+        if let (Some(first), Some(last)) = (nums.first(), nums.last()) {
+            let times = marker_times(&self.markers.lock().unwrap(), *first, *last);
+            if !times.is_empty() {
+                crate::library::set_markers(&crate::library::key(&out_dir, &out), times);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The last `seconds` into a temporary file (instant replay over the game).
+    pub fn save_temp(&self, seconds: u32) -> Result<PathBuf, String> {
+        let dir = std::env::temp_dir().join("ClipTool-Replay");
+        let _ = std::fs::create_dir_all(&dir);
+        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        // Older replays go (one may still be playing: it is removed next time).
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        let out = dir.join(format!("replay-{stamp}.mp4"));
+        self.save_range(seconds, &out)?;
+        Ok(out)
+    }
+
+    fn clip_name(&self) -> String {
+        self.game_name.lock().unwrap().clone()
+            .or_else(|| games::foreground_game().map(|g| g.name))
+            .unwrap_or_else(foreground_app_name)
+    }
+
+    // ------------------------------------------------------------- session
+    /// Record everything from now on until stop_session (or the recording ends).
+    pub fn start_session(&self) -> Result<(), String> {
+        if !self.running() {
+            return Err(t("no_clip").into());
+        }
+        let mut s = self.session.lock().unwrap();
+        if s.is_some() {
+            return Ok(());
+        }
+        let from = self.chunk_index().last().map(|c| c.0).unwrap_or(0);
+        *s = Some(Session {
+            name: crate::util::safe_filename(&self.clip_name()),
+            stamp: chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string(),
+            part: 1,
+            from,
+            current: None,
+            started: Instant::now(),
+            bytes: 0,
+        });
+        drop(s);
+        if !self.in_ram() {
+            // Disk buffer: segments before the current one are not part of the session.
+            if let Some(prev) = from.checked_sub(1) {
+                *self.last_emitted.lock().unwrap() = Some(prev);
+            }
+        }
+        log::info!("session started at chunk {from}");
+        Ok(())
+    }
+
+    /// Stop the session: its file is finished in the background (RecEvent::SessionSaved).
+    pub fn stop_session(&self) {
+        self.end_session_part(false);
+    }
+
+    /// (seconds, bytes) of the running session.
+    pub fn session_info(&self) -> Option<(u64, u64)> {
+        self.session.lock().unwrap().as_ref().map(|s| (s.started.elapsed().as_secs(), s.bytes))
+    }
+
+    /// A finished chunk: into the session file, if one runs.
+    fn chunk_done(&self, num: u64, data: &[u8], header: &[u8]) {
+        let mut s = self.session.lock().unwrap();
+        let Some(sess) = s.as_mut() else { return };
+        if num < sess.from {
+            return;
+        }
+        if sess.current.is_none() {
+            let dir = PathBuf::from(&self.cfg().output_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let ts = dir.join(format!(".{}_{}_session{}.ts", sess.name, sess.stamp, sess.part));
+            match std::fs::File::create(&ts) {
+                Ok(mut file) => {
+                    let _ = file.write_all(header);
+                    // Markers set before the first chunk arrived.
+                    let mut early = Vec::new();
+                    self.markers.lock().unwrap().retain(|(k, t)| {
+                        if *k > u64::MAX / 2 {
+                            early.push(*t);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    sess.current = Some(Part { ts, file, first: Some(num), markers: early });
+                }
+                Err(e) => {
+                    log::error!("session file: {e}");
+                    *s = None;
+                    drop(s);
+                    self.event(RecEvent::SessionFailed(e.to_string()));
+                    return;
+                }
+            }
+        }
+        if let Some(p) = sess.current.as_mut() {
+            if let Err(e) = p.file.write_all(data) {
+                log::error!("session write: {e}");
+            }
+            sess.bytes += data.len() as u64;
+        }
+    }
+
+    /// Close the current part (it becomes an MP4 in the background). `goes_on`: the recording
+    /// restarts and the session continues in a new part.
+    fn end_session_part(&self, goes_on: bool) {
+        let mut s = self.session.lock().unwrap();
+        let Some(sess) = s.as_mut() else { return };
+        let part = sess.current.take();
+        let (name, stamp, no) = (sess.name.clone(), sess.stamp.clone(), sess.part);
+        if goes_on {
+            sess.part += 1;
+            sess.from = 0; // chunk numbers start again
+        } else {
+            *s = None;
+            log::info!("session stopped");
+        }
+        drop(s);
+        let Some(p) = part else { return };
+        let Ok(ffmpeg) = self.ensure_ffmpeg() else { return };
+        let dir = PathBuf::from(&self.cfg().output_dir);
+        let events = self.events.lock().unwrap().clone();
+        FINISHING.fetch_add(1, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            drop(p.file);
+            let base = if no > 1 { format!("{name}_{stamp}_Session_{}{no}", t("part_suffix")) } else { format!("{name}_{stamp}_Session") };
+            let mut out = dir.join(format!("{base}.mp4"));
+            let mut i = 2;
+            while out.exists() {
+                out = dir.join(format!("{base}_{i}.mp4"));
+                i += 1;
+            }
+            let ok = hidden_command(&ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "mpegts", "-i"])
+                .arg(&p.ts)
+                .args(["-map", "0:v", "-map", "0:a?", "-c", "copy", "-movflags", "+faststart"])
+                .arg(&out)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            let ev = if ok && out.exists() {
+                let _ = std::fs::remove_file(&p.ts);
+                if !p.markers.is_empty() {
+                    let mut m = p.markers.clone();
+                    m.sort_by(|a, b| a.total_cmp(b));
+                    crate::library::set_markers(&crate::library::key(&dir, &out), m);
+                }
+                log::info!("session saved: {}", out.display());
+                RecEvent::SessionSaved(out)
+            } else {
+                // Keep the raw file: it plays in most players and nothing is lost.
+                log::error!("session remux failed, kept {}", p.ts.display());
+                RecEvent::SessionFailed(p.ts.display().to_string())
+            };
+            FINISHING.fetch_sub(1, Ordering::SeqCst);
+            if let Some(f) = events {
+                f(ev);
+            }
+        });
+    }
+
+    // -------------------------------------------------------------- stream
+    /// Start (Some) or stop (None) the live stream. The recording restarts for it.
+    pub fn set_stream(self: &Arc<Self>, target: Option<StreamTarget>) {
+        *self.stream.lock().unwrap() = target;
+        *self.stream_error.lock().unwrap() = None;
+        if self.running() {
+            self.restart();
+        }
+    }
+
+    pub fn streaming(&self) -> bool {
+        self.stream.lock().unwrap().is_some()
+    }
+
+    /// Seconds the stream has been live (None if not streaming).
+    pub fn stream_seconds(&self) -> Option<u64> {
+        self.stream_since.lock().unwrap().map(|t| t.elapsed().as_secs())
+    }
+
+    /// While streaming: a failed connection shows up in ffmpeg's log (the recording goes on).
+    fn stream_watch(self: Arc<Self>, gen: u64) {
+        let pats = ["slave muxer", "connection refused", "connection reset", "failed to connect", "rtmp", "broken pipe",
+                    "error writing", "server returned"];
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            if self.stopping.load(Ordering::SeqCst) || gen != self.gen.load(Ordering::SeqCst) || !self.streaming() {
+                return;
+            }
+            let log = std::fs::read_to_string(config::ffmpeg_log()).unwrap_or_default();
+            let hit = log.lines().skip(1).map(str::trim).find(|l| {
+                let l = l.to_lowercase();
+                pats.iter().any(|p| l.contains(p)) && (l.contains("fail") || l.contains("error") || l.contains("refused")
+                    || l.contains("reset") || l.contains("returned"))
+            });
+            if let Some(line) = hit {
+                let msg = stream_reason(line);
+                log::warn!("stream failed: {msg}");
+                *self.stream_error.lock().unwrap() = Some(msg.clone());
+                *self.stream_since.lock().unwrap() = None;
+                self.event(RecEvent::StreamFailed(msg));
+                return;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- screenshot
     /// Screenshot of the game window (or the recorded monitor) to <output_dir>\Screenshots.
     pub fn screenshot(&self) -> Result<PathBuf, String> {
         let ffmpeg = self.ensure_ffmpeg()?;
         let cfg = self.cfg();
-        let name = self.game_name.lock().unwrap().clone()
-            .or_else(|| games::foreground_game().map(|g| g.name))
-            .unwrap_or_else(foreground_app_name);
+        let name = self.clip_name();
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
         let dir = PathBuf::from(&cfg.output_dir).join("Screenshots");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -614,26 +1300,16 @@ impl Recorder {
     }
 }
 
-/// Clip times of the markers that fall into segments first..=last (the segments of a clip).
+/// Clip times of the markers that fall into chunks first..=last (the chunks of a clip).
 pub fn marker_times(markers: &[(u64, f64)], first: u64, last: u64) -> Vec<f64> {
     let mut v: Vec<f64> = markers
         .iter()
         .filter(|(seg, _)| *seg >= first && *seg <= last)
-        .map(|(seg, into)| ((seg - first) as f64 * SEGMENT_S as f64 + into).round_to(2))
+        .map(|(seg, into)| (((seg - first) as f64 * SEGMENT_S as f64 + into) * 100.0).round() / 100.0)
         .collect();
     v.sort_by(|a, b| a.total_cmp(b));
     v.dedup_by(|b, a| *b - *a < 0.3);
     v
-}
-
-trait Round2 {
-    fn round_to(self, digits: i32) -> f64;
-}
-impl Round2 for f64 {
-    fn round_to(self, digits: i32) -> f64 {
-        let f = 10f64.powi(digits);
-        (self * f).round() / f
-    }
 }
 
 #[cfg(test)]
@@ -643,48 +1319,99 @@ mod marker_tests {
     #[test]
     fn markers_in_clip() {
         let m = [(3, 0.5), (10, 1.25), (12, 0.0), (12, 0.1), (20, 1.0)];
-        // Clip of segments 10..=15: starts at segment 10.
+        // Clip of chunks 10..=15: starts at chunk 10.
         assert_eq!(marker_times(&m, 10, 15), vec![1.25, 4.0]);
         assert_eq!(marker_times(&m, 0, 3), vec![6.5]);
         assert!(marker_times(&m, 21, 30).is_empty());
     }
 
-    /// Marker -> saved clip -> marker time in the library, with real buffer segments (no screen
-    /// capture: the segments are made from a test picture). Skipped if ffmpeg is not installed.
     #[test]
-    fn marker_lands_in_saved_clip() {
+    fn stream_output_args() {
+        let st = StreamTarget { url: "rtmp://x/app/key".into(), bitrate_k: 6000, height: 1080, fps: 60 };
+        let a = Recorder::stream_args("nvenc", Frames::D3d11, 2560, 1440, 60, &st).join(" ");
+        assert!(a.contains("scale_d3d11=width=1920:height=1080") && a.contains("-b:v 6000k") && a.contains("-g 120"), "{a}");
+        let a = Recorder::stream_args("amf", Frames::D3d11, 1920, 1080, 144, &StreamTarget { fps: 60, ..st.clone() }).join(" ");
+        assert!(a.starts_with("-vf fps=60,hwdownload") && !a.contains("scale=") && a.contains("-r 60"), "{a}");
+        let a = Recorder::stream_args("nvenc", Frames::Hdr, 3840, 2160, 60, &st).join(" ");
+        assert!(a.contains("libplacebo") && a.contains("scale=1920:1080"), "{a}");
+    }
+
+    #[test]
+    fn stream_errors_and_key() {
+        crate::i18n::set("de");
+        let refused = "[tee @ 0000013] Slave muxer #0 failed: Error number -138 occurred, continuing with 1/2 slaves.";
+        assert_eq!(stream_reason(refused), t("stream_unreachable"));
+        assert_eq!(stream_reason("[flv @ 0001] Failed to update header with correct duration: Error number -32 occurred"),
+                   t("stream_dropped"));
+        assert_eq!(stream_reason("[tee @ 0001] Slave muxer #0 failed: Something else"), "Slave muxer #0 failed: Something else");
+        // ffmpeg's messages reach the log without the address or the key.
+        let path = std::env::temp_dir().join(format!("cliptool-mask-test-{}.log", std::process::id()));
+        let url = "rtmp://live.twitch.tv/app/live_123456_secretkey";
+        let input = format!("[tee] Slave '[f=flv]{url}': error opening\nrtmp: failed for live_123456_secretkey\nother line\n");
+        mask_log(input.as_bytes(), std::fs::File::create(&path).unwrap(), url);
+        let out = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(!out.contains("secretkey") && out.contains("[stream]") && out.contains("[key]") && out.contains("other line"), "{out}");
+    }
+
+    /// The whole recorder on the test source: memory buffer, clip, marker, session, replay; then
+    /// the disk buffer the same way. No screen is captured. Skipped without ffmpeg.
+    #[test]
+    fn records_from_test_source() {
         let Ok(ff) = find_ffmpeg("") else { return };
-        let root = std::env::temp_dir().join(format!("cliptool-marker-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("cliptool-rec-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let saved = (std::env::var_os("LOCALAPPDATA"), std::env::var_os("APPDATA"));
+        let saved = (std::env::var_os("LOCALAPPDATA"), std::env::var_os("APPDATA"), std::env::var_os("CLIPTOOL_TEST_SOURCE"),
+                     std::env::var_os("CLIPTOOL_TEST_AUDIO"));
         std::env::set_var("LOCALAPPDATA", root.join("local"));
         std::env::set_var("APPDATA", root.join("roaming"));
-        let buf = config::buffer_dir();
-        std::fs::create_dir_all(&buf).unwrap();
-        // 12 s of video in 2 s segments, the way the recorder writes them.
-        let ok = hidden_command(&ff)
-            .current_dir(&buf)
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=12", "-c:v", "libx264", "-preset",
-                   "ultrafast", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0", "-f", "segment", "-segment_time", "2",
-                   "-segment_format", "mpegts", "-reset_timestamps", "0", "seg_%06d.ts"])
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok);
+        std::env::set_var("CLIPTOOL_TEST_SOURCE", "1");
+        std::env::set_var("CLIPTOOL_TEST_AUDIO", "1");
         let clips = root.join("clips");
-        let cfg = Config { output_dir: clips.to_string_lossy().into_owned(), clip_seconds: 6, ..Config::default() };
-        let rec = Recorder::new(Arc::new(Mutex::new(cfg)), Arc::new(|_: &str, _: &str| {}));
-        rec.running.store(true, Ordering::SeqCst);
-        rec.add_marker().unwrap();
-        rec.running.store(false, Ordering::SeqCst);
-        assert!(rec.add_marker().is_err(), "no marker without a recording");
-        let out = rec.save_clip(None, Some("Test")).unwrap();
-        let marks = crate::library::markers(&crate::library::key(&clips, &out));
-        // The marker sits in the newest segment, the last of the clip's three: 4 to 6 s in.
-        assert_eq!(marks.len(), 1, "{marks:?}");
-        assert!(marks[0] >= 4.0 && marks[0] <= 6.0, "{marks:?}");
+        for mode in ["ram", "disk"] {
+            let cfg = Config {
+                output_dir: clips.to_string_lossy().into_owned(), buffer_mode: mode.into(), fps: 30, clip_seconds: 4,
+                buffer_seconds: 30, mic: true, game_audio: true, separate_tracks: true, ffmpeg_path: ff.to_string_lossy().into_owned(),
+                ..Config::default()
+            };
+            let rec = Recorder::new(Arc::new(Mutex::new(cfg)), Arc::new(|_: &str, _: &str| {}));
+            let saved_sessions: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+            let ss = saved_sessions.clone();
+            rec.set_events(Arc::new(move |e| if let RecEvent::SessionSaved(p) = e { ss.lock().unwrap().push(p) }));
+            rec.start();
+            assert!(rec.running(), "{mode}: {}", Recorder::last_ffmpeg_error());
+            assert_eq!(rec.in_ram(), mode == "ram");
+            std::thread::sleep(Duration::from_millis(1500));
+            rec.start_session().unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+            rec.add_marker().unwrap();
+            let clip = rec.save_clip(None, Some("Test")).unwrap();
+            let replay = rec.save_temp(3).unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+            rec.stop();
+            for _ in 0..40 {
+                if !saved_sessions.lock().unwrap().is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            let p = crate::exports::probe(&ff, &clip).unwrap();
+            let tracks = crate::audio::channels(&rec.cfg()) / 2;
+            assert!(p.duration >= 3.5 && p.duration <= 6.5 && p.audio_tracks == tracks, "{mode} clip: {} s, {} tracks", p.duration, p.audio_tracks);
+            let marks = crate::library::markers(&crate::library::key(&clips, &clip));
+            assert_eq!(marks.len(), 1, "{mode}: {marks:?}");
+            assert!(crate::media::probe_duration(&ff, &replay).unwrap() >= 2.0, "{mode} replay");
+            let sessions = saved_sessions.lock().unwrap().clone();
+            assert_eq!(sessions.len(), 1, "{mode} session");
+            let d = crate::media::probe_duration(&ff, &sessions[0]).unwrap();
+            assert!(d >= 7.0 && d <= 16.0, "{mode} session {d} s");
+            assert!(!crate::library::markers(&crate::library::key(&clips, &sessions[0])).is_empty(), "{mode} session marker");
+            if mode == "ram" {
+                assert!(!config::buffer_dir().exists() || Recorder::segments().is_empty(), "nothing on the disk");
+            }
+        }
         let _ = std::fs::remove_dir_all(&root);
-        for (k, v) in [("LOCALAPPDATA", saved.0), ("APPDATA", saved.1)] {
+        for (k, v) in [("LOCALAPPDATA", saved.0), ("APPDATA", saved.1), ("CLIPTOOL_TEST_SOURCE", saved.2), ("CLIPTOOL_TEST_AUDIO", saved.3)] {
             match v {
                 Some(v) => std::env::set_var(k, v),
                 None => std::env::remove_var(k),

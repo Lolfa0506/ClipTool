@@ -1,8 +1,13 @@
-//! Game audio (WASAPI loopback) + microphone capture, mixed to one 48 kHz stereo stream.
+//! Sound of the recording: game, voice chat and microphone, mixed to one 48 kHz stream.
 //!
-//! The mixer is driven by the wall clock: it always emits exactly 48000 frames per
-//! second, so the stream stays continuous even when a device delivers nothing
-//! (WASAPI loopback sends no packets while the game is silent).
+//! Game sound comes either from the whole output device (WASAPI loopback: everything you hear)
+//! or, with audio_source "apps", only from the game's processes and the voice chat apps
+//! (process loopback, proc_audio.rs): music and browser stay out of the clip. The microphone
+//! can go through noise suppression (RNNoise, nnnoiseless).
+//!
+//! The mixer is driven by the wall clock: it always emits exactly 48000 frames per second, so
+//! the stream stays continuous even when a source delivers nothing (loopback sends no packets
+//! while it is silent).
 
 use std::collections::VecDeque;
 use std::io;
@@ -16,6 +21,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat};
 
 use crate::config::Config;
+use crate::proc_audio::ProcessCapture;
 
 pub const RATE: u32 = 48_000;
 const MAX_BUFFER_FRAMES: usize = (RATE as usize) / 4; // drop old audio if a source runs ahead (drift)
@@ -65,20 +71,66 @@ impl Resampler {
     }
 }
 
+/// Microphone noise suppression: RNNoise on 10 ms blocks of the mono signal. "strong" also
+/// mutes what the voice detector does not take for speech (keyboard, breathing).
+pub struct Denoiser {
+    state: Box<nnnoiseless::DenoiseState<'static>>,
+    strong: bool,
+    input: Vec<f32>,
+    output: VecDeque<f32>,
+    gain: f32,
+}
+
+impl Denoiser {
+    pub fn new(strong: bool) -> Self {
+        Denoiser { state: nnnoiseless::DenoiseState::new(), strong, input: Vec::new(), output: VecDeque::new(), gain: 1.0 }
+    }
+
+    /// Feed stereo frames, get the cleaned frames that are ready (10 ms delay).
+    pub fn process(&mut self, frames: &[[f32; 2]], out: &mut Vec<[f32; 2]>) {
+        const N: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+        for f in frames {
+            self.input.push((f[0] + f[1]) * 0.5 * 32767.0);
+            if self.input.len() == N {
+                let mut clean = [0f32; N];
+                let vad = self.state.process_frame(&mut clean, &self.input);
+                self.input.clear();
+                let target = if self.strong && vad < 0.5 { 0.05 } else { 1.0 };
+                for s in clean {
+                    // Smooth gate: opens within about 2 ms, closes over about 40 ms.
+                    let k = if target > self.gain { 0.01 } else { 0.0005 };
+                    self.gain += (target - self.gain) * k;
+                    self.output.push_back(s / 32767.0 * self.gain);
+                }
+            }
+        }
+        while let Some(s) = self.output.pop_front() {
+            out.push([s, s]);
+        }
+    }
+}
+
 type Ring = Arc<Mutex<VecDeque<[f32; 2]>>>;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Game,
+    Voice,
+    Mic,
+}
 
 struct Source {
     ring: Ring,
     volume: f32,
-    is_mic: bool,
-    _stream: cpal::Stream,
+    kind: Kind,
+    _stream: Option<cpal::Stream>,
+    _capture: Option<ProcessCapture>,
+    _test: Option<Arc<AtomicBool>>,
 }
 
-fn push(ring: &Ring, rs: &mut Resampler, frames: &[[f32; 2]]) {
-    let mut out = Vec::with_capacity(frames.len() * 2);
-    rs.process(frames, &mut out);
+fn push(ring: &Ring, frames: &[[f32; 2]]) {
     let mut q = ring.lock().unwrap();
-    q.extend(out);
+    q.extend(frames.iter().copied());
     if q.len() > MAX_BUFFER_FRAMES {
         let drop = q.len() - TRIM_TO_FRAMES;
         q.drain(..drop);
@@ -91,44 +143,80 @@ fn to_stereo<T: Copy>(data: &[T], channels: usize, conv: impl Fn(T) -> f32) -> V
         .collect()
 }
 
-fn open_source(device: &Device, loopback: bool, volume: f32, label: &str) -> Result<Source, String> {
+fn new_ring() -> Ring {
+    Arc::new(Mutex::new(VecDeque::with_capacity(RATE as usize)))
+}
+
+/// A cpal device: output (loopback) or input (microphone, optionally denoised).
+fn open_device(device: &Device, loopback: bool, volume: f32, kind: Kind, denoise: Option<bool>) -> Result<Source, String> {
     let cfg = if loopback { device.default_output_config() } else { device.default_input_config() }
         .map_err(|e| e.to_string())?;
     let channels = cfg.channels() as usize;
     let rate = cfg.sample_rate().0;
-    let ring: Ring = Arc::new(Mutex::new(VecDeque::with_capacity(RATE as usize)));
+    let ring = new_ring();
     let r = ring.clone();
     let mut rs = Resampler::new(rate);
+    let mut dn = denoise.map(Denoiser::new);
+    let mut handle = move |frames: Vec<[f32; 2]>| {
+        let mut out = Vec::with_capacity(frames.len() * 2);
+        rs.process(&frames, &mut out);
+        if let Some(d) = dn.as_mut() {
+            let mut clean = Vec::with_capacity(out.len() + 480);
+            d.process(&out, &mut clean);
+            out = clean;
+        }
+        push(&r, &out);
+    };
     let stream_cfg: cpal::StreamConfig = cfg.clone().into();
     let err = |e| log::warn!("audio stream error: {e}");
     let stream = match cfg.sample_format() {
-        SampleFormat::F32 => device.build_input_stream(
-            &stream_cfg,
-            move |d: &[f32], _: &_| push(&r, &mut rs, &to_stereo(d, channels, |x| x)),
-            err,
-            None,
-        ),
+        SampleFormat::F32 => device.build_input_stream(&stream_cfg, move |d: &[f32], _: &_| handle(to_stereo(d, channels, |x| x)), err, None),
         SampleFormat::I16 => device.build_input_stream(
-            &stream_cfg,
-            move |d: &[i16], _: &_| push(&r, &mut rs, &to_stereo(d, channels, |x| x as f32 / 32768.0)),
-            err,
-            None,
-        ),
+            &stream_cfg, move |d: &[i16], _: &_| handle(to_stereo(d, channels, |x| x as f32 / 32768.0)), err, None),
         SampleFormat::I32 => device.build_input_stream(
-            &stream_cfg,
-            move |d: &[i32], _: &_| push(&r, &mut rs, &to_stereo(d, channels, |x| x as f32 / 2_147_483_648.0)),
-            err,
-            None,
-        ),
-        other => return Err(format!("Sample-Format {other:?} nicht unterstützt")),
+            &stream_cfg, move |d: &[i32], _: &_| handle(to_stereo(d, channels, |x| x as f32 / 2_147_483_648.0)), err, None),
+        other => return Err(format!("sample format {other:?} not supported")),
     }
     .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
-    log::info!(
-        "audio source {label}: {} ({channels} ch, {rate} Hz)",
-        device.name().unwrap_or_default()
-    );
-    Ok(Source { ring, volume, is_mic: label == "mic", _stream: stream })
+    log::info!("audio source {kind:?}: {} ({channels} ch, {rate} Hz){}", device.name().unwrap_or_default(),
+               if denoise.is_some() { ", noise suppression" } else { "" });
+    Ok(Source { ring, volume, kind, _stream: Some(stream), _capture: None, _test: None })
+}
+
+/// The sound of one process tree (game or voice chat app).
+fn open_process(pid: u32, volume: f32, kind: Kind) -> Result<Source, String> {
+    let ring = new_ring();
+    let r = ring.clone();
+    let cap = ProcessCapture::start(pid, Box::new(move |frames: &[[f32; 2]]| push(&r, frames)))?;
+    log::info!("audio source {kind:?}: process {pid}");
+    Ok(Source { ring, volume, kind, _stream: None, _capture: Some(cap), _test: None })
+}
+
+/// Test tone instead of a device (CLIPTOOL_TEST_AUDIO): game 440 Hz, voice 550 Hz, mic 660 Hz.
+fn open_test(kind: Kind, volume: f32) -> Source {
+    let ring = new_ring();
+    let r = ring.clone();
+    let run = Arc::new(AtomicBool::new(true));
+    let go = run.clone();
+    let freq = match kind { Kind::Game => 440.0, Kind::Voice => 550.0, Kind::Mic => 660.0 };
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut n: u64 = 0;
+        while go.load(Ordering::Relaxed) {
+            let target = (start.elapsed().as_secs_f64() * RATE as f64) as u64;
+            let frames: Vec<[f32; 2]> = (n..target)
+                .map(|i| {
+                    let v = (i as f64 / RATE as f64 * freq * std::f64::consts::TAU).sin() as f32 * 0.1;
+                    [v, v]
+                })
+                .collect();
+            n = target;
+            push(&r, &frames);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    Source { ring, volume, kind, _stream: None, _capture: None, _test: Some(run) }
 }
 
 fn find_device(name: &str, output: bool) -> Option<Device> {
@@ -145,8 +233,41 @@ fn find_device(name: &str, output: bool) -> Option<Device> {
     if output { host.default_output_device() } else { host.default_input_device() }
 }
 
+/// Voice chat apps whose sound counts as voice chat: their root processes (the child processes
+/// that play the sound are part of the captured tree).
+pub fn voice_app_pids() -> Vec<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    const APPS: [&str; 7] = ["discord.exe", "discordptb.exe", "discordcanary.exe", "ts3client_win64.exe", "teamspeak.exe", "mumble.exe", "guilded.exe"];
+    let mut list: Vec<(u32, u32, String)> = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return Vec::new() };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                list.push((e.th32ProcessID, e.th32ParentProcessID, String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase()));
+                if Process32NextW(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    let is_app = |name: &str| APPS.contains(&name);
+    list.iter()
+        .filter(|(_, parent, name)| is_app(name) && !list.iter().any(|(p, _, n)| p == parent && is_app(n)))
+        .map(|(pid, _, _)| *pid)
+        .collect()
+}
+
 pub fn enabled(cfg: &Config) -> bool {
     cfg.game_audio || cfg.mic
+}
+
+/// Game sound only from the game's processes (and voice chat apart), not the whole device.
+pub fn app_sound(cfg: &Config) -> bool {
+    cfg.game_audio && cfg.audio_source == "apps" && crate::proc_audio::supported()
 }
 
 /// Extra tracks for game sound and microphone only make sense when both are recorded.
@@ -154,51 +275,88 @@ pub fn separate_tracks(cfg: &Config) -> bool {
     cfg.separate_tracks && cfg.game_audio && cfg.mic
 }
 
-/// Channels sent to ffmpeg: 2 (mix) or 6 (mix L/R, game L/R, mic L/R).
+/// Channels sent to ffmpeg: 2 (mix), 6 (mix, game, mic) or 8 (mix, game, mic, voice chat).
 pub fn channels(cfg: &Config) -> u32 {
-    if separate_tracks(cfg) { 6 } else { 2 }
+    match (separate_tracks(cfg), app_sound(cfg)) {
+        (false, _) => 2,
+        (true, false) => 6,
+        (true, true) => 8,
+    }
 }
 
 pub type Sink = Box<dyn FnMut(&[u8]) -> io::Result<()> + Send>;
 
 /// Captures the configured sources and hands PCM (f32le, 48 kHz) to a sink: the stereo mix,
-/// followed by game and microphone as their own stereo pairs when `separate_tracks` is on.
+/// followed by game, microphone and voice chat as their own stereo pairs (see `channels`).
 pub struct AudioMixer {
     running: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl AudioMixer {
-    pub fn start(cfg: &Config, mut sink: Sink) -> Self {
+    /// `game_pid`: process of the detected game (its sound only, with audio_source "apps").
+    pub fn start(cfg: &Config, game_pid: Option<u32>, mut sink: Sink) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
         let cfg = cfg.clone();
+        let test = std::env::var_os("CLIPTOOL_TEST_AUDIO").is_some();
 
-        // cpal streams are created and kept on this thread.
+        // Sources are created and kept on this thread.
         let run = running.clone();
         let mix = std::thread::Builder::new()
             .name("audio-mix".into())
             .spawn(move || {
-                let mut sources = Vec::new();
+                let apps = app_sound(&cfg);
+                let mut sources: Vec<Source> = Vec::new();
                 if cfg.game_audio {
-                    match find_device(&cfg.game_audio_device, true)
-                        .ok_or_else(|| "kein Ausgabegerät".to_string())
-                        .and_then(|d| open_source(&d, true, cfg.game_volume, "game"))
-                    {
-                        Ok(s) => sources.push(s),
-                        Err(e) => log::error!("game audio: {e}"),
+                    if test {
+                        sources.push(open_test(Kind::Game, cfg.game_volume));
+                        if apps {
+                            sources.push(open_test(Kind::Voice, cfg.game_volume));
+                        }
+                    } else {
+                        let game = match (apps, game_pid) {
+                            (true, Some(pid)) => open_process(pid, cfg.game_volume, Kind::Game)
+                                .map_err(|e| log::warn!("game sound of process {pid}: {e}; using the whole device"))
+                                .ok(),
+                            _ => None,
+                        };
+                        // Without a detected game (or if that failed): everything you hear.
+                        let game = game.or_else(|| {
+                            find_device(&cfg.game_audio_device, true)
+                                .ok_or_else(|| "no output device".to_string())
+                                .and_then(|d| open_device(&d, true, cfg.game_volume, Kind::Game, None))
+                                .map_err(|e| log::error!("game audio: {e}"))
+                                .ok()
+                        });
+                        let whole_device = game.as_ref().map(|g| g._stream.is_some()).unwrap_or(false);
+                        sources.extend(game);
+                        // Voice chat apps only next to a game's own sound (the device loopback has them already).
+                        if apps && !whole_device {
+                            for pid in voice_app_pids() {
+                                match open_process(pid, cfg.game_volume, Kind::Voice) {
+                                    Ok(s) => sources.push(s),
+                                    Err(e) => log::warn!("voice chat process {pid}: {e}"),
+                                }
+                            }
+                        }
                     }
                 }
                 if cfg.mic {
-                    match find_device(&cfg.mic_device, false)
-                        .ok_or_else(|| "kein Mikrofon".to_string())
-                        .and_then(|d| open_source(&d, false, cfg.mic_volume, "mic"))
-                    {
-                        Ok(s) => sources.push(s),
-                        Err(e) => log::error!("mic: {e}"),
+                    if test {
+                        sources.push(open_test(Kind::Mic, cfg.mic_volume));
+                    } else {
+                        let denoise = match cfg.mic_denoise.as_str() { "strong" => Some(true), "normal" => Some(false), _ => None };
+                        match find_device(&cfg.mic_device, false)
+                            .ok_or_else(|| "no microphone".to_string())
+                            .and_then(|d| open_device(&d, false, cfg.mic_volume, Kind::Mic, denoise))
+                        {
+                            Ok(s) => sources.push(s),
+                            Err(e) => log::error!("mic: {e}"),
+                        }
                     }
                 }
-                let separate = separate_tracks(&cfg);
+                let channels = channels(&cfg) as usize;
                 let start = Instant::now();
                 let mut produced: u64 = 0;
                 while run.load(Ordering::Relaxed) {
@@ -209,9 +367,10 @@ impl AudioMixer {
                         continue;
                     }
                     let mut game = vec![[0f32; 2]; n];
+                    let mut voice = vec![[0f32; 2]; n];
                     let mut mic = vec![[0f32; 2]; n];
                     for s in &sources {
-                        let dst = if s.is_mic { &mut mic } else { &mut game };
+                        let dst = match s.kind { Kind::Game => &mut game, Kind::Voice => &mut voice, Kind::Mic => &mut mic };
                         let mut q = s.ring.lock().unwrap();
                         let take = n.min(q.len());
                         for (m, f) in dst.iter_mut().zip(q.drain(..take)) {
@@ -219,22 +378,31 @@ impl AudioMixer {
                             m[1] += f[1] * s.volume;
                         }
                     }
-                    let mut bytes = Vec::with_capacity(n * if separate { 24 } else { 8 });
+                    let mut bytes = Vec::with_capacity(n * channels * 4);
                     let mut put = |v: f32| bytes.extend_from_slice(&v.clamp(-1.0, 1.0).to_le_bytes());
                     for i in 0..n {
-                        put(game[i][0] + mic[i][0]);
-                        put(game[i][1] + mic[i][1]);
-                        if separate {
+                        put(game[i][0] + voice[i][0] + mic[i][0]);
+                        put(game[i][1] + voice[i][1] + mic[i][1]);
+                        if channels >= 6 {
                             put(game[i][0]);
                             put(game[i][1]);
                             put(mic[i][0]);
                             put(mic[i][1]);
+                        }
+                        if channels == 8 {
+                            put(voice[i][0]);
+                            put(voice[i][1]);
                         }
                     }
                     if tx.send((Instant::now(), bytes)).is_err() {
                         break;
                     }
                     produced += n as u64;
+                }
+                for s in &sources {
+                    if let Some(t) = &s._test {
+                        t.store(false, Ordering::Relaxed);
+                    }
                 }
             })
             .expect("spawn audio thread");
@@ -268,5 +436,46 @@ impl AudioMixer {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rms(v: &[[f32; 2]]) -> f32 {
+        (v.iter().map(|f| f[0] * f[0]).sum::<f32>() / v.len().max(1) as f32).sqrt()
+    }
+
+    /// Steady background noise (fan, hum, room: falls off towards high frequencies, like the
+    /// noise here) is taken out almost completely.
+    #[test]
+    fn denoiser_removes_noise() {
+        let mut seed = 12345u32;
+        let mut acc = 0f32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            acc = acc * 0.98 + ((seed >> 9) as f32 / (1u32 << 23) as f32 - 0.5) * 0.05;
+            acc * 0.2
+        };
+        let input: Vec<[f32; 2]> = (0..RATE as usize * 2).map(|_| { let v = noise(); [v, v] }).collect();
+        for (strong, max) in [(false, 0.05), (true, 0.05)] {
+            let mut d = Denoiser::new(strong);
+            let mut out = Vec::new();
+            d.process(&input, &mut out);
+            assert!(out.len() >= input.len() - 960, "{} of {}", out.len(), input.len());
+            let (a, b) = (rms(&input[RATE as usize..]), rms(&out[RATE as usize..]));
+            assert!(b < a * max, "strong {strong}: noise {a} -> {b}");
+        }
+    }
+
+    #[test]
+    fn channel_layouts() {
+        let mut c = Config { game_audio: true, mic: true, separate_tracks: true, audio_source: "system".into(), ..Config::default() };
+        assert_eq!(channels(&c), 6);
+        c.audio_source = "apps".into();
+        assert_eq!(channels(&c), if crate::proc_audio::supported() { 8 } else { 6 });
+        c.separate_tracks = false;
+        assert_eq!(channels(&c), 2);
     }
 }

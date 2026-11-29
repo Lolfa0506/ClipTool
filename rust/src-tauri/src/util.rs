@@ -175,6 +175,20 @@ unsafe fn global_block(bytes: usize, write: impl FnOnce(*mut u8)) -> Result<HAND
     Ok(HANDLE(mem.0))
 }
 
+/// Text on the clipboard (a share link).
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    const CF_UNICODETEXT: u32 = 13;
+    let w = wide(text);
+    unsafe {
+        let block = global_block(w.len() * 2, |ptr| std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, ptr, w.len() * 2))?;
+        OpenClipboard(HWND::default()).map_err(|e| e.to_string())?;
+        let _ = EmptyClipboard();
+        let res = SetClipboardData(CF_UNICODETEXT, block);
+        let _ = CloseClipboard();
+        res.map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
 fn set_clipboard(path: &Path, with_text: bool) -> Result<(), String> {
     const CF_UNICODETEXT: u32 = 13;
     const CF_HDROP: u32 = 15;

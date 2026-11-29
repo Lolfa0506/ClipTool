@@ -15,6 +15,10 @@ pub fn app_dir() -> PathBuf {
 pub fn local_dir() -> PathBuf {
     env_dir("LOCALAPPDATA").join(APP_NAME)
 }
+/// Stickers and sound effects for the editor ("stickers" and "sfx" folders).
+pub fn assets_dir() -> PathBuf {
+    local_dir().join("assets")
+}
 pub fn buffer_dir() -> PathBuf {
     local_dir().join("buffer")
 }
@@ -119,6 +123,37 @@ pub struct Config {
     pub montage_music_volume: f32,
     /// Game sound while the music plays, 0..1.
     pub montage_game_volume: f32,
+    // buffer, performance, sound sources
+    /// Where the replay buffer lives: "auto" (in memory if it fits), "ram" or "disk".
+    pub buffer_mode: String,
+    /// Encoder speed: "performance", "balanced" or "quality".
+    pub perf_profile: String,
+    /// HDR screens: record converted to normal (SDR) video.
+    pub hdr_tonemap: bool,
+    /// "apps": only the game and voice chat apps (music, browser stay out); "system": everything you hear.
+    pub audio_source: String,
+    /// Microphone noise suppression: "off", "normal" or "strong".
+    pub mic_denoise: String,
+    // sessions, live stream, voice command, instant replay, share links
+    pub hotkey_session: String,
+    /// Record the whole session while a game runs.
+    pub session_auto: bool,
+    /// "twitch", "youtube" or "custom".
+    pub stream_service: String,
+    /// RTMP server for "custom".
+    pub stream_server: String,
+    pub stream_key: String,
+    pub stream_bitrate_kbps: u32,
+    pub stream_height: u32,
+    pub stream_fps: u32,
+    pub hotkey_stream: String,
+    /// Say "Clip das" / "clip that" to save a clip.
+    pub voice_command: bool,
+    /// Show the last seconds in a small window over the game.
+    pub hotkey_replay: String,
+    pub replay_seconds: u32,
+    /// Upload for share links: "litterbox" (deleted after 72 h) or "catbox" (stays).
+    pub share_host: String,
 }
 
 impl Default for Config {
@@ -175,6 +210,24 @@ impl Default for Config {
             montage_music: String::new(),
             montage_music_volume: 0.5,
             montage_game_volume: 0.8,
+            buffer_mode: "auto".into(),
+            perf_profile: "balanced".into(),
+            hdr_tonemap: true,
+            audio_source: "apps".into(),
+            mic_denoise: "normal".into(),
+            hotkey_session: String::new(),
+            session_auto: false,
+            stream_service: "twitch".into(),
+            stream_server: String::new(),
+            stream_key: String::new(),
+            stream_bitrate_kbps: 6000,
+            stream_height: 1080,
+            stream_fps: 60,
+            hotkey_stream: String::new(),
+            voice_command: false,
+            hotkey_replay: "alt+f12".into(),
+            replay_seconds: 10,
+            share_host: "litterbox".into(),
         }
     }
 }
@@ -194,7 +247,10 @@ mod tests {
         assert_eq!(c.hotkey_marker, "");
         let mut c = Config::default();
         c.fix_hotkeys();
-        assert_eq!(c.hotkey_marker, "alt+f5");
+        assert_eq!((c.hotkey_marker.as_str(), c.hotkey_replay.as_str()), ("alt+f5", "alt+f12"));
+        let mut c = Config { hotkey: "alt+f12".into(), hotkey_session: "ALT+F5".into(), ..Config::default() };
+        c.fix_hotkeys();
+        assert_eq!((c.hotkey_marker.as_str(), c.hotkey_replay.as_str(), c.hotkey_session.as_str()), ("alt+f5", "", ""));
     }
 }
 
@@ -218,12 +274,21 @@ impl Config {
             .unwrap_or_default()
     }
 
-    /// The marker hotkey came later with a default (Alt+F5): if the user already uses that
-    /// combination for something else, the marker gets none.
+    /// Hotkeys that came later with defaults (marker Alt+F5, replay Alt+F12): if the user already
+    /// uses that combination for something else, the newer action gets none.
     pub fn fix_hotkeys(&mut self) {
-        let m = self.hotkey_marker.trim().to_lowercase();
-        if !m.is_empty() && [&self.hotkey, &self.hotkey_long, &self.hotkey_screenshot].iter().any(|k| k.trim().to_lowercase() == m) {
-            self.hotkey_marker.clear();
+        let norm = |k: &str| k.trim().to_lowercase();
+        let mut taken: Vec<String> = [&self.hotkey, &self.hotkey_long, &self.hotkey_screenshot].iter().map(|k| norm(k)).collect();
+        for k in [&mut self.hotkey_marker, &mut self.hotkey_replay, &mut self.hotkey_session, &mut self.hotkey_stream] {
+            let n = norm(k);
+            if n.is_empty() {
+                continue;
+            }
+            if taken.contains(&n) {
+                k.clear();
+            } else {
+                taken.push(n);
+            }
         }
     }
 
@@ -255,5 +320,10 @@ impl Config {
             || self.ffmpeg_path != other.ffmpeg_path
             || self.separate_tracks != other.separate_tracks
             || self.capture_window != other.capture_window
+            || self.buffer_mode != other.buffer_mode
+            || self.perf_profile != other.perf_profile
+            || self.hdr_tonemap != other.hdr_tonemap
+            || self.audio_source != other.audio_source
+            || self.mic_denoise != other.mic_denoise
     }
 }

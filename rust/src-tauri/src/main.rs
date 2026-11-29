@@ -3,6 +3,7 @@
 
 mod audio;
 mod bestof;
+mod buffer;
 mod config;
 mod display;
 mod edits;
@@ -16,13 +17,17 @@ mod library;
 mod media;
 mod overlay;
 mod phone;
+mod proc_audio;
 mod recorder;
+mod replay;
 mod share;
 mod stats;
 mod subtitles;
 mod updater;
+mod upload;
 mod util;
 mod valorant;
+mod voice;
 mod watermark;
 
 use std::path::{Path, PathBuf};
@@ -65,6 +70,13 @@ struct AppState {
     cs2_status: Mutex<String>,
     /// A best-of montage is being made.
     bestof_busy: AtomicBool,
+    /// Voice command recognizer and its language, while the setting is on.
+    voice: Mutex<Option<(voice::VoiceCommands, &'static str)>>,
+    /// "off", "on" or what went wrong.
+    voice_status: Mutex<String>,
+    voice_lock: Mutex<()>,
+    /// The running session was started by game detection (it ends with the game).
+    session_auto: AtomicBool,
 }
 
 #[derive(Serialize, Clone)]
@@ -99,6 +111,21 @@ struct AppInfo {
     watermark_file: Option<String>,
     /// Installed from the Microsoft Store: Windows updates it, autostart is a Windows setting.
     packaged: bool,
+    /// The replay buffer is in memory, and how big it is.
+    buffer_ram: bool,
+    buffer_mb: u32,
+    /// The recording converts an HDR screen.
+    hdr: bool,
+    /// Running session: seconds and megabytes.
+    session_secs: Option<u64>,
+    session_mb: Option<u32>,
+    streaming: bool,
+    stream_secs: Option<u64>,
+    stream_error: Option<String>,
+    voice: String,
+    hotkey_replay: String,
+    hotkey_session: String,
+    hotkey_stream: String,
 }
 
 #[derive(Serialize)]
@@ -219,7 +246,13 @@ fn game_watch(app: AppHandle) {
                 if prev.as_ref().map(|p| p.pid) != Some(g.pid) {
                     log::info!("game detected: {} (pid {})", g.name, g.pid);
                     *st.recorder.game_name.lock().unwrap() = Some(g.name.clone());
+                    *st.recorder.game_pid.lock().unwrap() = Some(g.pid);
                     let _ = app.emit("game", g.name.clone());
+                    let suppressed = *st.suppress_pid.lock().unwrap() == Some(g.pid);
+                    let will_run = st.recorder.running() || (cfg.auto_game && !suppressed);
+                    if cfg.session_auto && will_run && st.recorder.session_info().is_none() {
+                        begin_session(app.clone(), true);
+                    }
                 }
                 *st.game.lock().unwrap() = Some(g.clone());
                 *st.recorder.window_override.lock().unwrap() = Some(g.hwnd);
@@ -247,8 +280,7 @@ fn game_watch(app: AppHandle) {
                     set_status(&app, "starting", t("status_restarting"));
                     let rec = st.recorder.clone();
                     std::thread::spawn(move || {
-                        rec.stop();
-                        rec.start();
+                        rec.restart();
                     });
                 }
             }
@@ -259,9 +291,14 @@ fn game_watch(app: AppHandle) {
                 log::info!("game closed: {}", prev.name);
                 *st.game.lock().unwrap() = None;
                 *st.recorder.game_name.lock().unwrap() = None;
+                *st.recorder.game_pid.lock().unwrap() = None;
                 *st.recorder.monitor_override.lock().unwrap() = None;
                 *st.recorder.window_override.lock().unwrap() = None;
                 *st.suppress_pid.lock().unwrap() = None;
+                if st.session_auto.swap(false, Ordering::SeqCst) && st.recorder.session_info().is_some() {
+                    st.recorder.stop_session();
+                    let _ = app.emit("session", false);
+                }
                 if st.auto_started.swap(false, Ordering::SeqCst) && st.recorder.running() {
                     notify(&app, "ClipTool", &tf("game_ended", &[("game", &prev.name)]));
                     let rec = st.recorder.clone();
@@ -395,18 +432,22 @@ fn install_update(app: AppHandle) {
     update_flow(app);
 }
 
-/// Register all hotkeys: clip, long clip, screenshot.
+/// Register all hotkeys: clip, long clip, screenshot, marker, replay, session, stream.
 fn register_hotkey(app: &AppHandle) {
     let st = state(app);
     st.hotkeys.lock().unwrap().clear(); // unregister the old ones first
     let cfg = st.cfg.lock().unwrap().clone();
     let (a, b, c, d) = (app.clone(), app.clone(), app.clone(), app.clone());
+    let (e, f, g) = (app.clone(), app.clone(), app.clone());
     let long = cfg.clip_seconds_long;
     let list: Vec<(String, Box<dyn Fn() + Send + Sync>)> = vec![
         (cfg.hotkey.clone(), Box::new(move || save_clip_flow(a.clone(), None, None))),
         (cfg.hotkey_long.clone(), Box::new(move || save_clip_flow(b.clone(), Some(long), None))),
         (cfg.hotkey_screenshot.clone(), Box::new(move || screenshot_flow(c.clone()))),
         (cfg.hotkey_marker.clone(), Box::new(move || marker_flow(d.clone()))),
+        (cfg.hotkey_replay.clone(), Box::new(move || replay_flow(e.clone()))),
+        (cfg.hotkey_session.clone(), Box::new(move || session_toggle_flow(&f))),
+        (cfg.hotkey_stream.clone(), Box::new(move || stream_toggle_flow(&g))),
     ];
     let mut errors = Vec::new();
     for (combo, callback) in list {
@@ -477,6 +518,438 @@ fn marker_flow(app: AppHandle) {
             Err(e) => notify(&app, t("marker_title"), &e),
         }
     });
+}
+
+/// Instant replay hotkey: the last seconds play in a small box over the game; pressed again,
+/// the box goes away.
+fn replay_flow(app: AppHandle) {
+    if replay::shown() {
+        replay::hide(&app);
+        return;
+    }
+    std::thread::spawn(move || {
+        let st = state(&app);
+        let cfg = st.cfg.lock().unwrap().clone();
+        if !st.recorder.running() {
+            notify(&app, t("no_clip_title"), t("no_clip"));
+            return;
+        }
+        let secs = cfg.replay_seconds.clamp(5, 30);
+        match st.recorder.save_temp(secs) {
+            Ok(p) => {
+                let dur = st.recorder.ensure_ffmpeg().ok().and_then(|f| media::probe_duration(&f, &p)).unwrap_or(secs as f64);
+                let game = st.recorder.game_name.lock().unwrap().clone();
+                let title = match game {
+                    Some(g) => format!("{} · {g}", t("replay_title")),
+                    None => t("replay_title").to_string(),
+                };
+                replay::show(&app, &p, dur, &title, game_window(&app));
+            }
+            Err(e) => notify(&app, t("replay_title"), &e),
+        }
+    });
+}
+
+/// Session button / hotkey: start recording the whole session (the buffer starts first if it
+/// is off) or stop it (the file is finished in the background, see RecEvent::SessionSaved).
+fn session_toggle_flow(app: &AppHandle) {
+    let st = state(app);
+    if st.recorder.session_info().is_some() {
+        st.session_auto.store(false, Ordering::SeqCst);
+        st.recorder.stop_session();
+        let _ = app.emit("session", false);
+        notify(app, t("session_title"), t("session_stopping"));
+        return;
+    }
+    begin_session(app.clone(), false);
+}
+
+/// Start the session once the recording runs (starting it if needed). `auto`: started by game
+/// detection, so it ends with the game.
+fn begin_session(app: AppHandle, auto: bool) {
+    std::thread::spawn(move || {
+        let st = state(&app);
+        if !st.recorder.running() {
+            // Game detection starts the recording itself (if the settings say so).
+            if !auto && st.status.lock().unwrap().0 != "starting" {
+                start_recording(&app);
+            }
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !st.recorder.running() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+        if st.recorder.session_info().is_some() {
+            return;
+        }
+        match st.recorder.start_session() {
+            Ok(()) => {
+                st.session_auto.store(auto, Ordering::SeqCst);
+                if st.cfg.lock().unwrap().overlay {
+                    overlay::show(&app, t("session_started"), game_window(&app));
+                }
+                notify(&app, t("session_title"), t("session_started"));
+                let _ = app.emit("session", true);
+            }
+            Err(e) => notify(&app, t("session_title"), &e),
+        }
+    });
+}
+
+/// RTMP address of the stream settings.
+fn stream_target(cfg: &Config) -> Result<recorder::StreamTarget, String> {
+    let key = cfg.stream_key.trim();
+    let server = match cfg.stream_service.as_str() {
+        "youtube" => "rtmp://a.rtmp.youtube.com/live2".to_string(),
+        "custom" => cfg.stream_server.trim().trim_end_matches('/').to_string(),
+        _ => "rtmp://live.twitch.tv/app".to_string(),
+    };
+    // No characters that mean something to ffmpeg's tee output ("|", "[", "]") or to the shell.
+    let clean = |s: &str| s.chars().all(|c| c.is_ascii_graphic() && !"|[]\"'\\<>".contains(c));
+    let server_ok = (server.starts_with("rtmp://") || server.starts_with("rtmps://")) && server.len() > 9 && clean(&server);
+    if !server_ok {
+        return Err(t("stream_bad_server").into());
+    }
+    if key.is_empty() && cfg.stream_service != "custom" {
+        return Err(t("stream_no_key").into());
+    }
+    if !clean(key) {
+        return Err(t("stream_bad_key").into());
+    }
+    let url = if key.is_empty() { server } else { format!("{server}/{key}") };
+    let height = [480, 720, 900, 1080, 1440].into_iter().find(|h| *h == cfg.stream_height).unwrap_or(1080);
+    let fps = if cfg.stream_fps <= 30 { 30 } else { 60 };
+    Ok(recorder::StreamTarget { url, bitrate_k: cfg.stream_bitrate_kbps.clamp(1000, 20000), height, fps })
+}
+
+/// Go live / end the stream. The recording (re)starts for it; clips keep working while live.
+fn stream_toggle_flow(app: &AppHandle) {
+    let st = state(app);
+    let starting = st.status.lock().unwrap().0 == "starting";
+    if st.recorder.streaming() {
+        let rec = st.recorder.clone();
+        if rec.running() {
+            set_status(app, "starting", t("status_restarting"));
+        }
+        std::thread::spawn(move || rec.set_stream(None));
+        let _ = app.emit("stream", false);
+        notify(app, t("stream_title"), t("stream_ended"));
+        return;
+    }
+    let cfg = st.cfg.lock().unwrap().clone();
+    let target = match stream_target(&cfg) {
+        Ok(t) => t,
+        Err(e) => {
+            notify(app, t("stream_title"), &e);
+            let _ = app.emit("stream-error", e);
+            return;
+        }
+    };
+    let rec = st.recorder.clone();
+    let running = rec.running();
+    set_status(app, "starting", t("status_restarting"));
+    std::thread::spawn(move || {
+        rec.set_stream(Some(target)); // restarts a running recording with the stream
+        if !running {
+            if starting {
+                // A start is under way and may have missed the stream: restart once it runs.
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !rec.running() && std::time::Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                if rec.running() && rec.stream_seconds().is_none() {
+                    rec.restart();
+                }
+            } else {
+                rec.start();
+            }
+        }
+    });
+    let _ = app.emit("stream", true);
+    notify(app, t("stream_title"), t("stream_live"));
+}
+
+/// Session results and stream errors from the recorder.
+fn recorder_event(app: &AppHandle, e: recorder::RecEvent) {
+    match e {
+        recorder::RecEvent::SessionSaved(p) => {
+            let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            notify(app, t("session_title"), &tf("session_saved", &[("name", &name)]));
+            let _ = app.emit("clip-saved", ClipSaved { path: Some(p.to_string_lossy().into_owned()), error: None });
+        }
+        recorder::RecEvent::SessionFailed(e) => {
+            notify(app, t("session_title"), &tf("session_failed", &[("e", &e)]));
+            let _ = app.emit("session", false);
+        }
+        recorder::RecEvent::StreamFailed(e) => {
+            notify(app, t("stream_title"), &tf("stream_failed", &[("e", &e)]));
+            let _ = app.emit("stream-error", e);
+        }
+    }
+}
+
+/// Listen for "Clip das" / "clip that" while the setting is on. Starting the recognizer takes a
+/// moment, so this runs in the background.
+fn apply_voice(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let st = state(&app);
+        let _guard = st.voice_lock.lock().unwrap(); // one change at a time
+        let on = st.cfg.lock().unwrap().voice_command;
+        let lang = if i18n::current() == "de" { "de-DE" } else { "en-US" };
+        let old = st.voice.lock().unwrap().take();
+        if let Some((v, l)) = old {
+            if on && l == lang {
+                *st.voice.lock().unwrap() = Some((v, l)); // already listening in this language
+                return;
+            }
+            v.stop();
+        }
+        if !on {
+            *st.voice_status.lock().unwrap() = "off".into();
+            return;
+        }
+        let h = app.clone();
+        let heard = Arc::new(move |p: String| {
+            log::info!("voice command heard: {p}");
+            let _ = h.emit("toast", tf("voice_heard", &[("p", &p)]));
+            save_clip_flow(h.clone(), None, None);
+        });
+        match voice::VoiceCommands::start(lang, &voice::default_phrases(lang), heard) {
+            Ok(v) => {
+                *st.voice.lock().unwrap() = Some((v, lang));
+                *st.voice_status.lock().unwrap() = "on".into();
+            }
+            Err(e) => {
+                let msg = if e == voice::MIC_BLOCKED { t("voice_mic_blocked").to_string() } else { tf("voice_failed", &[("e", &e)]) };
+                *st.voice_status.lock().unwrap() = msg.clone();
+                notify(&app, t("voice_title"), &msg);
+            }
+        }
+    });
+}
+
+/// Upload a clip (or the trimmed part) and copy the link. Too big for the host: made smaller
+/// first, like for Discord. Progress goes to the page as "share-progress" (0..100).
+#[tauri::command]
+async fn share_link(app: AppHandle, path: String, start: f64, end: f64) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = state(&app);
+        let host = st.cfg.lock().unwrap().share_host.clone();
+        let host = if host == "catbox" { "catbox" } else { "litterbox" };
+        let src = PathBuf::from(&path);
+        let ffmpeg = st.recorder.ensure_ffmpeg()?;
+        let dur = media::probe_duration(&ffmpeg, &src).ok_or_else(|| t("file_missing").to_string())?;
+        let (start, end) = (start.max(0.0), end.min(dur));
+        let full = start <= 0.05 && end >= dur - 0.05;
+        let mark = mark_for(&app, &src);
+        let dir = std::env::temp_dir().join("ClipTool-Share");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut file = src.clone();
+        if !full || mark.is_some() {
+            let _ = app.emit("share-progress", -1); // preparing
+            let cut = dir.join(src.file_name().unwrap_or_default());
+            media::export_trim(&ffmpeg, &src, &cut, start, end, &quality_args(&app)?, mark.as_ref())?;
+            file = cut;
+        }
+        let limit = upload::limit(host);
+        if file.metadata().map(|m| m.len() > limit).unwrap_or(false) {
+            let _ = app.emit("share-progress", -1);
+            let (fam, _) = st.recorder.pick_encoder()?;
+            let small = dir.join(format!("small-{}", src.file_name().unwrap_or_default().to_string_lossy()));
+            exports::discord(&ffmpeg, &fam, &file, &small, limit, None)?;
+            file = small;
+        }
+        let mut last = -1i64;
+        let res = upload::upload(&file, host, |done, total| {
+            let pct = (done * 100 / total.max(1)) as i64;
+            if pct != last {
+                last = pct;
+                let _ = app.emit("share-progress", pct);
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        let link = res.map_err(|e| tf("share_failed", &[("e", &e)]))?;
+        let _ = util::copy_text_to_clipboard(&link);
+        log::info!("share link for {}", src.display());
+        Ok(link)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn session_toggle(app: AppHandle) {
+    session_toggle_flow(&app);
+}
+
+#[tauri::command]
+fn stream_toggle(app: AppHandle) {
+    stream_toggle_flow(&app);
+}
+
+#[tauri::command]
+fn replay_now(app: AppHandle) {
+    replay_flow(app);
+}
+
+#[derive(Serialize)]
+struct Asset {
+    name: String,
+    path: String,
+}
+
+fn list_assets(dir: &Path, exts: &[&str]) -> Vec<Asset> {
+    let mut v: Vec<(std::time::SystemTime, Asset)> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let ext = Path::new(&name).extension()?.to_string_lossy().to_lowercase();
+                    if name.starts_with('.') || name.starts_with("builtin-") || !exts.contains(&ext.as_str()) {
+                        return None;
+                    }
+                    let mtime = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                    Some((mtime, Asset { name, path: e.path().to_string_lossy().into_owned() }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.into_iter().map(|(_, a)| a).collect()
+}
+
+/// Own stickers (pictures and emojis used before), newest first.
+#[tauri::command]
+fn list_stickers() -> Vec<Asset> {
+    list_assets(&config::assets_dir().join("stickers"), &["png"])
+}
+
+/// Own sound effects, newest first.
+#[tauri::command]
+fn list_sounds() -> Vec<Asset> {
+    list_assets(&config::assets_dir().join("sfx"), &["wav"])
+}
+
+/// A sticker picture (an emoji drawn by the page, or a picture of the user): stored as PNG of at
+/// most 512 px. Returns its file name.
+#[tauri::command]
+async fn store_sticker(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let (data, name) = upload(&request, 20_000_000)?;
+    let path = Path::new(&name);
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !["png", "jpg", "jpeg", "webp", "bmp", "gif"].contains(&ext.as_str()) {
+        return Err(t("image_invalid").into());
+    }
+    let stem: String = path.file_stem().unwrap_or_default().to_string_lossy().chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).take(40).collect();
+    let stem = if stem.is_empty() { "sticker".to_string() } else { stem };
+    let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = config::assets_dir().join("stickers");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let dst = dir.join(format!("{stem}.png"));
+        if stem.starts_with("emoji-") && dst.is_file() {
+            return Ok(format!("{stem}.png")); // the same emoji is drawn the same way
+        }
+        let tmp = dir.join(format!(".upload.{ext}"));
+        std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
+        let new = dir.join(".new.png");
+        let ok = util::hidden_command(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&tmp)
+            .args(["-frames:v", "1", "-vf", "scale='min(512,iw)':'min(512,ih)':force_original_aspect_ratio=decrease:flags=lanczos",
+                   "-pix_fmt", "rgba"])
+            .arg(&new)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let _ = std::fs::remove_file(&tmp);
+        if !ok || !new.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+            let _ = std::fs::remove_file(&new);
+            return Err(t("image_invalid").to_string());
+        }
+        let mut out = dst;
+        let mut i = 2;
+        while out.exists() {
+            out = dir.join(format!("{stem}-{i}.png"));
+            i += 1;
+        }
+        std::fs::rename(&new, &out).map_err(|e| e.to_string())?;
+        Ok(out.file_name().unwrap_or_default().to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// An own sound effect: converted to WAV, at most 10 s. Returns "file:<name>".
+#[tauri::command]
+async fn store_sound(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let (data, name) = upload(&request, 50_000_000)?;
+    let path = Path::new(&name);
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !["mp3", "m4a", "aac", "wav", "ogg", "opus", "flac"].contains(&ext.as_str()) {
+        return Err(t("music_invalid").into());
+    }
+    let stem: String = path.file_stem().unwrap_or_default().to_string_lossy().chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).take(40).collect();
+    let stem = if stem.is_empty() || stem.starts_with("builtin") { "sound".to_string() } else { stem };
+    let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = config::assets_dir().join("sfx");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let tmp = dir.join(format!(".upload.{ext}"));
+        std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
+        let mut out = dir.join(format!("{stem}.wav"));
+        let mut i = 2;
+        while out.exists() {
+            out = dir.join(format!("{stem}-{i}.wav"));
+            i += 1;
+        }
+        let ok = util::hidden_command(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&tmp)
+            .args(["-vn", "-t", "10", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le"])
+            .arg(&out)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let _ = std::fs::remove_file(&tmp);
+        let long_enough = media::probe_duration(&ffmpeg, &out).map(|d| d >= 0.05).unwrap_or(false);
+        if !ok || !long_enough {
+            let _ = std::fs::remove_file(&out);
+            return Err(t("music_invalid").to_string());
+        }
+        Ok(format!("file:{}", out.file_name().unwrap_or_default().to_string_lossy()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// File of a sound effect, to hear it in the editor.
+#[tauri::command]
+async fn sound_file(app: AppHandle, sound: String) -> Result<String, String> {
+    let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let ok = edits::SOUNDS.contains(&sound.as_str()) || sound.starts_with("file:");
+        if !ok {
+            return Err(t("file_missing").to_string());
+        }
+        edits::sound_file(&ffmpeg, &config::assets_dir(), &sound).map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Remove an own sticker or sound ("stickers" / "sfx").
+#[tauri::command]
+fn delete_asset(kind: String, name: String) -> Result<(), String> {
+    let folder = if kind == "sfx" { "sfx" } else { "stickers" };
+    if util::safe_filename(&name) != name || name.starts_with('.') || name.starts_with("builtin-") {
+        return Err(t("file_missing").into());
+    }
+    std::fs::remove_file(config::assets_dir().join(folder).join(name)).map_err(|e| e.to_string())
 }
 
 /// Watermark for an export of `src`, if the settings ask for one and `src` does not carry it
@@ -647,7 +1120,7 @@ fn montage_opts<'a>(cfg: &'a Config, mark: Option<&'a watermark::Mark>, marked: 
     }
 }
 
-/// Slow motion, zoom and texts (and own levels for game and microphone), saved as a new clip
+/// Speed, backwards, zoom, texts, stickers and sounds (and own levels for the audio tracks), saved as a new clip
 /// next to the original.
 #[tauri::command]
 async fn render_edit(app: AppHandle, path: String, effects: Vec<edits::Effect>, mix: Option<edits::AudioMix>) -> Result<String, String> {
@@ -656,7 +1129,7 @@ async fn render_edit(app: AppHandle, path: String, effects: Vec<edits::Effect>, 
         let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
         let dst = exports::sibling(&src, t("edit_suffix"), "mp4");
         let mark = mark_for(&app, &src);
-        edits::render(&ffmpeg, &quality_args(&app)?, &src, &dst, &effects, mix, mark.as_ref())?;
+        edits::render(&ffmpeg, &quality_args(&app)?, &src, &dst, &effects, mix, mark.as_ref(), &config::assets_dir())?;
         note_mark(&app, &src, &dst, mark.is_some());
         log::info!("edit with {} effects: {}", effects.len(), dst.display());
         Ok(dst.to_string_lossy().into_owned())
@@ -1211,6 +1684,9 @@ fn get_info(app: AppHandle) -> AppInfo {
     let game = st.game.lock().unwrap().as_ref().map(|g| g.name.clone());
     let update = st.update.lock().unwrap().clone();
     let cs2 = st.cs2_status.lock().unwrap().clone();
+    let session = st.recorder.session_info();
+    let stream_error = st.recorder.stream_error.lock().unwrap().clone();
+    let voice = st.voice_status.lock().unwrap().clone();
     AppInfo {
         state: s,
         message: m,
@@ -1234,6 +1710,18 @@ fn get_info(app: AppHandle) -> AppInfo {
         hotkey_marker: cfg.hotkey_marker,
         watermark_file: Some(watermark::image_file()).filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()),
         packaged: util::is_packaged(),
+        buffer_ram: st.recorder.running() && st.recorder.in_ram(),
+        buffer_mb: (st.recorder.buffer_bytes() / 1_000_000) as u32,
+        hdr: st.recorder.running() && st.recorder.hdr_active.load(Ordering::SeqCst),
+        session_secs: session.map(|s| s.0),
+        session_mb: session.map(|s| (s.1 / 1_000_000) as u32),
+        streaming: st.recorder.streaming(),
+        stream_secs: st.recorder.stream_seconds(),
+        stream_error,
+        voice,
+        hotkey_replay: cfg.hotkey_replay,
+        hotkey_session: cfg.hotkey_session,
+        hotkey_stream: cfg.hotkey_stream,
     }
 }
 
@@ -1263,12 +1751,16 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     let old = st.cfg.lock().unwrap().clone();
     let mut new = cfg;
     new.fix_buffer();
-    let keys: Vec<&String> = [&new.hotkey, &new.hotkey_long, &new.hotkey_screenshot, &new.hotkey_marker].into_iter()
+    new.replay_seconds = new.replay_seconds.clamp(5, 30);
+    new.stream_bitrate_kbps = new.stream_bitrate_kbps.clamp(1000, 20000);
+    let keys: Vec<&String> = [&new.hotkey, &new.hotkey_long, &new.hotkey_screenshot, &new.hotkey_marker, &new.hotkey_replay,
+                              &new.hotkey_session, &new.hotkey_stream].into_iter()
         .filter(|k| !k.trim().is_empty()).collect();
     for k in &keys {
         hotkey::parse(k)?;
     }
-    if (1..keys.len()).any(|i| keys[..i].contains(&keys[i])) {
+    let norm: Vec<String> = keys.iter().map(|k| k.trim().to_lowercase()).collect();
+    if (1..norm.len()).any(|i| norm[..i].contains(&norm[i])) {
         return Err(t("hotkey_duplicate").into());
     }
     new.save().map_err(|e| e.to_string())?;
@@ -1289,20 +1781,35 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
         *st.cs2_status.lock().unwrap() = events::install_cs2();
     }
     if new.hotkey != old.hotkey || new.hotkey_long != old.hotkey_long || new.hotkey_screenshot != old.hotkey_screenshot
-        || new.hotkey_marker != old.hotkey_marker
+        || new.hotkey_marker != old.hotkey_marker || new.hotkey_replay != old.hotkey_replay
+        || new.hotkey_session != old.hotkey_session || new.hotkey_stream != old.hotkey_stream
         || new.clip_seconds_long != old.clip_seconds_long || st.hotkey_error.lock().unwrap().is_some() {
         register_hotkey(&app);
     }
     if new.output_dir != old.output_dir {
         allow_asset_dir(&app, Path::new(&new.output_dir));
     }
+    if new.voice_command != old.voice_command || (new.voice_command && new.language != old.language) {
+        apply_voice(&app);
+    }
     let starting = st.status.lock().unwrap().0 == "starting";
+    // Stream settings changed while live: go on with the new ones (restarts the recording).
+    let stream_changed = new.stream_service != old.stream_service || new.stream_server != old.stream_server
+        || new.stream_key != old.stream_key || new.stream_bitrate_kbps != old.stream_bitrate_kbps
+        || new.stream_height != old.stream_height || new.stream_fps != old.stream_fps;
+    if stream_changed && st.recorder.streaming() {
+        if let Ok(target) = stream_target(&new) {
+            set_status(&app, "starting", t("status_restarting"));
+            let rec = st.recorder.clone();
+            std::thread::spawn(move || rec.set_stream(Some(target)));
+            return Ok(());
+        }
+    }
     if old.needs_restart(&new) && (st.recorder.running() || starting) {
         set_status(&app, "starting", t("status_restarting"));
         let rec = st.recorder.clone();
         std::thread::spawn(move || {
-            rec.stop();
-            rec.start();
+            rec.restart();
         });
     }
     Ok(())
@@ -1402,6 +1909,8 @@ fn clip_action(app: AppHandle, action: String, path: String) -> Result<(), Strin
             util::shell_open(&d);
         }
         "logs" => util::shell_open(&util::real_path(&config::app_dir())),
+        // A share link in the browser (only web links).
+        "url" if path.starts_with("https://") && !path.contains(char::is_whitespace) => util::open_url(&path),
         other => return Err(format!("unbekannte Aktion {other}")),
     }
     Ok(())
@@ -1472,9 +1981,18 @@ fn quit_app(app: AppHandle) {
 
 fn quit(app: &AppHandle) {
     phone::stop();
+    replay::hide(app);
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
     let st = state(app);
     st.hotkeys.lock().unwrap().clear();
+    if let Some((v, _)) = st.voice.lock().unwrap().take() {
+        v.stop();
+    }
     st.recorder.stop();
+    // A session file being finished would be cut off.
+    recorder::wait_finishing(std::time::Duration::from_secs(120));
     app.exit(0);
 }
 
@@ -1558,7 +2076,19 @@ fn main() {
                 cs2_status: Mutex::new(String::new()),
                 bestof_busy: AtomicBool::new(false),
                 tray_hint_shown: AtomicBool::new(false),
+                voice: Mutex::new(None),
+                voice_status: Mutex::new("off".into()),
+                voice_lock: Mutex::new(()),
+                session_auto: AtomicBool::new(false),
             });
+            let he = handle.clone();
+            state(&handle).recorder.set_events(Arc::new(move |e| recorder_event(&he, e)));
+            // Folders the pages may show files from, before the first page loads.
+            let out_dir = cfg.lock().unwrap().output_dir.clone();
+            allow_asset_dir(&handle, Path::new(&out_dir));
+            allow_asset_dir(&handle, &config::thumb_dir());
+            allow_asset_dir(&handle, &config::local_dir());
+            allow_asset_dir(&handle, &std::env::temp_dir().join("ClipTool-Replay"));
             // Main window from tauri.conf.json. CLIPTOOL_DEVTOOLS_PORT opens a local
             // DevTools port for automated UI tests; it is off unless that variable is set.
             let mut win = app.config().app.windows.iter().find(|w| w.label == "main").cloned()
@@ -1573,8 +2103,11 @@ fn main() {
             tauri::WebviewWindowBuilder::from_config(&handle, &win)?.build()?;
             let browser_args = win.additional_browser_args.clone();
             build_tray(&handle)?;
-            if let Err(e) = overlay::create(&handle, browser_args) {
+            if let Err(e) = overlay::create(&handle, browser_args.clone()) {
                 log::warn!("overlay: {e}");
+            }
+            if let Err(e) = replay::create(&handle, browser_args) {
+                log::warn!("replay window: {e}");
             }
             register_hotkey(&handle);
             if cfg.lock().unwrap().auto_clips {
@@ -1620,9 +2153,9 @@ fn main() {
             }
             let c = cfg.lock().unwrap().clone();
             cleanup_music(&c.montage_music);
-            allow_asset_dir(&handle, Path::new(&c.output_dir));
-            allow_asset_dir(&handle, &config::thumb_dir());
-            allow_asset_dir(&handle, &config::local_dir());
+            if c.voice_command {
+                apply_voice(&handle);
+            }
             if c.start_buffer_on_launch {
                 start_recording(&handle);
             }
@@ -1650,8 +2183,39 @@ fn main() {
             preview_monitor, quit_app, list_monitors, check_update, install_update, export_clip, make_montage,
             share_discord, set_favorite, set_tags, cleanup_now, take_screenshot, render_edit, make_bestof,
             phone_share, phone_stop, upload_prepare, add_marker, find_highlights, get_stats, audio_tracks,
-            subtitle_model_ready, download_subtitle_model, auto_subtitles, store_music, store_watermark, save_montage_options
+            subtitle_model_ready, download_subtitle_model, auto_subtitles, store_music, store_watermark, save_montage_options,
+            share_link, session_toggle, stream_toggle, replay_now, list_stickers, list_sounds, store_sticker, store_sound,
+            sound_file, delete_asset
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClipTool");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_addresses() {
+        i18n::set("de");
+        let cfg = |service: &str, server: &str, key: &str| Config {
+            stream_service: service.into(), stream_server: server.into(), stream_key: key.into(), ..Config::default()
+        };
+        let t1 = stream_target(&cfg("twitch", "", " live_1_abc ")).unwrap();
+        assert_eq!(t1.url, "rtmp://live.twitch.tv/app/live_1_abc");
+        assert_eq!((t1.height, t1.fps, t1.bitrate_k), (1080, 60, 6000));
+        assert_eq!(stream_target(&cfg("youtube", "", "abcd-efgh")).unwrap().url, "rtmp://a.rtmp.youtube.com/live2/abcd-efgh");
+        assert_eq!(stream_target(&cfg("custom", "rtmps://x.example/live/", "")).unwrap().url, "rtmps://x.example/live");
+        assert_eq!(stream_target(&cfg("twitch", "", "")).unwrap_err(), t("stream_no_key"));
+        assert_eq!(stream_target(&cfg("twitch", "", "a|b")).unwrap_err(), t("stream_bad_key"));
+        assert_eq!(stream_target(&cfg("twitch", "", "a b")).unwrap_err(), t("stream_bad_key"));
+        assert_eq!(stream_target(&cfg("custom", "http://x", "k")).unwrap_err(), t("stream_bad_server"));
+        // Odd values from config.json are brought into range.
+        let mut c = cfg("twitch", "", "k");
+        c.stream_height = 1000;
+        c.stream_fps = 25;
+        c.stream_bitrate_kbps = 50_000;
+        let t2 = stream_target(&c).unwrap();
+        assert_eq!((t2.height, t2.fps, t2.bitrate_k), (1080, 30, 20000));
+    }
 }

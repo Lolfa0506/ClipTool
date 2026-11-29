@@ -565,3 +565,61 @@ video { width: 100%; height: 100%; object-fit: contain; outline: none; transitio
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* ------------------------------------------------------------------ 2.8 */
+/* session, live and replay buttons in the sidebar */
+.quick { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; padding-top: 10px; margin-top: 2px;
+  border-top: 1px solid var(--line); }
+.quick-btn { flex-direction: column; gap: 3px; height: 52px; padding: 6px 4px; border-radius: 10px; background: var(--surface-2);
+  color: var(--text-2); font-size: 11.5px; font-weight: 600; border: 1px solid transparent; }
+.quick-btn i { font-size: 15px; color: var(--text-3); }
+.quick-btn:hover { background: var(--surface-3); color: var(--text); }
+.quick-btn:hover i { color: var(--text); }
+.quick-btn:disabled { opacity: .45; }
+.quick-btn:disabled:hover { background: var(--surface-2); color: var(--text-2); }
+.quick-btn .q-time { display: none; font-variant-numeric: tabular-nums; font-size: 11px; font-weight: 650; }
+.quick-btn.on { color: var(--text); border-color: color-mix(in srgb, var(--rec) 45%, transparent);
+  background: color-mix(in srgb, var(--rec) 13%, var(--surface-2)); }
+.quick-btn.on i { color: var(--rec); animation: q-pulse 1.6s ease-in-out infinite; }
+.quick-btn.on .q-label { display: none; }
+.quick-btn.on .q-time { display: block; }
+#stream-btn.on { border-color: color-mix(in srgb, #9b6bff 55%, transparent); background: color-mix(in srgb, #9b6bff 15%, var(--surface-2)); }
+#stream-btn.on i { color: #a983ff; }
+#stream-btn.on.error { border-color: color-mix(in srgb, var(--gold) 60%, transparent); }
+#stream-btn.on.error i { color: var(--gold); animation: none; }
+@keyframes q-pulse { 50% { opacity: .45; } }
+
+/* editor: more tools, compact when narrow */
+.fx-sep { width: 1px; height: 20px; background: var(--line-strong); margin: 0 4px; }
+.fx-tool.icon { width: 34px; padding: 0; }
+.fx-tool.icon span { display: none; }
+@media (max-width: 1180px) {
+  .fx-tool { width: 34px; padding: 0; }
+  .fx-tool span { display: none; }
+}
+.fx-item.reverse, .fx-item.reverse:hover { background: linear-gradient(180deg, #e05aa8, #c23d8b); }
+.fx-item.sticker, .fx-item.sticker:hover { background: linear-gradient(180deg, #23b3c9, #158fa3); }
+.fx-item.sound, .fx-item.sound:hover { background: linear-gradient(180deg, #9b6bff, #7b4be6); }
+.fx-stickers { position: absolute; pointer-events: none; overflow: hidden; }
+.fx-st { position: absolute; transform: translate(-50%, -50%); pointer-events: none; user-select: none;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, .35)); }
+.fx-st.movable { pointer-events: auto; cursor: grab; outline: 1px dashed rgba(255, 255, 255, .55); outline-offset: 3px; border-radius: 4px; }
+.fx-st.movable:active { cursor: grabbing; }
+.sticker-form { width: 470px; min-width: 0; }
+.st-head { margin: 4px 0 8px; font-size: 11px; font-weight: 650; letter-spacing: .08em; text-transform: uppercase; color: var(--text-3); }
+.emoji-grid { display: grid; grid-template-columns: repeat(10, 1fr); gap: 4px; margin-bottom: 12px; }
+.emoji { height: 40px; padding: 0; font: 24px/1 "Segoe UI Emoji", sans-serif; background: var(--surface-2); border-radius: 9px; }
+.emoji:hover { background: var(--surface-3); transform: scale(1.06); }
+.emoji.img img { max-width: 32px; max-height: 32px; object-fit: contain; }
+.sticker-form .fx-row .spacer { flex: 1; }
+.sticker-form .st-own { gap: 7px; }
+
+/* share link dialog, voice status */
+.share-url { user-select: text; color: var(--text); font-family: "Cascadia Mono", Consolas, monospace; font-size: 12.5px; word-break: break-all;
+  padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
+.share-actions { display: flex; gap: 8px; }
+.share-actions .ghost { gap: 7px; background: var(--surface-2); color: var(--text); }
+.srow .hint.error { color: var(--rec); }
+.srow select.tiny { min-width: 0; width: 112px; }
+.srow select.mid { min-width: 0; width: 180px; }
+.srow input.key { width: 260px; font-family: "Cascadia Mono", Consolas, monospace; }

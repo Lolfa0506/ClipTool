@@ -381,11 +381,12 @@ function modal({ title, body = "", input = null, ok = t("ok"), cancel = t("cance
       b.append(field);
     }
     const okBtn = $("#modal-ok"), cancelBtn = $("#modal-cancel");
-    okBtn.textContent = ok;
+    okBtn.textContent = ok || "";
+    okBtn.classList.toggle("hidden", ok === null); // dialogs that act on a click inside (sticker picker)
     cancelBtn.textContent = cancel || "";
     cancelBtn.classList.toggle("hidden", cancel === null);
     $("#modal").classList.remove("hidden");
-    (field || okBtn).focus();
+    (field || (ok === null ? cancelBtn : okBtn)).focus();
     if (field) field.select();
     const done = (v) => {
       $("#modal").classList.add("hidden");
@@ -439,7 +440,8 @@ function renderStatus() {
   const detail = $("#status-detail");
   detail.classList.toggle("error", i.state === "error");
   if (i.state === "running") {
-    detail.innerHTML = i.game ? `<b>${esc(i.game)}</b> · ${esc(i.message)}` : esc(i.message);
+    const msg = i.message + (i.hdr ? " · HDR" : "");
+    detail.innerHTML = i.game ? `<b>${esc(i.game)}</b> · ${esc(msg)}` : esc(msg);
   } else if (i.state === "stopped") {
     detail.textContent = state.cfg && state.cfg.auto_game ? t("st_hint_auto") : t("st_hint_off", { hk: fmtHotkey(i.hotkey) });
   } else detail.textContent = i.message;
@@ -454,7 +456,9 @@ function renderStatus() {
   $("#hotkey-chip").textContent = `${fmtHotkey(i.hotkey)}`;
   $("#hotkey-chip").title = t("chip_secs", { s: i.clip_seconds });
   $("#empty-hint").textContent = t("empty_hint", { hk: fmtHotkey(i.hotkey), s: i.clip_seconds });
+  $("#buffer").title = i.buffer_ram ? t("buffer_ram_tip", { mb: fmtInt(i.buffer_mb) }) : "";
   renderUpdate();
+  renderQuick();
 }
 
 /** Sidebar box for a newer release: "Update now", then download progress. */
@@ -801,6 +805,7 @@ function clipMenu(x, y, path, items = null) {
     ["phone", "&#xE8EA;", t("phone_send")],
     ...(video ? [["discord", "&#xE724;", t("exp_discord")]] : []),
     ...(video && webhook ? [["send", "&#xE725;", t("exp_send")]] : []),
+    ...(video ? [["share", "&#xE71B;", t("share_menu")]] : []),
     ["reveal", "&#xE838;", t("menu_reveal")],
     ["rename", "&#xE8AC;", t("p_rename")],
     "-",
@@ -836,6 +841,7 @@ async function clipAction(act, path) {
   }
   if (act === "discord" || act === "vertical" || act === "gif") return exportClip(path, act);
   if (act === "send") return shareDiscord(path);
+  if (act === "share") return shareLink(path);
   if (act === "phone") return phoneShare([path]);
   if (act === "rename") {
     const stem = name.replace(/\.(mp4|png)$/i, "");
@@ -935,6 +941,7 @@ $("#export-menu").onclick = (e) => {
     ["gif", "&#xE8B9;", t("exp_gif")],
     ...(webhook ? ["-", ["send", "&#xE725;", t("exp_send")]] : []),
     "-",
+    ["share", "&#xE71B;", t("share_menu")],
     ["up-youtube", "&#xE898;", t("up_youtube")],
     ["up-shorts", "&#xE898;", t("up_shorts")],
     ["up-tiktok", "&#xE898;", t("up_tiktok")],
@@ -1039,7 +1046,7 @@ $("#crop-save").onclick = () => {
 
 // ---------------------------------------------------------------- effects
 // Slow motion, zoom and texts. The player previews them live; "Save with effects" renders a new clip.
-const fx = { on: false, list: [], textKey: "", zoomCss: "", audio: null, tracks: 0 };
+const fx = { on: false, list: [], textKey: "", stickerKey: "", zoomCss: "", audio: null, tracks: 0, lastNow: null, stickers: {}, drag: null };
 const FX_SIZE = { s: 0.045, m: 0.07, l: 0.1 };
 
 function openFx() {
@@ -1064,7 +1071,9 @@ function resetFx() {
   video.style.transform = "";
   fx.zoomCss = "";
   $("#fx-texts").replaceChildren();
+  $("#fx-stickers").replaceChildren();
   fx.textKey = "";
+  fx.stickerKey = "";
 }
 $("#edit-btn").onclick = () => (fx.on ? $("#fx-close").onclick() : openFx());
 $("#fx-close").onclick = async () => {
@@ -1084,35 +1093,44 @@ function addFx(e) {
   drawFx();
 }
 function fxLabel(e) {
-  if (e.kind === "slow") return `${t("fx_slow")} ${fmtNum(e.speed)}×`;
+  if (e.kind === "slow") return `${t(e.speed < 1 ? "fx_slow" : "fx_fast")} ${fmtNum(e.speed)}×${e.ramp ? ` · ${t("fx_ramp_short")}` : ""}`;
   if (e.kind === "zoom") return `${t("fx_zoom")} ${fmtNum(e.factor)}×`;
+  if (e.kind === "reverse") return t("fx_reverse");
+  if (e.kind === "sticker") return e.emoji || t("fx_sticker");
+  if (e.kind === "sound") return soundName(e.sound);
   return e.text.split("\n")[0];
+}
+/** Start and end of an effect on the timeline (a sound shows as a short block from its start). */
+function fxSpan(e) {
+  if (e.kind === "sound") return [e.at, Math.min(tl.dur, e.at + Math.max(0.6, tl.dur * 0.07))];
+  return [e.start, e.end];
 }
 /** Effect bars under the timeline (rows so that they never overlap) and the edit bar. */
 function drawFx() {
   const lane = $("#fx-lane");
   lane.classList.toggle("hidden", !fx.list.length || !tl.dur);
   const rows = [];
-  const items = fx.list.map((e, i) => ({ e, i })).sort((a, b) => a.e.start - b.e.start);
+  const items = fx.list.map((e, i) => ({ e, i, span: fxSpan(e) })).sort((a, b) => a.span[0] - b.span[0]);
   for (const it of items) {
-    let r = rows.findIndex((end) => end <= it.e.start + 1e-3);
+    let r = rows.findIndex((end) => end <= it.span[0] + 1e-3);
     if (r < 0) { r = rows.length; rows.push(0); }
-    rows[r] = it.e.end;
+    rows[r] = it.span[1];
     it.row = r;
   }
   lane.style.height = `${rows.length * 22}px`;
-  lane.replaceChildren(...items.map(({ e, i, row }) => {
+  lane.replaceChildren(...items.map(({ e, i, row, span }) => {
     const b = document.createElement("button");
     b.className = `fx-item ${e.kind}`;
-    Object.assign(b.style, { left: `${(100 * e.start) / tl.dur}%`, width: `${(100 * (e.end - e.start)) / tl.dur}%`, top: `${row * 22}px` });
+    Object.assign(b.style, { left: `${(100 * span[0]) / tl.dur}%`, width: `${(100 * (span[1] - span[0])) / tl.dur}%`, top: `${row * 22}px` });
     b.textContent = fxLabel(e);
-    b.title = `${fxLabel(e)} · ${fmtTime(e.start)} – ${fmtTime(e.end)}`;
+    b.title = e.kind === "sound" ? `${fxLabel(e)} · ${fmtTime(e.at)}` : `${fxLabel(e)} · ${fmtTime(e.start)} – ${fmtTime(e.end)}`;
     b.onclick = (ev) => { ev.stopPropagation(); fxItemMenu(ev.clientX, ev.clientY, i); };
     return b;
   }));
   const n = fx.list.length;
   const parts = n ? [t(n === 1 ? "fx_count_one" : "fx_count", { n })] : [];
-  if (fx.audio) parts.push(t("mix_label", { g: Math.round(fx.audio.game * 100), m: Math.round(fx.audio.mic * 100) }));
+  if (fx.audio) parts.push(t(fx.tracks >= 4 ? "mix_label3" : "mix_label", { g: Math.round(fx.audio.game * 100), m: Math.round(fx.audio.mic * 100),
+    v: Math.round((fx.audio.voice ?? 1) * 100) }));
   $("#fx-hint").textContent = parts.length ? parts.join(" · ") : t("fx_hint");
   $("#fx-save").disabled = !(n || fx.audio) || $("#fx-save").dataset.busy === "1";
   const audioBtn = $("#fx-audio");
@@ -1126,11 +1144,18 @@ function fxItemMenu(x, y, i) {
   popMenu(x, y, [
     ["play", "&#xE768;", t("fx_play_here")],
     ...(e.kind === "text" ? [["edit", "&#xE8AC;", t("fx_edit_text")]] : []),
+    ...(e.kind === "sound" ? [["hear", "&#xE8D6;", t("fx_hear")], ["vol-1.6", "&#xE995;", t("fx_louder")], ["vol-0.5", "&#xE993;", t("fx_quieter")]] : []),
+    ...(e.kind === "sticker" ? [["size-0.15", "&#xE76E;", t("size_s")], ["size-0.25", "&#xE76E;", t("size_m")], ["size-0.4", "&#xE76E;", t("size_l")]] : []),
+    ...(e.kind === "slow" ? [["ramp", "&#xE916;", t(e.ramp ? "fx_ramp_off" : "fx_ramp_on")]] : []),
     "-",
     ["remove", "&#xE74D;", t("fx_remove"), "danger"],
   ], async (a) => {
-    if (a === "play") { video.currentTime = e.start; video.play(); }
+    if (a === "play") { video.currentTime = fxSpan(e)[0]; video.play(); }
     if (a === "remove") { fx.list.splice(i, 1); drawFx(); }
+    if (a === "hear") playSound(e.sound, e.volume);
+    if (a.startsWith("vol-")) { e.volume = +a.slice(4); playSound(e.sound, e.volume); }
+    if (a.startsWith("size-")) { e.size = +a.slice(5); fx.stickerKey = ""; }
+    if (a === "ramp") { e.ramp = !e.ramp; drawFx(); }
     if (a === "edit") {
       const v = await textDialog(e);
       if (v) { Object.assign(e, v); drawFx(); }
@@ -1141,8 +1166,10 @@ function fxItemMenu(x, y, i) {
 $("#fx-slow").onclick = (ev) => {
   ev.stopPropagation();
   const r = ev.currentTarget.getBoundingClientRect(), range = fxRange();
-  popMenu(r.left, r.bottom + 4, [["0.5", "&#xE916;", `${fmtNum(0.5)}×`], ["0.25", "&#xE916;", `${fmtNum(0.25)}×`]],
-    (a) => addFx({ kind: "slow", start: range[0], end: range[1], speed: +a }));
+  const item = (s, ramp = false) => [`${ramp ? "r" : ""}${s}`, s < 1 ? "&#xE916;" : "&#xEB9D;",
+    `${t(s < 1 ? "fx_slow" : "fx_fast")} ${fmtNum(s)}×${ramp ? ` · ${t("fx_ramp")}` : ""}`];
+  popMenu(r.left, r.bottom + 4, [item(0.25), item(0.5), item(0.75), "-", item(1.5), item(2), item(4), "-", item(0.5, true), item(0.25, true), item(2, true)],
+    (a) => addFx({ kind: "slow", start: range[0], end: range[1], speed: parseFloat(a.replace("r", "")), ramp: a.startsWith("r") }));
 };
 $("#fx-zoom").onclick = () => enterCrop("zoom", fxRange());
 $("#fx-text").onclick = async () => {
@@ -1221,10 +1248,18 @@ function fxPreview() {
   requestAnimationFrame(fxPreview);
   if (state.view !== "player" || !tl.dur) return;
   const now = video.currentTime;
-  let rate = 1;
-  for (const e of fx.list) if (e.kind === "slow" && now >= e.start && now < e.end) rate = Math.min(rate, e.speed);
-  if (video.playbackRate !== rate) video.playbackRate = rate;
+  const rate = speedAt(now);
+  if (video.playbackRate !== rate) {
+    video.playbackRate = rate;
+    video.preservesPitch = rate > 1; // like the export: slower sounds deeper, faster keeps the pitch
+  }
+  // Sound effects play when the playhead passes them.
+  if (!video.paused && fx.lastNow != null && now > fx.lastNow && now - fx.lastNow < 0.5) {
+    for (const e of fx.list) if (e.kind === "sound" && e.at > fx.lastNow && e.at <= now) playSound(e.sound, e.volume);
+  }
+  fx.lastNow = now;
   const rect = contentRect();
+  drawStickers(now, rect);
   const z = crop.on ? null : fx.list.find((e) => e.kind === "zoom" && now >= e.start && now < e.end);
   let css = "";
   if (z) {
@@ -1259,7 +1294,7 @@ function fxPreview() {
   }));
 }
 requestAnimationFrame(fxPreview);
-video.preservesPitch = false; // slow motion sounds deeper, like the export
+video.preservesPitch = false; // slow motion sounds deeper, like the export (fxPreview switches it for faster)
 function releaseVideo() {
   video.pause();
   video.removeAttribute("src");
@@ -1361,7 +1396,7 @@ document.addEventListener("keydown", (e) => {
 // --------------------------------------------------------------- settings
 const paintRange = (el) => el.style.setProperty("--p", `${((el.value - el.min) / (el.max - el.min)) * 100}%`);
 let autostartSaved = false;
-const hotkeys = { hotkey: "", hotkey_long: "", hotkey_screenshot: "", hotkey_marker: "" };
+const hotkeys = { hotkey: "", hotkey_long: "", hotkey_screenshot: "", hotkey_marker: "", hotkey_replay: "", hotkey_session: "", hotkey_stream: "" };
 let musicName = "";
 let themeValue = "dark";
 let devices = [[], []];
@@ -1432,8 +1467,15 @@ function buildSettings() {
       row(t("s_long_len"), "", sel("clip_seconds_long", longSecs.sort((a, b) => a - b).map((s) => [s, s >= 120 ? `${s / 60} min` : `${s} s`]), "narrow")),
       row(t("s_hotkey_shot"), t("h_hotkey_shot"), hkBtn("hotkey_screenshot")),
       row(t("s_hotkey_marker"), t("h_hotkey_marker"), hkBtn("hotkey_marker")),
+      row(t("s_hotkey_replay"), t("h_hotkey_replay"), hkBtn("hotkey_replay")),
+      row(t("s_replay_len"), "", sel("replay_seconds", [5, 10, 15, 20, 30].map((s) => [s, `${s} s`]), "narrow")),
       row(t("s_buffer"), t("h_buffer"), `<input id="buffer_seconds" type="number" min="30" max="1800" step="30" class="narrow"><span class="unit">s</span>`),
+      row(t("s_buffer_mode"), "", sel("buffer_mode", [["auto", t("bm_auto")], ["ram", t("bm_ram")], ["disk", t("bm_disk")]]), "buffer-mode-row"),
       row(t("s_folder"), "", `<input id="output_dir" class="path">`),
+    ]) +
+    group(t("g_session"), [
+      row(t("s_hotkey_session"), t("h_hotkey_session"), hkBtn("hotkey_session")),
+      row(t("s_session_auto"), t("h_session_auto"), sw("session_auto")),
     ]) +
     group(t("g_auto"), [
       row(t("s_autoclips"), t("h_autoclips"), sw("auto_clips")),
@@ -1451,18 +1493,35 @@ function buildSettings() {
       row(t("s_quality"), "", `<span class="muted" id="quality-label"></span><input type="range" id="quality" min="14" max="34" style="direction: rtl">`),
       row(t("s_bitrate"), t("h_bitrate_auto"), `<label class="muted" style="display:flex;gap:8px;align-items:center">${esc(t("bitrate_auto"))}${sw("bitrate_auto")}</label><input id="max_bitrate_mbps" type="number" min="5" max="200" step="5" class="narrow"><span class="unit">Mbit/s</span>`, "bitrate-row"),
       row(t("s_mouse"), "", sw("draw_mouse")),
+      row(t("s_perf"), t("h_perf"), sel("perf_profile", [["performance", t("perf_performance")], ["balanced", t("perf_balanced")], ["quality", t("perf_quality")]])),
+      row(t("s_hdr"), t("h_hdr"), sw("hdr_tonemap")),
     ]) +
     group(t("g_audio"), [
       row(t("s_game"), t("h_game"), sw("game_audio")),
-      row(t("s_out"), "", sel("game_audio_device", dev(outs, cfg.game_audio_device))),
+      row(t("s_audio_source"), t("h_audio_source"), sel("audio_source", [["apps", t("as_apps")], ["system", t("as_system")]]), "audio-source-row"),
+      row(t("s_out"), "", sel("game_audio_device", dev(outs, cfg.game_audio_device)), "out-device-row"),
       row(t("s_vol"), "", `<span class="muted" id="game_volume-label"></span><input type="range" id="game_volume" min="0" max="200">`),
       row(t("s_mic"), "", sw("mic")),
       row(t("s_mic_dev"), "", sel("mic_device", dev(ins, cfg.mic_device))),
       row(t("s_vol"), "", `<span class="muted" id="mic_volume-label"></span><input type="range" id="mic_volume" min="0" max="200">`),
-      row(t("s_tracks"), t("h_tracks"), sw("separate_tracks")),
+      row(t("s_denoise"), t("h_denoise"), sel("mic_denoise", [["off", t("dn_off")], ["normal", t("dn_normal")], ["strong", t("dn_strong")]], "narrow")),
+      row(t("s_tracks"), t("h_tracks3"), sw("separate_tracks")),
+    ]) +
+    group(t("g_stream"), [
+      row(t("s_stream_service"), "", sel("stream_service", [["twitch", "Twitch"], ["youtube", "YouTube"], ["custom", t("stream_custom")]], "mid")),
+      row(t("s_stream_server"), t("h_stream_server"), `<input id="stream_server" class="path" placeholder="rtmp://…" spellcheck="false">`, "stream-server-row"),
+      row(t("s_stream_key"), t("h_stream_key"), `<input id="stream_key" type="password" class="path key" autocomplete="off" spellcheck="false"><button id="stream-key-show" class="icon-btn" title="${esc(t("stream_key_show"))}"><i>&#xE7B3;</i></button>`),
+      row(t("s_stream_quality"), t("h_stream_quality"), sel("stream_height", [[720, "720p"], [900, "900p"], [1080, "1080p"], [1440, "1440p"]], "tiny") +
+        sel("stream_fps", [[30, "30 FPS"], [60, "60 FPS"]], "tiny") +
+        sel("stream_bitrate_kbps", [2500, 3500, 4500, 6000, 8000, 10000, 12000].map((k) => [k, `${fmtNum(k / 1000)} Mbit/s`]), "tiny")),
+      row(t("s_hotkey_stream"), t("h_hotkey_stream"), hkBtn("hotkey_stream")),
+    ]) +
+    group(t("g_voice"), [
+      row(t("s_voice"), t("h_voice"), sw("voice_command"), "voice-row"),
     ]) +
     group(t("g_share"), [
       row(t("s_webhook"), t("h_webhook"), `<input id="discord_webhook" class="path" placeholder="https://discord.com/api/webhooks/…" spellcheck="false">`),
+      row(t("s_share_host"), t("h_share_host"), sel("share_host", [["litterbox", t("host_litterbox")], ["catbox", t("host_catbox")]])),
     ]) +
     group(t("g_watermark"), [
       row(t("s_watermark"), t("h_watermark"), sw("watermark")),
@@ -1506,6 +1565,10 @@ function buildSettings() {
     setDirty(true);
   };
   $("#preview").onclick = previewMonitor;
+  $("#stream-key-show").onclick = () => {
+    const k = $("#stream_key");
+    k.type = k.type === "password" ? "text" : "password";
+  };
   $("#logs").onclick = () => invoke("clip_action", { action: "logs", path: "" });
   for (const id of Object.keys(hotkeys)) $(`#${id}`).onclick = () => captureHotkey(id);
   $$("#settings-groups .chip-opt").forEach((b) => (b.onclick = () => { b.classList.toggle("on"); setDirty(true); }));
@@ -1544,9 +1607,18 @@ function markTheme() {
 function fillSettings() {
   const c = state.cfg;
   for (const k of ["language", "clip_seconds", "clip_seconds_long", "buffer_seconds", "output_dir", "fps", "codec", "encoder",
-    "quality", "max_bitrate_mbps", "game_audio_device", "mic_device", "discord_webhook", "cleanup_days", "cleanup_max_gb"]) $(`#${k}`).value = c[k];
+    "quality", "max_bitrate_mbps", "game_audio_device", "mic_device", "discord_webhook", "cleanup_days", "cleanup_max_gb",
+    "buffer_mode", "perf_profile", "audio_source", "mic_denoise", "stream_service", "stream_server", "stream_key", "share_host"]) $(`#${k}`).value = c[k] ?? "";
+  for (const [k, list] of [["replay_seconds", [5, 10, 15, 20, 30]], ["stream_height", [720, 900, 1080, 1440]], ["stream_fps", [30, 60]],
+    ["stream_bitrate_kbps", [2500, 3500, 4500, 6000, 8000, 10000, 12000]]]) {
+    // A value set by hand in config.json that is not in the list: the nearest one.
+    const v = list.reduce((best, x) => (Math.abs(x - c[k]) < Math.abs(best - c[k]) ? x : best), list[0]);
+    $(`#${k}`).value = v;
+  }
+  $("#stream_key").type = "password";
   for (const k of ["draw_mouse", "game_audio", "mic", "start_buffer_on_launch", "sound_feedback", "auto_game", "bitrate_auto",
-    "overlay", "auto_clips", "capture_window", "separate_tracks", "bestof_weekly", "watermark"]) $(`#${k}`).checked = c[k];
+    "overlay", "auto_clips", "capture_window", "separate_tracks", "bestof_weekly", "watermark", "hdr_tonemap", "session_auto",
+    "voice_command"]) $(`#${k}`).checked = c[k];
   if ($("#update_check")) $("#update_check").checked = c.update_check;
   $("#watermark_kind").value = c.watermark_image ? "image" : "text";
   $("#watermark_text").value = c.watermark_text || "";
@@ -1569,6 +1641,9 @@ function fillSettings() {
   hotkeys.hotkey_long = c.hotkey_long;
   hotkeys.hotkey_screenshot = c.hotkey_screenshot;
   hotkeys.hotkey_marker = c.hotkey_marker || "";
+  hotkeys.hotkey_replay = c.hotkey_replay || "";
+  hotkeys.hotkey_session = c.hotkey_session || "";
+  hotkeys.hotkey_stream = c.hotkey_stream || "";
   for (const id of Object.keys(hotkeys)) $(`#${id}`).textContent = hotkeys[id] ? fmtHotkey(hotkeys[id]) : "–";
   themeValue = c.theme;
   state.previewTheme = null;
@@ -1604,6 +1679,39 @@ function updateLabels() {
   br.disabled = auto;
   if (auto) { const m = bitrateMonitor(); br.value = autoBitrate(+$("#fps").value, m.width, m.height); }
   $("#bitrate-row-hint").textContent = auto ? t("h_bitrate_auto") : t("h_bitrate");
+  // Memory the buffer needs (same estimate as buffer::estimate_bytes in Rust).
+  const secs = Math.max(30, parseInt($("#buffer_seconds").value, 10) || 0), mbps = Math.max(5, +br.value || 0);
+  const need = (mbps * 1e6 / 8 + 40000) * secs * 1.15;
+  const mode = $("#buffer_mode").value;
+  const hint = mode === "disk" ? t("h_bm_disk") : mode === "ram" ? t("h_bm_ram", { mb: fmtInt(Math.round(need / 1e6)) })
+    : need <= 2e9 ? t("h_bm_auto", { mb: fmtInt(Math.round(need / 1e6)) }) : t("h_bm_auto_big", { mb: fmtInt(Math.round(need / 1e6)) });
+  setHint("buffer-mode-row", hint);
+  $("#stream-server-row").classList.toggle("hidden", $("#stream_service").value !== "custom");
+  $("#audio_source").disabled = !$("#game_audio").checked;
+  $("#mic_denoise").disabled = !$("#mic").checked;
+  voiceHint();
+}
+/** Voice command row: whether it listens, or what went wrong. */
+function voiceHint() {
+  const box = $("#voice_command");
+  if (!box || !state.cfg) return;
+  const v = state.info ? state.info.voice : "off";
+  setHint("voice-row", box.checked && state.cfg.voice_command
+    ? (v === "on" ? t("h_voice_on") : v === "off" ? t("h_voice_starting") : v) : t("h_voice"));
+  $("#voice-row-hint").classList.toggle("error", box.checked && state.cfg.voice_command && v !== "on" && v !== "off");
+}
+/** Hint line under the label of the settings row `id` (created if the row has none). */
+function setHint(id, text) {
+  const rowEl = $(`#${id}`);
+  if (!rowEl) return;
+  let h = $(`#${id}-hint`);
+  if (!h) {
+    h = document.createElement("div");
+    h.className = "hint";
+    h.id = `${id}-hint`;
+    rowEl.querySelector(".label").append(h);
+  }
+  h.textContent = text;
 }
 
 function setDirty(d) {
@@ -1624,6 +1732,24 @@ function collect() {
     hotkey_long: hotkeys.hotkey_long,
     hotkey_screenshot: hotkeys.hotkey_screenshot,
     hotkey_marker: hotkeys.hotkey_marker,
+    hotkey_replay: hotkeys.hotkey_replay,
+    hotkey_session: hotkeys.hotkey_session,
+    hotkey_stream: hotkeys.hotkey_stream,
+    replay_seconds: n("replay_seconds"),
+    buffer_mode: $("#buffer_mode").value,
+    perf_profile: $("#perf_profile").value,
+    hdr_tonemap: $("#hdr_tonemap").checked,
+    audio_source: $("#audio_source").value,
+    mic_denoise: $("#mic_denoise").value,
+    session_auto: $("#session_auto").checked,
+    stream_service: $("#stream_service").value,
+    stream_server: $("#stream_server").value.trim(),
+    stream_key: $("#stream_key").value.trim(),
+    stream_height: n("stream_height"),
+    stream_fps: n("stream_fps"),
+    stream_bitrate_kbps: n("stream_bitrate_kbps"),
+    voice_command: $("#voice_command").checked,
+    share_host: $("#share_host").value,
     clip_seconds: n("clip_seconds"),
     clip_seconds_long: n("clip_seconds_long"),
     buffer_seconds: Math.max(30, n("buffer_seconds")),
@@ -1917,21 +2043,25 @@ $("#hl-btn").onclick = async (ev) => {
 // --- editor: own levels for game and voice, automatic subtitles
 $("#fx-audio").onclick = async () => {
   if (fx.tracks < 3) return;
-  const cur = fx.audio || { game: 1, mic: 1 };
+  const cur = fx.audio || { game: 1, mic: 1, voice: 1 };
+  const three = fx.tracks >= 4; // game, microphone and voice chat on their own tracks
   const box = document.createElement("div");
   box.className = "fx-form mix-form";
   box.innerHTML = `<div class="form-row"><span>${esc(t("mix_game"))}</span><input type="range" min="0" max="200" step="5" class="mix-game"><b class="range-v"></b></div>
     <div class="form-row"><span>${esc(t("mix_mic"))}</span><input type="range" min="0" max="200" step="5" class="mix-mic"><b class="range-v"></b></div>
+    ${three ? `<div class="form-row"><span>${esc(t("mix_voice"))}</span><input type="range" min="0" max="200" step="5" class="mix-voice"><b class="range-v"></b></div>` : ""}
     <div class="hint">${esc(t("mix_hint"))}</div>`;
-  const g = box.querySelector(".mix-game"), m = box.querySelector(".mix-mic");
+  const g = box.querySelector(".mix-game"), m = box.querySelector(".mix-mic"), vc = box.querySelector(".mix-voice");
+  const sliders = [g, m, vc].filter(Boolean);
   g.value = Math.round(cur.game * 100);
   m.value = Math.round(cur.mic * 100);
-  const upd = () => { for (const el of [g, m]) { paintRange(el); el.nextElementSibling.textContent = `${el.value} %`; } };
-  g.oninput = m.oninput = upd;
+  if (vc) vc.value = Math.round((cur.voice ?? 1) * 100);
+  const upd = () => { for (const el of sliders) { paintRange(el); el.nextElementSibling.textContent = `${el.value} %`; } };
+  for (const el of sliders) el.oninput = upd;
   upd();
   if (!(await modal({ title: t("mix_title"), body: box, ok: t("ok") }))) return;
-  const v = { game: g.value / 100, mic: m.value / 100 };
-  fx.audio = v.game === 1 && v.mic === 1 ? null : v;
+  const v = { game: g.value / 100, mic: m.value / 100, voice: vc ? vc.value / 100 : 1 };
+  fx.audio = v.game === 1 && v.mic === 1 && v.voice === 1 ? null : v;
   drawFx();
 };
 
@@ -2026,6 +2156,346 @@ async function loadStats() {
     `<div class="g-kills">${killChips(g.kills)}</div><div class="g-size">${esc(fmtSize(g.size))}</div></div>`).join("")}</section>`;
   body.innerHTML = `${tiles}<div class="stats-grid">${chart}${best}</div>${games}`;
   if (b) $("#best-play").onclick = () => openClip(b.path);
+}
+
+// ------------------------------------------------------------------- 2.8
+Object.assign(STR.de, {
+  q_session: "Session", q_session_tip: "Ganze Session aufnehmen – bis du wieder klickst",
+  q_stream: "Live", q_stream_tip: "Live-Stream zu Twitch, YouTube oder einem eigenen Server",
+  q_replay: "Replay", q_replay_tip: "Die letzten Sekunden klein über dem Spiel abspielen",
+  q_session_on: "Session läuft – klicken zum Beenden", q_stream_on: "Du bist live – klicken zum Beenden",
+  session_saving: "Session wird gespeichert …", stream_starting: "Geht live …",
+  buffer_ram_tip: "Puffer im Arbeitsspeicher: {mb} MB",
+  fx_speed: "Tempo", fx_speed_tip: "Langsamer oder schneller, auf Wunsch mit weicher Rampe", fx_fast: "Schneller",
+  fx_ramp: "mit Rampe", fx_ramp_short: "Rampe", fx_ramp_on: "Weiche Rampe an", fx_ramp_off: "Weiche Rampe aus",
+  fx_reverse: "Rückwärts", fx_reverse_tip: "Den Bereich rückwärts abspielen (höchstens 10 s)",
+  fx_reverse_cut: "Rückwärts geht höchstens 10 Sekunden lang – der Bereich wurde gekürzt.",
+  fx_reverse_note: "Die Vorschau spielt vorwärts; gespeichert wird rückwärts.",
+  fx_sticker: "Sticker", fx_sticker_tip: "Emoji oder eigenes Bild aufs Video legen", fx_sticker_title: "Sticker einfügen",
+  fx_sticker_own: "Eigenes Bild …", fx_sticker_mine: "Deine Sticker", fx_sticker_emoji: "Emojis",
+  fx_sticker_hint: "Im Video mit der Maus an die richtige Stelle ziehen.", fx_sticker_delete: "Sticker löschen",
+  fx_sound: "Sound", fx_sound_tip: "Sound-Effekt an der aktuellen Stelle einfügen", fx_sound_own: "Eigener Sound …",
+  fx_hear: "Anhören", fx_louder: "Lauter", fx_quieter: "Leiser",
+  sfx_hit: "Hitmarker", sfx_airhorn: "Airhorn", sfx_boom: "Boom", sfx_whoosh: "Whoosh", sfx_ding: "Ding",
+  mix_voice: "Sprach-Chat (Discord …)", mix_label3: "Ton: Spiel {g} % · Stimme {m} % · Chat {v} %",
+  share_btn: "Link", share_tip: "Hochladen und Link kopieren – zum Teilen in Discord, WhatsApp …",
+  share_menu: "Link zum Teilen erstellen",
+  share_first_title: "Clip öffentlich hochladen?",
+  share_first_body: "Der Clip wird zu {host} hochgeladen. Jeder mit dem Link kann ihn ansehen. Es wird kein Konto gebraucht.",
+  share_first_ok: "Hochladen", share_preparing: "Bereite den Clip vor …", share_uploading: "Lade hoch … {p} %",
+  share_done_title: "Link kopiert", share_done_body: "Der Link ist in der Zwischenablage – einfach mit Strg+V einfügen.",
+  share_open: "Im Browser öffnen", share_copy: "Nochmal kopieren", share_copied: "Link kopiert",
+  host_litterbox: "Litterbox – wird nach 72 Stunden gelöscht", host_catbox: "Catbox – bleibt online (bis 200 MB)",
+  host_litterbox_short: "Litterbox (72 Stunden)", host_catbox_short: "Catbox (dauerhaft)",
+  s_share_host: "Teilen-Links", h_share_host: "Wohin „Link“ den Clip hochlädt",
+  s_hotkey_replay: "Sofort-Replay", h_hotkey_replay: "Spielt die letzten Sekunden klein über dem Spiel ab; nochmal drücken schließt",
+  s_replay_len: "Replay-Länge",
+  s_buffer_mode: "Puffer-Speicher", bm_auto: "Automatisch", bm_ram: "Arbeitsspeicher (RAM)", bm_disk: "Festplatte / SSD",
+  h_bm_auto: "Im RAM, solange er reicht (gerade ca. {mb} MB) – schont die SSD",
+  h_bm_auto_big: "Ca. {mb} MB sind zu viel fürs RAM – der Puffer liegt auf der SSD",
+  h_bm_ram: "Braucht ca. {mb} MB Arbeitsspeicher, schreibt nichts auf die SSD", h_bm_disk: "Kleine Dateien im Puffer-Ordner",
+  g_session: "Sessions", s_hotkey_session: "Session-Aufnahme", h_hotkey_session: "Startet und beendet die Aufnahme der ganzen Session",
+  s_session_auto: "Spiele komplett aufnehmen", h_session_auto: "Nimmt jede Spiel-Session ganz auf, zusätzlich zu den Clips",
+  s_perf: "Leistungsprofil", h_perf: "Wie viel Rechenzeit der Encoder bekommt",
+  perf_performance: "Leistung – meiste FPS im Spiel", perf_balanced: "Ausgewogen", perf_quality: "Qualität – schönstes Bild",
+  s_hdr: "HDR richtig aufnehmen", h_hdr: "Bei HDR-Bildschirmen: Farben werden umgerechnet, damit Clips überall richtig aussehen",
+  s_audio_source: "Tonquelle", h_audio_source: "Mit „Nur Spiel und Sprach-Chat“ bleiben Spotify, Browser & Co. draußen",
+  as_apps: "Nur Spiel und Sprach-Chat", as_system: "Alles, was du hörst",
+  s_denoise: "Rauschfilter", h_denoise: "Filtert Lüfter, Tastatur und Rauschen aus dem Mikrofon",
+  dn_off: "Aus", dn_normal: "Normal", dn_strong: "Stark",
+  h_tracks3: "Spiel, Mikrofon und Sprach-Chat zusätzlich einzeln, zum Nachbearbeiten",
+  g_stream: "Live-Stream", s_stream_service: "Dienst", stream_custom: "Eigener Server",
+  s_stream_server: "Server", h_stream_server: "RTMP-Adresse deines Servers",
+  s_stream_key: "Stream-Schlüssel", h_stream_key: "Aus dem Dashboard von Twitch bzw. YouTube Studio – gib ihn niemandem",
+  stream_key_show: "Schlüssel zeigen", s_stream_quality: "Stream-Qualität", h_stream_quality: "Auflösung, Bildrate und Bitrate des Streams",
+  s_hotkey_stream: "Live gehen", h_hotkey_stream: "Startet und beendet den Live-Stream",
+  g_voice: "Sprachbefehl", s_voice: "„Clip das“ sagen", h_voice: "Sag „Clip das“ oder „Clip speichern“, um einen Clip zu speichern",
+  h_voice_on: "Hört zu – sag „Clip das“", h_voice_starting: "Wird gestartet …",
+});
+Object.assign(STR.en, {
+  q_session: "Session", q_session_tip: "Record the whole session – until you click again",
+  q_stream: "Live", q_stream_tip: "Live stream to Twitch, YouTube or your own server",
+  q_replay: "Replay", q_replay_tip: "Play the last seconds in a small box over the game",
+  q_session_on: "Session recording – click to stop", q_stream_on: "You are live – click to end",
+  session_saving: "Saving the session …", stream_starting: "Going live …",
+  buffer_ram_tip: "Buffer in memory: {mb} MB",
+  fx_speed: "Speed", fx_speed_tip: "Slower or faster, with a smooth ramp if you like", fx_fast: "Faster",
+  fx_ramp: "with ramp", fx_ramp_short: "ramp", fx_ramp_on: "Smooth ramp on", fx_ramp_off: "Smooth ramp off",
+  fx_reverse: "Reverse", fx_reverse_tip: "Play the range backwards (at most 10 s)",
+  fx_reverse_cut: "Reverse works for at most 10 seconds – the range was shortened.",
+  fx_reverse_note: "The preview plays forwards; it is saved backwards.",
+  fx_sticker: "Sticker", fx_sticker_tip: "Put an emoji or your own picture on the video", fx_sticker_title: "Add sticker",
+  fx_sticker_own: "Own picture …", fx_sticker_mine: "Your stickers", fx_sticker_emoji: "Emojis",
+  fx_sticker_hint: "Drag it to the right place in the video.", fx_sticker_delete: "Delete sticker",
+  fx_sound: "Sound", fx_sound_tip: "Add a sound effect at the current position", fx_sound_own: "Own sound …",
+  fx_hear: "Listen", fx_louder: "Louder", fx_quieter: "Quieter",
+  sfx_hit: "Hitmarker", sfx_airhorn: "Airhorn", sfx_boom: "Boom", sfx_whoosh: "Whoosh", sfx_ding: "Ding",
+  mix_voice: "Voice chat (Discord …)", mix_label3: "Sound: game {g} % · voice {m} % · chat {v} %",
+  share_btn: "Link", share_tip: "Upload and copy a link – to share in Discord, WhatsApp …",
+  share_menu: "Create a share link",
+  share_first_title: "Upload the clip publicly?",
+  share_first_body: "The clip is uploaded to {host}. Anyone with the link can watch it. No account is needed.",
+  share_first_ok: "Upload", share_preparing: "Getting the clip ready …", share_uploading: "Uploading … {p} %",
+  share_done_title: "Link copied", share_done_body: "The link is on the clipboard – just paste it with Ctrl+V.",
+  share_open: "Open in browser", share_copy: "Copy again", share_copied: "Link copied",
+  host_litterbox: "Litterbox – deleted after 72 hours", host_catbox: "Catbox – stays online (up to 200 MB)",
+  host_litterbox_short: "Litterbox (72 hours)", host_catbox_short: "Catbox (permanent)",
+  s_share_host: "Share links", h_share_host: "Where “Link” uploads the clip",
+  s_hotkey_replay: "Instant replay", h_hotkey_replay: "Plays the last seconds in a small box over the game; press again to close",
+  s_replay_len: "Replay length",
+  s_buffer_mode: "Buffer storage", bm_auto: "Automatic", bm_ram: "Memory (RAM)", bm_disk: "Hard drive / SSD",
+  h_bm_auto: "In RAM while it fits (about {mb} MB now) – spares the SSD",
+  h_bm_auto_big: "About {mb} MB is too much for RAM – the buffer goes to the SSD",
+  h_bm_ram: "Needs about {mb} MB of memory, writes nothing to the SSD", h_bm_disk: "Small files in the buffer folder",
+  g_session: "Sessions", s_hotkey_session: "Session recording", h_hotkey_session: "Starts and stops recording the whole session",
+  s_session_auto: "Record whole games", h_session_auto: "Records every game session in full, on top of the clips",
+  s_perf: "Performance profile", h_perf: "How much computing time the encoder gets",
+  perf_performance: "Performance – most FPS in game", perf_balanced: "Balanced", perf_quality: "Quality – best picture",
+  s_hdr: "Record HDR correctly", h_hdr: "HDR screens: colors are converted so clips look right everywhere",
+  s_audio_source: "Sound source", h_audio_source: "With “Game and voice chat only”, Spotify, browsers and co. stay out",
+  as_apps: "Game and voice chat only", as_system: "Everything you hear",
+  s_denoise: "Noise filter", h_denoise: "Filters fans, keyboard and hiss out of the microphone",
+  dn_off: "Off", dn_normal: "Normal", dn_strong: "Strong",
+  h_tracks3: "Game, microphone and voice chat also on their own, for editing",
+  g_stream: "Live stream", s_stream_service: "Service", stream_custom: "Own server",
+  s_stream_server: "Server", h_stream_server: "RTMP address of your server",
+  s_stream_key: "Stream key", h_stream_key: "From the Twitch dashboard or YouTube Studio – never share it",
+  stream_key_show: "Show key", s_stream_quality: "Stream quality", h_stream_quality: "Resolution, frame rate and bitrate of the stream",
+  s_hotkey_stream: "Go live", h_hotkey_stream: "Starts and ends the live stream",
+  g_voice: "Voice command", s_voice: "Say “clip that”", h_voice: "Say “clip that” or “save clip” to save a clip",
+  h_voice_on: "Listening – say “clip that”", h_voice_starting: "Starting …",
+});
+
+const fmtClock = (s) => { s = Math.max(0, Math.floor(s || 0)); const h = Math.floor(s / 3600);
+  return h ? `${h}:${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}` : fmtTime(s); };
+
+/** Session, live and replay buttons in the sidebar. */
+function renderQuick() {
+  const i = state.info;
+  if (!i) return;
+  const sess = $("#session-btn"), live = $("#stream-btn");
+  const sOn = i.session_secs != null, lOn = !!i.streaming;
+  sess.classList.toggle("on", sOn);
+  sess.querySelector(".q-time").textContent = sOn ? fmtClock(i.session_secs) : "";
+  sess.title = sOn ? `${t("q_session_on")} · ${fmtInt(i.session_mb || 0)} MB` : t("q_session_tip") + (i.hotkey_session ? ` (${fmtHotkey(i.hotkey_session)})` : "");
+  live.classList.toggle("on", lOn);
+  live.classList.toggle("error", lOn && !!i.stream_error);
+  live.querySelector(".q-time").textContent = lOn ? (i.stream_secs != null ? fmtClock(i.stream_secs) : "…") : "";
+  live.title = lOn ? (i.stream_error || t("q_stream_on")) : t("q_stream_tip") + (i.hotkey_stream ? ` (${fmtHotkey(i.hotkey_stream)})` : "");
+  const replay = $("#replay-btn");
+  replay.disabled = i.state !== "running";
+  replay.title = t("q_replay_tip") + (i.hotkey_replay ? ` (${fmtHotkey(i.hotkey_replay)})` : "");
+  if (state.view === "settings") voiceHint();
+}
+$("#session-btn").onclick = () => invoke("session_toggle").then(() => setTimeout(refreshInfo, 300));
+$("#stream-btn").onclick = async () => {
+  if (state.info && !state.info.streaming && state.cfg && !state.cfg.stream_key && state.cfg.stream_service !== "custom") {
+    // No key yet: straight to the stream settings.
+    await leavePlayerTo("settings");
+    const k = $("#stream_key");
+    if (k) { k.scrollIntoView({ block: "center" }); k.focus(); }
+  }
+  invoke("stream_toggle").then(() => setTimeout(refreshInfo, 300));
+};
+$("#replay-btn").onclick = () => invoke("replay_now");
+T.event.listen("session", refreshInfo);
+T.event.listen("stream", refreshInfo);
+T.event.listen("stream-error", refreshInfo);
+
+// --- speed (with ramps), sounds, stickers in the player
+/** Speed pieces like edits.rs: ramps become 4 steps in and 4 steps out. */
+function speedPieces() {
+  const out = [];
+  for (const e of fx.list) {
+    if (e.kind !== "slow") continue;
+    if (!e.ramp) { out.push([e.start, e.end, e.speed]); continue; }
+    const r = Math.min(0.6, (e.end - e.start) / 4), steps = 4;
+    const step = (i) => 1 + ((e.speed - 1) * (i + 1)) / (steps + 1);
+    for (let i = 0; i < steps; i++) { const a = e.start + (r * i) / steps; out.push([a, a + r / steps, step(i)]); }
+    out.push([e.start + r, e.end - r, e.speed]);
+    for (let i = 0; i < steps; i++) { const a = e.end - r + (r * i) / steps; out.push([a, a + r / steps, step(steps - 1 - i)]); }
+  }
+  return out;
+}
+/** Playback speed at `now`: the slowest speed covering it, else normal. */
+function speedAt(now) {
+  let s = null;
+  for (const [a, b, v] of speedPieces()) if (now >= a && now < b) s = s == null ? v : Math.min(s, v);
+  return s ?? 1;
+}
+
+const SOUNDS = ["hit", "airhorn", "boom", "whoosh", "ding"];
+const soundName = (s) => (s.startsWith("file:") ? s.slice(5).replace(/\.wav$/i, "") : t("sfx_" + s));
+const soundFiles = {};
+const audioPool = [];
+/** Play a sound effect (several may overlap). */
+async function playSound(sound, volume = 1) {
+  try {
+    if (!soundFiles[sound]) soundFiles[sound] = await invoke("sound_file", { sound });
+    let a = audioPool.find((x) => x.paused || x.ended);
+    if (!a) { if (audioPool.length >= 6) return; a = new Audio(); audioPool.push(a); }
+    a.src = fileUrl(soundFiles[sound]);
+    a.volume = Math.min(1, Math.max(0, volume * ($("#volume").value / 100)));
+    a.play().catch(() => {});
+  } catch {}
+}
+
+$("#fx-sound").onclick = async (ev) => {
+  ev.stopPropagation();
+  const r = ev.currentTarget.getBoundingClientRect();
+  const at = Math.min(Math.max(0, video.currentTime), Math.max(0, tl.dur - 0.05));
+  let own = [];
+  try { own = await invoke("list_sounds"); } catch {}
+  popMenu(r.left, r.bottom + 4, [
+    ...SOUNDS.map((s) => [s, "&#xE8D6;", t("sfx_" + s)]),
+    ...(own.length ? ["-", ...own.slice(0, 8).map((o) => [`file:${o.name}`, "&#xE8D6;", soundName(`file:${o.name}`)])] : []),
+    "-", ["own", "&#xE8E5;", t("fx_sound_own")],
+  ], (a) => {
+    if (a === "own") { fx.soundAt = at; return $("#fx-sound-file").click(); }
+    addSound(a, at);
+  });
+};
+function addSound(sound, at) {
+  fx.list.push({ kind: "sound", at, sound, volume: 1 });
+  drawFx();
+  playSound(sound);
+}
+$("#fx-sound-file").onchange = async (e) => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (!f) return;
+  const sound = await uploadFile("store_sound", f);
+  if (sound) addSound(sound, fx.soundAt ?? video.currentTime);
+};
+
+$("#fx-reverse").onclick = () => {
+  let [a, b] = fxRange();
+  if (b - a > 10) { b = a + 10; toast(t("fx_reverse_cut")); } else toast(t("fx_reverse_note"));
+  addFx({ kind: "reverse", start: a, end: b });
+};
+
+const EMOJIS = ["🔥", "💀", "😂", "😎", "👑", "💯", "🎯", "⚡", "💥", "🏆", "🤯", "😱", "👀", "🗿", "🎉", "❤️", "👍", "😭", "🤡", "🥶",
+  "🫡", "😤", "🧠", "🚀", "💎", "🍿", "😈", "🤝", "✨", "🙏"];
+/** An emoji drawn as a 256 px PNG (stored once per emoji). */
+async function emojiSticker(emoji) {
+  const c = document.createElement("canvas");
+  c.width = c.height = 256;
+  const g = c.getContext("2d");
+  g.font = '200px "Segoe UI Emoji", "Segoe UI Symbol", sans-serif';
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  g.fillText(emoji, 128, 140);
+  const blob = await new Promise((res) => c.toBlob(res, "image/png"));
+  const code = [...emoji].map((ch) => ch.codePointAt(0).toString(16)).join("-");
+  return uploadFile("store_sticker", new File([blob], `emoji-${code}.png`, { type: "image/png" }));
+}
+async function refreshStickers() {
+  try { for (const s of await invoke("list_stickers")) fx.stickers[s.name] = s.path; } catch {}
+}
+$("#fx-sticker").onclick = async () => {
+  const range = fxRange();
+  await refreshStickers();
+  const own = Object.entries(fx.stickers).filter(([n]) => !n.startsWith("emoji-"));
+  const box = document.createElement("div");
+  box.className = "fx-form sticker-form";
+  box.innerHTML = `<div class="st-head">${esc(t("fx_sticker_emoji"))}</div>
+    <div class="emoji-grid">${EMOJIS.map((e) => `<button class="emoji" data-emoji="${e}">${e}</button>`).join("")}</div>
+    ${own.length ? `<div class="st-head">${esc(t("fx_sticker_mine"))}</div><div class="emoji-grid mine">${own.map(([n, p]) =>
+      `<button class="emoji img" data-name="${esc(n)}" title="${esc(n)}"><img src="${fileUrl(p)}" alt=""></button>`).join("")}</div>` : ""}
+    <div class="fx-row"><button class="ghost st-own"><i>&#xE8B9;</i>${esc(t("fx_sticker_own"))}</button>
+    <div class="spacer"></div><span>${esc(t("fx_size"))}</span><select class="st-size"><option value="0.15">${esc(t("size_s"))}</option>
+    <option value="0.25" selected>${esc(t("size_m"))}</option><option value="0.4">${esc(t("size_l"))}</option></select></div>
+    <div class="hint">${esc(t("fx_sticker_hint"))}</div>`;
+  let picked = null;
+  const shown = modal({ title: t("fx_sticker_title"), body: box, ok: null, cancel: t("cancel") });
+  const finish = () => $("#modal-ok").click();
+  box.querySelectorAll(".emoji").forEach((b) => (b.onclick = () => { picked = b.dataset.emoji ? { emoji: b.dataset.emoji } : { name: b.dataset.name }; finish(); }));
+  box.querySelector(".st-own").onclick = () => $("#fx-sticker-file").click();
+  $("#fx-sticker-file").onchange = async (e) => {
+    const f = e.target.files[0];
+    e.target.value = "";
+    if (!f) return;
+    picked = { file: f };
+    finish();
+  };
+  await shown;
+  if (!picked) return;
+  const size = +box.querySelector(".st-size").value;
+  let name = picked.name;
+  if (picked.emoji) name = await emojiSticker(picked.emoji);
+  if (picked.file) name = await uploadFile("store_sticker", picked.file);
+  if (!name) return;
+  await refreshStickers();
+  addFx({ kind: "sticker", start: range[0], end: range[1], image: name, x: 0.5, y: 0.4, size, ...(picked.emoji ? { emoji: picked.emoji } : {}) });
+  if (video.currentTime < range[0] || video.currentTime >= range[1]) video.currentTime = range[0];
+};
+
+/** Stickers over the preview; while editing they can be dragged into place. */
+function drawStickers(now, rect) {
+  const box = $("#fx-stickers");
+  const active = fx.list.map((e, i) => [e, i]).filter(([e]) => e.kind === "sticker" && now >= e.start && now < e.end);
+  const key = `${fx.on}|${rect.left0}|${rect.top0}|${rect.dw}|${rect.dh}|${active.map(([e, i]) => `${i}:${e.image}:${e.x}:${e.y}:${e.size}`).join(",")}`;
+  if (key === fx.stickerKey) return;
+  fx.stickerKey = key;
+  Object.assign(box.style, { left: `${rect.left0}px`, top: `${rect.top0}px`, width: `${rect.dw}px`, height: `${rect.dh}px` });
+  box.replaceChildren(...active.map(([e, i]) => {
+    const img = document.createElement("img");
+    img.className = "fx-st" + (fx.on ? " movable" : "");
+    img.draggable = false;
+    if (fx.stickers[e.image]) img.src = fileUrl(fx.stickers[e.image]);
+    img.style.height = `${rect.dh * e.size}px`;
+    img.style.left = `${e.x * rect.dw}px`;
+    img.style.top = `${e.y * rect.dh}px`;
+    img.onpointerdown = (ev) => {
+      if (!fx.on) return;
+      ev.stopPropagation();
+      ev.preventDefault();
+      img.setPointerCapture(ev.pointerId);
+      video.pause();
+      fx.drag = { i, x: ev.clientX, y: ev.clientY, sx: e.x, sy: e.y };
+    };
+    img.onpointermove = (ev) => {
+      if (!fx.drag || fx.drag.i !== i) return;
+      const clamp01 = (v) => Math.min(1, Math.max(0, v));
+      e.x = clamp01(fx.drag.sx + (ev.clientX - fx.drag.x) / rect.dw);
+      e.y = clamp01(fx.drag.sy + (ev.clientY - fx.drag.y) / rect.dh);
+      img.style.left = `${e.x * rect.dw}px`;
+      img.style.top = `${e.y * rect.dh}px`;
+    };
+    img.onpointerup = img.onpointercancel = () => { fx.drag = null; fx.stickerKey = ""; };
+    img.onclick = (ev) => ev.stopPropagation();
+    return img;
+  }));
+}
+
+// --- share link
+$("#share-btn").onclick = () => state.current && shareLink(state.current);
+async function shareLink(path) {
+  const host = (state.cfg && state.cfg.share_host) === "catbox" ? "catbox" : "litterbox";
+  if (localStorage.getItem("share-ok") !== host) {
+    const ok = await modal({ title: t("share_first_title"), ok: t("share_first_ok"),
+      body: t("share_first_body", { host: t(`host_${host}_short`) }) });
+    if (!ok) return;
+    localStorage.setItem("share-ok", host);
+  }
+  stopHover();
+  const [start, end] = exportRange(path);
+  toast(t("share_preparing"), true);
+  const stop = await T.event.listen("share-progress", (e) =>
+    toast(e.payload < 0 ? t("share_preparing") : t("share_uploading", { p: e.payload }), true));
+  let link = null;
+  try { link = await run("share_link", { path, start, end }); } catch {}
+  stop();
+  $("#toast").classList.add("hidden");
+  if (!link) return;
+  const box = document.createElement("div");
+  box.innerHTML = `<p>${esc(t("share_done_body"))}</p><p class="share-url"></p><div class="share-actions">
+    <button class="ghost sh-copy"><i>&#xE8C8;</i>${esc(t("share_copy"))}</button>
+    <button class="ghost sh-open"><i>&#xE774;</i>${esc(t("share_open"))}</button></div>`;
+  box.querySelector(".share-url").textContent = link;
+  box.querySelector(".sh-copy").onclick = () => navigator.clipboard.writeText(link).then(() => toast(t("share_copied"))).catch(() => {});
+  box.querySelector(".sh-open").onclick = () => invoke("clip_action", { action: "url", path: link }).catch(() => {});
+  await modal({ title: t("share_done_title"), body: box, ok: t("done"), cancel: null });
 }
 
 // ------------------------------------------------------------------- init

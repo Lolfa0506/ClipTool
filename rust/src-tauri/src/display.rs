@@ -91,3 +91,20 @@ pub fn monitor_rect(hwnd: Option<isize>) -> (i32, i32, i32, i32) {
         }
     }
 }
+
+/// Windows HDR is on for this ddagrab output (the desktop runs in HDR10).
+pub fn is_hdr(index: u32) -> bool {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    use windows::Win32::Graphics::Dxgi::IDXGIOutput6;
+    if std::env::var_os("CLIPTOOL_FAKE_HDR").is_some() {
+        return true;
+    }
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return false };
+        let Ok(adapter) = factory.EnumAdapters1(0) else { return false };
+        let Ok(out) = adapter.EnumOutputs(index) else { return false };
+        let Ok(o6) = out.cast::<IDXGIOutput6>() else { return false };
+        o6.GetDesc1().map(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020).unwrap_or(false)
+    }
+}

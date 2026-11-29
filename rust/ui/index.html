@@ -30,6 +30,11 @@
         <span id="hotkey-chip" class="kbd"></span>
         <button id="stop-btn" class="link hidden" data-i18n="btn_stop"></button>
       </div>
+      <div class="quick">
+        <button id="session-btn" class="quick-btn" data-i18n-title="q_session_tip"><i>&#xE7C8;</i><span class="q-label" data-i18n="q_session"></span><span class="q-time"></span></button>
+        <button id="stream-btn" class="quick-btn" data-i18n-title="q_stream_tip"><i>&#xE93E;</i><span class="q-label" data-i18n="q_stream"></span><span class="q-time"></span></button>
+        <button id="replay-btn" class="quick-btn" data-i18n-title="q_replay_tip"><i>&#xE8EE;</i><span class="q-label" data-i18n="q_replay"></span></button>
+      </div>
     </section>
   </aside>
 
@@ -72,6 +77,7 @@
         <div class="spacer"></div>
         <button id="hl-btn" class="ghost" data-i18n-title="hl_tip"><i>&#xE945;</i><span data-i18n="hl_btn"></span></button>
         <button id="edit-btn" class="ghost"><i>&#xE70F;</i><span data-i18n="fx_edit"></span></button>
+        <button id="share-btn" class="ghost" data-i18n-title="share_tip"><i>&#xE71B;</i><span data-i18n="share_btn"></span></button>
         <button id="export-menu" class="ghost"><i>&#xEDE1;</i><span data-i18n="export_menu"></span></button>
         <div class="tool-group">
           <button data-act="favorite" id="fav-btn" class="icon-btn" data-i18n-title="favorite"><i>&#xE734;</i></button>
@@ -82,7 +88,7 @@
           <button data-act="delete" class="icon-btn danger" data-i18n-title="tip_delete"><i>&#xE74D;</i></button>
         </div>
       </header>
-      <div class="video-wrap" id="video-wrap"><video id="video" preload="auto"></video><div id="fx-texts" class="fx-texts"></div><div id="crop-box" class="crop-box hidden"></div></div>
+      <div class="video-wrap" id="video-wrap"><video id="video" preload="auto"></video><div id="fx-stickers" class="fx-stickers"></div><div id="fx-texts" class="fx-texts"></div><div id="crop-box" class="crop-box hidden"></div></div>
       <div id="crop-bar" class="crop-bar hidden">
         <span id="crop-hint" data-i18n="crop_hint"></span>
         <div id="zoom-factors" class="chips hidden">
@@ -93,13 +99,19 @@
         <button id="crop-save" class="primary"><span data-i18n="crop_save"></span></button>
       </div>
       <div id="fx-bar" class="fx-bar hidden">
-        <button id="fx-slow" class="ghost"><i>&#xE916;</i><span data-i18n="fx_slow"></span></button>
-        <button id="fx-zoom" class="ghost"><i>&#xE8A3;</i><span data-i18n="fx_zoom"></span></button>
-        <button id="fx-text" class="ghost"><i>&#xE8D2;</i><span data-i18n="fx_text"></span></button>
-        <button id="fx-srt" class="ghost" data-i18n-title="fx_srt_tip"><i>&#xE8C1;</i><span data-i18n="fx_srt"></span></button>
-        <button id="fx-autosub" class="ghost" data-i18n-title="as_tip"><i>&#xE720;</i><span data-i18n="as_btn"></span></button>
-        <button id="fx-audio" class="ghost" data-i18n-title="mix_tip"><i>&#xE767;</i><span data-i18n="mix_btn"></span></button>
+        <button id="fx-slow" class="ghost fx-tool" data-i18n-title="fx_speed_tip"><i>&#xE916;</i><span data-i18n="fx_speed"></span></button>
+        <button id="fx-zoom" class="ghost fx-tool" data-i18n-title="fx_zoom"><i>&#xE8A3;</i><span data-i18n="fx_zoom"></span></button>
+        <button id="fx-text" class="ghost fx-tool" data-i18n-title="fx_text"><i>&#xE8D2;</i><span data-i18n="fx_text"></span></button>
+        <button id="fx-sticker" class="ghost fx-tool" data-i18n-title="fx_sticker_tip"><i>&#xE76E;</i><span data-i18n="fx_sticker"></span></button>
+        <button id="fx-sound" class="ghost fx-tool" data-i18n-title="fx_sound_tip"><i>&#xE8D6;</i><span data-i18n="fx_sound"></span></button>
+        <span class="fx-sep"></span>
+        <button id="fx-reverse" class="ghost fx-tool icon" data-i18n-title="fx_reverse_tip"><i>&#xE7A7;</i><span data-i18n="fx_reverse"></span></button>
+        <button id="fx-srt" class="ghost fx-tool icon" data-i18n-title="fx_srt_tip"><i>&#xE8C1;</i><span data-i18n="fx_srt"></span></button>
+        <button id="fx-autosub" class="ghost fx-tool icon" data-i18n-title="as_tip"><i>&#xE720;</i><span data-i18n="as_btn"></span></button>
+        <button id="fx-audio" class="ghost fx-tool icon" data-i18n-title="mix_tip"><i>&#xE767;</i><span data-i18n="mix_btn"></span></button>
         <input id="fx-srt-file" type="file" accept=".srt" class="hidden">
+        <input id="fx-sticker-file" type="file" accept=".png,.jpg,.jpeg,.webp,.gif,.bmp" class="hidden">
+        <input id="fx-sound-file" type="file" accept=".mp3,.m4a,.aac,.wav,.ogg,.opus,.flac" class="hidden">
         <span id="fx-hint" class="muted"></span>
         <div class="spacer"></div>
         <button id="fx-close" class="ghost"><span data-i18n="fx_close"></span></button>
