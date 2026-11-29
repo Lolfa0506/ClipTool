@@ -13,7 +13,7 @@ param([Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version
 $ErrorActionPreference = "Stop"
 $repo = "Lolfa0506/ClipTool"
 $id = "Lolfa0506.ClipTool"
-$schema = "1.10.0"
+$schema = "1.28.0"
 
 $rel = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/tags/v$Version" -Headers @{ "User-Agent" = "ClipTool-Release" }
 $name = "ClipTool-Setup-$Version.exe"

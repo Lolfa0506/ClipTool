@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.10.0.schema.json
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.28.0.schema.json
 
 PackageIdentifier: Lolfa0506.ClipTool
 PackageVersion: 2.5.0
@@ -22,4 +22,4 @@ Tags:
 - valorant
 ReleaseNotesUrl: https://github.com/Lolfa0506/ClipTool/releases/tag/v2.5.0
 ManifestType: locale
-ManifestVersion: 1.10.0
+ManifestVersion: 1.28.0
