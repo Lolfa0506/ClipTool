@@ -177,6 +177,87 @@ const TEXTS: &[(&str, &str, &str)] = &[
      "To Photos: “Download”, then share it in the Files app and “Save Video”."),
     ("cant_play", "Dieses Handy kann den Clip nicht abspielen (AV1 nach „Speicher sparen“). Am PC oder auf neueren Handys (iPhone 15 Pro und neuer) geht es.",
      "This phone cannot play the clip (AV1 after “Save space”). It plays on the PC and on newer phones (iPhone 15 Pro and later)."),
+    ("offline_away", "Keine Verbindung zu deinem PC. Ist er an und läuft ClipTool?", "No connection to your PC. Is it on and ClipTool running?"),
+    ("tab_set", "Einstellungen", "Settings"),
+    ("make", "Erstellen", "Create"),
+    ("cancel", "Abbrechen", "Cancel"),
+    ("failed", "Hat nicht geklappt", "That did not work"),
+    ("gone", "Diesen Clip gibt es nicht mehr", "This clip is gone"),
+    ("ready", "Fertig", "Done"),
+    ("loading", "Lädt", "Loading"),
+    ("preparing", "Wird fürs Handy vorbereitet …", "Getting it ready for your phone …"),
+    ("share", "Teilen", "Share"),
+    ("share_now", "Jetzt teilen", "Share now"),
+    ("share_hint", "Teilen → „Video sichern“ legt den Clip in die Fotos; oder direkt zu TikTok, Instagram, WhatsApp.",
+     "Share → “Save Video” puts the clip in Photos; or straight to TikTok, Instagram, WhatsApp."),
+    ("share_lan", "Teilen geht über den Unterwegs-Link (https). Im WLAN: „Laden“.",
+     "Sharing works through the on-the-go link (https). On Wi-Fi: “Download”."),
+    ("share_none", "Dieser Browser kann keine Videos teilen. Nimm „Laden“.", "This browser cannot share videos. Use “Download”."),
+    ("cut", "Kürzen", "Trim"),
+    ("cut_start", "Start", "Start"),
+    ("cut_end", "Ende", "End"),
+    ("cut_here", "Hier", "Here"),
+    ("cut_orig", "Original", "Original"),
+    ("cut_up", "Hochformat 9:16", "Upright 9:16"),
+    ("cut_left", "Links", "Left"),
+    ("cut_mid", "Mitte", "Middle"),
+    ("cut_right", "Rechts", "Right"),
+    ("cut_make", "Erstellen", "Create"),
+    ("cut_len", "Länge: {n} s – spiel das Video bis zur Stelle und tipp „Hier“.",
+     "Length: {n} s – play to the spot and tap “Here”."),
+    ("cut_bad", "Start und Ende passen nicht", "Start and end do not fit"),
+    ("making_cut", "Clip wird gekürzt …", "Trimming the clip …"),
+    ("rename", "Umbenennen", "Rename"),
+    ("rename_q", "Neuer Name:", "New name:"),
+    ("renamed", "Umbenannt", "Renamed"),
+    ("delete", "Löschen", "Delete"),
+    ("delete_q", "Clip löschen? Er kommt am PC in den Papierkorb.", "Delete this clip? It goes to the recycle bin on the PC."),
+    ("deleted", "In den Papierkorb verschoben", "Moved to the recycle bin"),
+    ("recap", "Rückblick der letzten Session", "Recap of the last session"),
+    ("recap_sub", "Die besten Momente als Video im Hochformat", "The best moments as an upright video"),
+    ("making_recap", "Rückblick wird erstellt …", "Making the recap …"),
+    ("montage", "Montage aus Favoriten", "Montage of favorites"),
+    ("montage_sub", "{n} Favoriten, im Takt der Musik aus ClipTool", "{n} favorites, on the beat of the music set in ClipTool"),
+    ("montage_none", "Markiere zuerst mindestens 2 Clips mit ★", "First mark at least 2 clips with ★"),
+    ("making_montage", "Montage wird erstellt …", "Making the montage …"),
+    ("q_title", "Videoqualität", "Video quality"),
+    ("q_auto", "Automatisch", "Automatic"),
+    ("q_orig", "Original", "Original"),
+    ("q_small", "Handy 720p", "Phone 720p"),
+    ("q_auto_lan", "Im WLAN gerade das Original, unterwegs die kleinere Handy-Fassung.",
+     "On Wi-Fi the original (now), on the go the smaller phone version."),
+    ("q_auto_away", "Unterwegs gerade die Handy-Fassung (720p): startet schneller und spart mobile Daten.",
+     "On the go the phone version (720p, now): starts faster and saves mobile data."),
+    ("q_small_hint", "Immer die Handy-Fassung (720p). Der PC macht sie beim ersten Ansehen, danach geht es sofort.",
+     "Always the phone version (720p). The PC makes it the first time, then it starts at once."),
+    ("q_orig_hint", "Immer das Original in voller Qualität. Unterwegs braucht das viel mobile Daten.",
+     "Always the original in full quality. On the go that uses a lot of mobile data."),
+    ("push_title", "Benachrichtigungen", "Notifications"),
+    ("push_off", "Aus", "Off"),
+    ("push_on_all", "An – bei jedem neuen Clip", "On – for every new clip"),
+    ("push_on_best", "An – bei Highlights (Ace, Clutch, Multi-Kills)", "On – for highlights (ace, clutch, multi-kills)"),
+    ("push_all", "Alle Clips", "All clips"),
+    ("push_best", "Nur Highlights", "Highlights only"),
+    ("push_on", "Einschalten", "Turn on"),
+    ("push_test", "Test senden", "Send a test"),
+    ("push_disable", "Ausschalten", "Turn off"),
+    ("push_ready", "Benachrichtigungen sind an", "Notifications are on"),
+    ("push_sent", "Gesendet – gleich kommt die Nachricht", "Sent – the notification is on its way"),
+    ("push_denied", "Benachrichtigungen sind in den iPhone-Einstellungen für ClipTool aus", "Notifications are off for ClipTool in the phone's settings"),
+    ("push_hint", "Der PC meldet sich direkt bei deinem Handy, auch wenn ClipTool am Handy zu ist.",
+     "The PC notifies your phone directly, also when ClipTool is closed on the phone."),
+    ("push_need_away", "Geht nur über den Unterwegs-Link (https): QR-Code in ClipTool scannen, wenn „Unterwegs“ eingerichtet ist.",
+     "Works only through the on-the-go link (https): scan the QR code in ClipTool once “On the go” is set up."),
+    ("push_need_app", "iPhone: Erst in Safari Teilen → „Zum Home-Bildschirm“, dann ClipTool von dort öffnen (iOS 16.4 oder neuer).",
+     "iPhone: first Share → “Add to Home Screen” in Safari, then open ClipTool from there (iOS 16.4 or later)."),
+    ("push_test_body", "Test von ClipTool: Benachrichtigungen kommen an.", "Test from ClipTool: notifications arrive."),
+    ("push_gone", "Das Handy ist nicht mehr angemeldet. Schalte die Benachrichtigungen neu ein.",
+     "This phone is no longer signed up. Turn notifications on again."),
+    ("push_fail", "Senden hat nicht geklappt", "Sending failed"),
+    ("conn_title", "Verbindung", "Connection"),
+    ("conn_lan", "Über dein WLAN, direkt mit dem PC.", "Through your Wi-Fi, straight to the PC."),
+    ("conn_away", "Über deinen Unterwegs-Server: geht überall, solange der PC an ist.",
+     "Through your on-the-go server: works anywhere while the PC is on."),
 ];
 
 fn tr(lang: Lang, key: &str) -> &'static str {
@@ -440,7 +521,11 @@ fn serve(listener: TcpListener, shared: Arc<Shared>) {
                 active.fetch_add(1, Ordering::SeqCst);
                 let (s, a) = (shared.clone(), active.clone());
                 let spawned = std::thread::Builder::new().name("remote-conn".into()).spawn(move || {
+                    let end = stream.try_clone().ok();
                     let _ = handle(stream, &s);
+                    if let Some(st) = end {
+                        crate::phone::finish(&st);
+                    }
                     a.fetch_sub(1, Ordering::SeqCst);
                 });
                 if spawned.is_err() {
@@ -475,13 +560,34 @@ impl ClipEntry {
     }
 }
 
+/// Longer work for the phone, done on the PC while the phone asks how it goes.
+#[derive(Debug)]
+pub enum Work {
+    /// The phone version (720p) of a clip.
+    Small(PathBuf),
+    /// A part of a clip as a new clip, as it is or upright (9:16; `x`: where, 0 left to 1 right).
+    Cut { path: PathBuf, start: f64, end: f64, upright: bool, x: f64 },
+    /// The recap of the last session.
+    Recap,
+    /// A montage of these clips, in this order.
+    Montage(Vec<PathBuf>),
+}
+
+/// Does the work; Ok(the file made).
+pub type WorkFn = Arc<dyn Fn(Work) -> Result<PathBuf, String> + Send + Sync>;
+
 /// What the gallery needs from the app: the clips (newest first), a preview picture of a clip
-/// (made if missing), and setting a favorite.
+/// (made if missing), setting a favorite, the phone version of a clip (if made), longer work,
+/// deleting (to the recycle bin) and renaming (the part after game and time; Ok(new path)).
 #[derive(Clone)]
 pub struct Library {
     pub list: Arc<dyn Fn() -> Vec<ClipEntry> + Send + Sync>,
     pub thumb: Arc<dyn Fn(&Path) -> Option<PathBuf> + Send + Sync>,
     pub favorite: Arc<dyn Fn(&Path, bool) + Send + Sync>,
+    pub small: Arc<dyn Fn(&Path) -> Option<PathBuf> + Send + Sync>,
+    pub work: WorkFn,
+    pub delete: Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>,
+    pub rename: Arc<dyn Fn(&Path, &str) -> Result<PathBuf, String> + Send + Sync>,
 }
 
 static LIBRARY: Mutex<Option<Library>> = Mutex::new(None);
@@ -515,6 +621,181 @@ fn clip(id: &str) -> Option<ClipEntry> {
     clips().into_iter().find(|c| c.id == id)
 }
 
+// ------------------------------------------------------------------- work
+#[derive(Clone, Debug, Serialize)]
+struct JobInfo {
+    id: String,
+    /// "waiting", "running", "done" or "failed".
+    state: &'static str,
+    /// The clip made (its id); for a phone version the clip itself.
+    clip: Option<String>,
+    error: Option<String>,
+}
+
+impl JobInfo {
+    fn finished(&self) -> bool {
+        matches!(self.state, "done" | "failed")
+    }
+}
+
+struct Job {
+    /// The same work asked for twice runs once.
+    key: String,
+    at: Instant,
+    info: JobInfo,
+}
+
+static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
+/// One piece of work at a time (ffmpeg, maybe next to a game); phone versions in their own line,
+/// so a montage does not hold up watching.
+static WORKING: Mutex<()> = Mutex::new(());
+static MAKING_SMALL: Mutex<()> = Mutex::new(());
+
+fn set_job(id: &str, f: impl FnOnce(&mut JobInfo)) {
+    if let Some(j) = lock(&JOBS).iter_mut().find(|j| j.info.id == id) {
+        f(&mut j.info);
+    }
+}
+
+fn job_info(id: &str) -> Option<JobInfo> {
+    lock(&JOBS).iter().find(|j| j.info.id == id).map(|j| j.info.clone())
+}
+
+/// Starts `work` in the background (or finds it running). `result`: the clip to report when done
+/// (else the file made).
+fn start_job(key: String, work: Work, result: Option<String>) -> JobInfo {
+    let mut jobs = lock(&JOBS);
+    if let Some(j) = jobs.iter().find(|j| j.key == key && !j.info.finished()) {
+        return j.info.clone();
+    }
+    jobs.retain(|j| !j.info.finished() || j.at.elapsed() < Duration::from_secs(1800));
+    while jobs.len() >= 64 {
+        let Some(i) = jobs.iter().position(|j| j.info.finished()) else { break };
+        jobs.remove(i);
+    }
+    let id = crate::phone::token().unwrap_or_else(|_| format!("{:x}", md5::compute(format!("{key}{:?}", Instant::now()))));
+    let info = JobInfo { id: id.clone(), state: "waiting", clip: None, error: None };
+    jobs.push(Job { key, at: Instant::now(), info: info.clone() });
+    drop(jobs);
+    let lib = lock(&LIBRARY).clone();
+    let small = matches!(work, Work::Small(_));
+    let job = id.clone();
+    let spawned = std::thread::Builder::new().name("phone-work".into()).spawn(move || {
+        let _turn = lock(if small { &MAKING_SMALL } else { &WORKING });
+        set_job(&job, |i| i.state = "running");
+        let res = match lib {
+            Some(l) => (l.work)(work),
+            None => Err("off".into()),
+        };
+        *lock(&LIST) = None;
+        match res {
+            Ok(p) => set_job(&job, |i| {
+                i.state = "done";
+                i.clip = Some(result.unwrap_or_else(|| ClipEntry::id_of(&p)));
+            }),
+            Err(e) => {
+                log::warn!("phone work: {e}");
+                set_job(&job, |i| {
+                    i.state = "failed";
+                    i.error = Some(e);
+                })
+            }
+        }
+    });
+    if spawned.is_err() {
+        set_job(&id, |i| i.state = "failed");
+    }
+    job_info(&id).unwrap_or(info)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Make {
+    Small(String),
+    Cut(String),
+    Recap,
+    Montage,
+}
+
+/// A value from the query string, %-decoded.
+fn param(query: &str, name: &str) -> Option<String> {
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        (k == name).then(|| unescape(v))
+    })
+}
+
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        if b[i] == b'%' && i + 3 <= b.len() {
+            if let (Some(h), Some(l)) = ((b[i + 1] as char).to_digit(16), (b[i + 2] as char).to_digit(16)) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn make(m: Make, query: &str, lang: Lang) -> Result<JobInfo, String> {
+    if lock(&LIBRARY).is_none() {
+        return Err(tr(lang, "failed").into());
+    }
+    let find = |id: &str| clip(id).ok_or_else(|| tr(lang, "gone").to_string());
+    match m {
+        Make::Small(id) => {
+            let c = find(&id)?;
+            if c.image {
+                return Err(tr(lang, "failed").into());
+            }
+            let lib = lock(&LIBRARY).clone().ok_or_else(|| tr(lang, "failed").to_string())?;
+            if (lib.small)(&c.path).is_some() {
+                return Ok(JobInfo { id: String::new(), state: "done", clip: Some(c.id), error: None });
+            }
+            Ok(start_job(format!("small:{id}"), Work::Small(c.path), Some(c.id)))
+        }
+        Make::Cut(id) => {
+            let c = find(&id)?;
+            let num = |k: &str| param(query, k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
+            let start = num("s").unwrap_or(0.0).max(0.0);
+            let end = num("e").unwrap_or(0.0);
+            let end = c.duration.map_or(end, |d| end.min(d + 0.5));
+            let upright = param(query, "up").as_deref() == Some("1");
+            let x = num("x").unwrap_or(0.5).clamp(0.0, 1.0);
+            if c.image || end - start < 0.5 {
+                return Err(tr(lang, "cut_bad").into());
+            }
+            let key = format!("cut:{id}:{start:.2}:{end:.2}:{upright}:{x:.2}");
+            Ok(start_job(key, Work::Cut { path: c.path, start, end, upright, x }, None))
+        }
+        Make::Recap => Ok(start_job("recap".into(), Work::Recap, None)),
+        Make::Montage => {
+            let ids = param(query, "ids").unwrap_or_default();
+            let mut paths = Vec::new();
+            for id in ids.split(',').filter(|s| !s.is_empty()).take(30) {
+                let c = find(id)?;
+                if !c.image && !paths.contains(&c.path) {
+                    paths.push(c.path);
+                }
+            }
+            if paths.len() < 2 {
+                return Err(tr(lang, "montage_none").into());
+            }
+            Ok(start_job(format!("montage:{ids}"), Work::Montage(paths), None))
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
     /// `/<token>` without the slash.
@@ -530,6 +811,17 @@ enum Route {
     Media(String),
     Download(String),
     Favorite(String, bool),
+    Small(String),
+    Make(Make),
+    Job(String),
+    Delete(String),
+    Rename(String),
+    Worker,
+    PushKey,
+    PushState,
+    PushOn,
+    PushOff,
+    PushTest,
 }
 
 /// None: wrong token or unknown path (404).
@@ -550,8 +842,28 @@ fn route(path: &str, token: &str) -> Option<Route> {
         "icon.svg" => Route::Icon,
         "icon.png" => Route::PngIcon,
         "clips" => Route::Clips,
+        "sw.js" => Route::Worker,
+        "push/key" => Route::PushKey,
+        "push/state" => Route::PushState,
+        "push/on" => Route::PushOn,
+        "push/off" => Route::PushOff,
+        "push/test" => Route::PushTest,
+        "make/recap" => Route::Make(Make::Recap),
+        "make/montage" => Route::Make(Make::Montage),
         _ => {
-            if let Some(id) = rest.strip_prefix("thumb/") {
+            if let Some(id) = rest.strip_prefix("small/") {
+                Route::Small(id.to_string())
+            } else if let Some(id) = rest.strip_prefix("make/small/") {
+                Route::Make(Make::Small(id.to_string()))
+            } else if let Some(id) = rest.strip_prefix("make/cut/") {
+                Route::Make(Make::Cut(id.to_string()))
+            } else if let Some(id) = rest.strip_prefix("job/") {
+                Route::Job(id.to_string())
+            } else if let Some(id) = rest.strip_prefix("delete/") {
+                Route::Delete(id.to_string())
+            } else if let Some(id) = rest.strip_prefix("rename/") {
+                Route::Rename(id.to_string())
+            } else if let Some(id) = rest.strip_prefix("thumb/") {
                 Route::Thumb(id.to_string())
             } else if let Some(id) = rest.strip_prefix("media/") {
                 Route::Media(id.to_string())
@@ -620,6 +932,74 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
             None => send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", false),
         },
         Route::Favorite(..) => not_allowed(&mut stream, "POST"),
+        Route::Make(m) if req.method == "POST" => match make(m, &req.query, shared.cfg().lang) {
+            Ok(info) => send_json(&mut stream, "200 OK", &info, false),
+            Err(message) => send_json(&mut stream, "200 OK", &serde_json::json!({ "ok": false, "message": message }), false),
+        },
+        Route::Delete(id) if req.method == "POST" => {
+            let lang = shared.cfg().lang;
+            let (Some(c), Some(lib)) = (clip(&id), lock(&LIBRARY).clone()) else {
+                return send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", false);
+            };
+            let res = (lib.delete)(&c.path);
+            *lock(&LIST) = None;
+            log::info!("phone: delete -> {}", if res.is_ok() { "ok" } else { "failed" });
+            let reply = match res {
+                Ok(()) => serde_json::json!({ "ok": true }),
+                Err(e) => serde_json::json!({ "ok": false, "message": if e.is_empty() { tr(lang, "failed").to_string() } else { e } }),
+            };
+            send_json(&mut stream, "200 OK", &reply, false)
+        }
+        Route::Rename(id) if req.method == "POST" => {
+            let (Some(c), Some(lib)) = (clip(&id), lock(&LIBRARY).clone()) else {
+                return send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", false);
+            };
+            let name = param(&req.query, "name").unwrap_or_default();
+            let res = (lib.rename)(&c.path, name.trim());
+            *lock(&LIST) = None;
+            let reply = match res {
+                Ok(p) => serde_json::json!({ "ok": true, "id": ClipEntry::id_of(&p) }),
+                Err(e) => serde_json::json!({ "ok": false, "message": e }),
+            };
+            send_json(&mut stream, "200 OK", &reply, false)
+        }
+        Route::PushOn if req.method == "POST" => {
+            let sub = crate::push::Sub {
+                endpoint: param(&req.query, "endpoint").unwrap_or_default(),
+                p256dh: param(&req.query, "p256dh").unwrap_or_default(),
+                auth: param(&req.query, "auth").unwrap_or_default(),
+                best: param(&req.query, "mode").as_deref() != Some("all"),
+            };
+            let reply = match crate::push::subscribe(sub) {
+                Ok(()) => serde_json::json!({ "ok": true }),
+                Err(e) => serde_json::json!({ "ok": false, "message": format!("{} ({e})", tr(shared.cfg().lang, "failed")) }),
+            };
+            send_json(&mut stream, "200 OK", &reply, false)
+        }
+        Route::PushOff if req.method == "POST" => {
+            let _ = crate::push::unsubscribe(&param(&req.query, "endpoint").unwrap_or_default());
+            send_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true }), false)
+        }
+        Route::PushTest if req.method == "POST" => {
+            let lang = shared.cfg().lang;
+            let msg = crate::push::Message {
+                title: "ClipTool".into(),
+                body: tr(lang, "push_test_body").into(),
+                url: "./".into(),
+                tag: "test".into(),
+            };
+            let reply = match crate::push::send_one(&param(&req.query, "endpoint").unwrap_or_default(), &msg) {
+                Ok(()) => serde_json::json!({ "ok": true }),
+                Err(e) if e == "gone" || e == "not subscribed" => {
+                    serde_json::json!({ "ok": false, "gone": true, "message": tr(lang, "push_gone") })
+                }
+                Err(e) => serde_json::json!({ "ok": false, "message": format!("{} ({e})", tr(lang, "push_fail")) }),
+            };
+            send_json(&mut stream, "200 OK", &reply, false)
+        }
+        Route::Make(_) | Route::Delete(_) | Route::Rename(_) | Route::PushOn | Route::PushOff | Route::PushTest => {
+            not_allowed(&mut stream, "POST")
+        }
         _ if !get => not_allowed(&mut stream, "GET, HEAD"),
         Route::Redirect => {
             let location = format!("/{}/", shared.token);
@@ -629,7 +1009,8 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
             let nonce = crate::phone::token().unwrap_or_default();
             let csp = format!(
                 "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; \
-                 img-src 'self'; media-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+                 img-src 'self'; media-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; \
+                 frame-ancestors 'none'"
             );
             let body = page(shared.cfg().lang, &nonce);
             send(&mut stream, "200 OK", "text/html; charset=utf-8", &csp, &[], body.as_bytes(), head)
@@ -667,6 +1048,30 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
             send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", head)
         }
         Route::Media(id) => crate::phone::send_file(&mut stream, &clip(&id).map(|c| c.path).unwrap_or_default(), &req, false, &shared.stop),
+        Route::Small(id) => {
+            let small = clip(&id).and_then(|c| (lock(&LIBRARY).clone()?.small)(&c.path));
+            match small {
+                Some(p) => crate::phone::send_file(&mut stream, &p, &req, false, &shared.stop),
+                None => send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", head),
+            }
+        }
+        Route::Job(id) => match job_info(&id) {
+            Some(info) => send_json(&mut stream, "200 OK", &info, head),
+            None => send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", head),
+        },
+        Route::Worker => {
+            let extra = [("Cache-Control", "no-cache".to_string())];
+            send(&mut stream, "200 OK", "text/javascript; charset=utf-8", CSP_NONE, &extra, WORKER.as_bytes(), head)
+        }
+        Route::PushKey => {
+            let key = crate::push::public_key().ok();
+            send_json(&mut stream, "200 OK", &serde_json::json!({ "key": key }), head)
+        }
+        Route::PushState => {
+            let sub = crate::push::subscribed(&param(&req.query, "endpoint").unwrap_or_default());
+            let reply = serde_json::json!({ "on": sub.is_some(), "best": sub.map(|s| s.best).unwrap_or(true) });
+            send_json(&mut stream, "200 OK", &reply, head)
+        }
         Route::Download(id) => crate::phone::send_file(&mut stream, &clip(&id).map(|c| c.path).unwrap_or_default(), &req, true, &shared.stop),
     }
 }
@@ -706,6 +1111,19 @@ fn run_action(shared: &Shared, action: Action) -> (&'static str, Reply) {
 const ICON: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 96 96\">\
 <rect width=\"96\" height=\"96\" rx=\"22\" fill=\"#0b0b0e\"/><circle cx=\"48\" cy=\"48\" r=\"27\" fill=\"#ff5266\"/>\
 <path d=\"M41 35v26l21-13z\" fill=\"#fff\"/></svg>";
+
+/// The phone app's service worker: shows the notifications ClipTool sends (Web Push) and opens
+/// the clip on a tap.
+const WORKER: &str = r#"self.addEventListener('install',()=>self.skipWaiting());
+self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
+self.addEventListener('push',e=>{let d={};try{d=e.data?e.data.json():{}}catch(x){d={body:e.data?e.data.text():''}}
+e.waitUntil(self.registration.showNotification(d.title||'ClipTool',{body:d.body||'',tag:d.tag||undefined,icon:'icon.png',badge:'icon.png',data:{url:d.url||'./'}}))});
+self.addEventListener('notificationclick',e=>{e.notification.close();
+const url=new URL((e.notification.data&&e.notification.data.url)||'./',self.registration.scope).href;
+e.waitUntil(self.clients.matchAll({type:'window',includeUncontrolled:true}).then(ws=>{
+for(const w of ws){if(w.url.startsWith(self.registration.scope)&&'focus' in w){return w.focus().then(f=>(f||w).navigate?(f||w).navigate(url):null).catch(()=>null)}}
+return self.clients.openWindow(url)}))});
+"#;
 
 /// Home screen icon of iPhones (they take no SVG).
 const ICON_PNG: &[u8] = include_bytes!("../../ui/icon.png");
@@ -765,12 +1183,18 @@ main{max-width:720px;margin:0 auto;padding:calc(14px + env(safe-area-inset-top))
 header{display:flex;align-items:center;gap:10px;margin:4px 2px 14px}
 .logo{width:28px;height:28px;border-radius:8px;background:var(--acc);display:grid;place-items:center;flex:none}
 .logo svg{width:14px;height:14px}
-.brand{font-weight:700;font-size:18px}.brand small{color:var(--fg2);font-weight:500;font-size:14px;margin-left:6px}
+.brand{font-weight:700;font-size:18px;min-width:0}.brand small{color:var(--fg2);font-weight:500;font-size:14px;margin-left:6px}
+.hbtn{margin-left:auto;appearance:none;border:1px solid var(--line2);background:var(--s1);color:var(--fg);font:inherit;font-size:14px;font-weight:600;
+padding:7px 13px;border-radius:18px;display:flex;align-items:center;gap:6px;flex:none}
+.hbtn svg{width:16px;height:16px}
 .card{background:var(--s1);border:1px solid var(--line);border-radius:18px;padding:14px 16px;margin-bottom:14px;transition:opacity .2s}
+.card h2{font-size:16px;margin:0 0 4px}
+.card p{color:var(--fg2);font-size:13.5px;margin:6px 0 0}
 .row{display:flex;align-items:center;gap:10px;min-height:26px}
 .dot{width:12px;height:12px;border-radius:50%;background:var(--fg3);flex:none}
 .dot.on{background:var(--acc);animation:pulse 1.6s infinite}
 .dot.wait{background:var(--gold)}
+.dot.ok{background:var(--ok)}
 @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(255,82,102,.55)}70%{box-shadow:0 0 0 9px rgba(255,82,102,0)}100%{box-shadow:0 0 0 0 rgba(255,82,102,0)}}
 #state{font-weight:600}
 .live{margin-left:auto;background:var(--acc);color:#fff;font-weight:700;font-size:12px;padding:3px 8px;border-radius:7px;
@@ -799,12 +1223,26 @@ box-shadow:0 10px 30px rgba(255,82,102,.28)}
 .wide{grid-column:1/-1}
 .toast{position:fixed;left:50%;bottom:calc(84px + env(safe-area-inset-bottom));transform:translate(-50%,16px);width:max-content;
 max-width:calc(100% - 32px);background:#232329;border:1px solid var(--line2);color:var(--fg);padding:12px 16px;border-radius:14px;
-font-size:15px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;box-shadow:0 14px 34px rgba(0,0,0,.5);text-align:center;z-index:30}
+font-size:15px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;box-shadow:0 14px 34px rgba(0,0,0,.5);text-align:center;z-index:40}
 .toast.show{opacity:1;transform:translate(-50%,0)}
 .toast.bad{border-color:var(--acc);color:#ffd5da}
 .off .card{opacity:.75}
 [hidden]{display:none!important}
+.spin{width:16px;height:16px;border-radius:50%;border:2px solid rgba(255,255,255,.2);border-top-color:var(--acc);animation:spin .8s linear infinite;flex:none}
+@keyframes spin{to{transform:rotate(360deg)}}
+/* buttons in a row, one chosen */
+.seg{display:flex;background:var(--s0);border:1px solid var(--line);border-radius:12px;padding:3px;gap:3px;margin-top:10px}
+.seg button{flex:1;appearance:none;border:0;background:none;color:var(--fg2);font:inherit;font-size:14px;font-weight:600;padding:8px 4px;border-radius:9px;min-width:0}
+.seg button.on{background:var(--s2);color:var(--fg)}
+.act{appearance:none;border:1px solid var(--line2);background:var(--s2);color:var(--fg);border-radius:12px;font:inherit;font-weight:600;
+font-size:15px;min-height:44px;padding:8px 14px}
+.act.main{background:var(--acc);border-color:var(--acc);color:#fff}
+.act:disabled{opacity:.4}
+.acts{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap}
+.acts .act{flex:1}
 /* gallery */
+.jobs{display:flex;align-items:center;gap:10px;background:var(--s1);border:1px solid var(--line2);border-radius:14px;padding:10px 14px;
+margin:0 0 12px;font-size:14px;font-weight:600}
 .filters{display:flex;gap:8px;overflow-x:auto;margin:0 -16px 12px;padding:2px 16px 4px;scrollbar-width:none}
 .filters::-webkit-scrollbar{display:none}
 .chip{flex:none;appearance:none;border:1px solid var(--line2);background:transparent;color:var(--fg2);font:inherit;font-size:14px;font-weight:600;
@@ -829,28 +1267,52 @@ padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
 .vtop{display:flex;align-items:center;gap:10px;padding:10px 12px}
 .vclose{appearance:none;border:0;background:rgba(255,255,255,.12);color:#fff;width:38px;height:38px;border-radius:50%;font-size:20px;flex:none}
 .vtitle{font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.vmedia{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}
+.vmedia{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;position:relative}
 .vmedia video,.vmedia img{width:100%;max-height:100%;background:#000}
-.vbar{padding:12px 16px 16px;background:linear-gradient(transparent,rgba(0,0,0,.6))}
+.vload{position:absolute;inset:auto 16px;display:flex;align-items:center;justify-content:center;gap:10px;background:rgba(20,20,24,.9);
+border:1px solid var(--line2);border-radius:14px;padding:12px 14px;font-size:14px;font-weight:600}
+.vbar{padding:12px 16px 14px;background:linear-gradient(transparent,rgba(0,0,0,.6))}
 .vmeta{color:var(--fg2);font-size:13px;margin-bottom:10px}
-.vbtns{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.vbtn{appearance:none;border:1px solid var(--line2);background:var(--s1);color:var(--fg);border-radius:14px;font:inherit;font-weight:600;
-min-height:48px;display:flex;align-items:center;justify-content:center;gap:8px;text-decoration:none}
+.vbtns{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+.vbtn{appearance:none;border:1px solid var(--line2);background:var(--s1);color:var(--fg);border-radius:14px;font:inherit;font-weight:600;font-size:13px;
+min-height:58px;padding:6px 4px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;text-decoration:none;min-width:0}
+.vbtn svg{width:20px;height:20px;flex:none}
+.vbtn span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
 .vbtn.on{color:var(--gold);border-color:rgba(255,197,61,.5)}
+.vbtn.ready{background:var(--acc);border-color:var(--acc);color:#fff}
+.vbtn.bad{color:#ff9aa6}
+.vbtn:disabled{opacity:.4}
 .vhint{color:var(--fg3);font-size:12.5px;margin:10px 0 0}
 .verr{color:#ffd5da;background:rgba(255,82,102,.15);border:1px solid rgba(255,82,102,.4);border-radius:12px;padding:10px 12px;font-size:14px;margin:0 16px}
+.cut{background:var(--s1);border:1px solid var(--line2);border-radius:16px;padding:12px}
+.cutrow{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:10px;margin-bottom:8px}
+.cutrow b{font-variant-numeric:tabular-nums;font-size:17px}
+.cutrow span{color:var(--fg3);font-size:13px}
+.cutlen{color:var(--fg2);font-size:13px;margin-top:8px}
+/* sheet */
+.sheetbg{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:30;display:flex;align-items:flex-end;justify-content:center}
+.sheet{width:100%;max-width:720px;background:var(--s1);border:1px solid var(--line2);border-radius:20px 20px 0 0;
+padding:16px 16px calc(16px + env(safe-area-inset-bottom))}
+.sheet h2{font-size:17px;margin:2px 4px 12px}
+.opt{appearance:none;width:100%;text-align:left;border:1px solid var(--line);background:var(--s0);color:var(--fg);font:inherit;border-radius:14px;
+padding:12px 14px;margin-bottom:10px;display:block}
+.opt b{display:block;font-size:15.5px}
+.opt span{color:var(--fg2);font-size:13px}
+.opt:disabled{opacity:.45}
 /* tab bar */
-.tabs{position:fixed;left:0;right:0;bottom:0;display:flex;justify-content:center;gap:8px;padding:8px 16px calc(8px + env(safe-area-inset-bottom));
+.tabs{position:fixed;left:0;right:0;bottom:0;display:flex;justify-content:center;gap:4px;padding:8px 12px calc(8px + env(safe-area-inset-bottom));
 background:rgba(11,11,14,.92);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border-top:1px solid var(--line);z-index:10}
 .tab{appearance:none;border:0;background:none;color:var(--fg3);font:inherit;font-size:12px;font-weight:600;display:flex;flex-direction:column;
-align-items:center;gap:3px;padding:4px 18px;min-width:96px}
+align-items:center;gap:3px;padding:4px 10px;min-width:92px}
 .tab svg{width:24px;height:24px}
 .tab.on{color:var(--acc)}
 </style></head>
 <body>
 <main id="v-clips">
 <header><div class="logo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z" fill="#fff"/></svg></div>
-<div class="brand">ClipTool<small>{{tab_clips}}</small></div></header>
+<div class="brand">ClipTool<small>{{tab_clips}}</small></div>
+<button class="hbtn" id="mk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>{{make}}</button></header>
+<div class="jobs" id="jobs" hidden><span class="spin"></span><span id="jobt"></span></div>
 <div class="filters" id="filters"></div>
 <div class="gallery" id="gallery"></div>
 <p class="empty" id="empty" hidden>{{empty}}</p>
@@ -877,17 +1339,52 @@ align-items:center;gap:3px;padding:4px 18px;min-width:96px}
 <button class="btn wide" data-a="stream" id="b-stream" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M8.2 8.2a5.4 5.4 0 0 0 0 7.6m7.6-7.6a5.4 5.4 0 0 1 0 7.6M5.1 5.1a9.8 9.8 0 0 0 0 13.8m13.8-13.8a9.8 9.8 0 0 1 0 13.8"/></svg><span>{{stream}}</span></button>
 </div>
 </main>
+<main id="v-set" hidden>
+<header><div class="logo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z" fill="#fff"/></svg></div>
+<div class="brand">ClipTool<small>{{tab_set}}</small></div></header>
+<section class="card"><h2>{{q_title}}</h2>
+<div class="seg" id="qseg"><button data-q="auto">{{q_auto}}</button><button data-q="orig">{{q_orig}}</button><button data-q="small">{{q_small}}</button></div>
+<p id="qhint"></p></section>
+<section class="card"><h2>{{push_title}}</h2>
+<div class="row"><span class="dot" id="pdot"></span><span id="pstate">{{push_off}}</span></div>
+<div id="pctl"><div class="seg" id="pseg"><button data-p="all">{{push_all}}</button><button data-p="best">{{push_best}}</button></div>
+<div class="acts"><button class="act main" id="pon">{{push_on}}</button><button class="act" id="ptest" hidden>{{push_test}}</button><button class="act" id="poff" hidden>{{push_disable}}</button></div></div>
+<p id="phint"></p></section>
+<section class="card"><h2>{{conn_title}}</h2><p id="conn"></p></section>
+</main>
 <div class="viewer" id="viewer" hidden>
 <div class="vtop"><button class="vclose" id="vclose" aria-label="{{close}}">&#x2715;</button><div class="vtitle" id="vtitle"></div></div>
-<div class="vmedia"><video id="vvideo" controls playsinline preload="metadata"></video><img id="vimg" alt="" hidden></div>
+<div class="vmedia"><video id="vvideo" controls playsinline preload="metadata"></video><img id="vimg" alt="" hidden>
+<div class="vload" id="vload" hidden><span class="spin"></span><span>{{preparing}}</span></div></div>
 <p class="verr" id="verr" hidden>{{cant_play}}</p>
 <div class="vbar"><div class="vmeta" id="vmeta"></div>
-<div class="vbtns"><button class="vbtn" id="vfav">&#9733; <span>{{favorite}}</span></button><a class="vbtn" id="vdl" download>&#8681; <span>{{download}}</span></a></div>
-<p class="vhint">{{save_hint}}</p></div>
+<div id="vmain"><div class="vbtns">
+<button class="vbtn" id="vfav"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3.5 2.6 5.4 5.9.8-4.3 4.1 1 5.9L12 16.9l-5.2 2.8 1-5.9-4.3-4.1 5.9-.8z"/></svg><span>{{favorite}}</span></button>
+<button class="vbtn" id="vshare"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3m-4 4 4-4 4 4M6 11H5v10h14V11h-1"/></svg><span id="vsharet">{{share}}</span></button>
+<a class="vbtn" id="vdl" download><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg><span>{{download}}</span></a>
+<button class="vbtn" id="vcut"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.1 15.9M14.5 14.5 20 20M8.1 8.1 12 12"/></svg><span>{{cut}}</span></button>
+<button class="vbtn" id="vren"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg><span>{{rename}}</span></button>
+<button class="vbtn bad" id="vdel"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13"/></svg><span>{{delete}}</span></button>
+</div><p class="vhint" id="vhint"></p></div>
+<div class="cut" id="cutp" hidden>
+<div class="cutrow"><span>{{cut_start}}</span><b id="cst">0:00</b><button class="act" id="cs">{{cut_here}}</button></div>
+<div class="cutrow"><span>{{cut_end}}</span><b id="cen">0:00</b><button class="act" id="ce">{{cut_here}}</button></div>
+<div class="seg" id="cfmt"><button data-f="0">{{cut_orig}}</button><button data-f="1">{{cut_up}}</button></div>
+<div class="seg" id="cpos" hidden><button data-x="0">{{cut_left}}</button><button data-x="0.5">{{cut_mid}}</button><button data-x="1">{{cut_right}}</button></div>
+<div class="cutlen" id="clen"></div>
+<div class="acts"><button class="act" id="cno">{{cancel}}</button><button class="act main" id="cgo">{{cut_make}}</button></div>
+</div></div>
 </div>
+<div class="sheetbg" id="sheet" hidden><div class="sheet" role="dialog" aria-modal="true">
+<h2>{{make}}</h2>
+<button class="opt" id="mrecap"><b>{{recap}}</b><span>{{recap_sub}}</span></button>
+<button class="opt" id="mmont"><b>{{montage}}</b><span id="mmonts"></span></button>
+<button class="act" id="mno" style="width:100%">{{cancel}}</button>
+</div></div>
 <nav class="tabs">
 <button class="tab on" data-v="clips"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9.5v5l4.5-2.5z" fill="currentColor"/></svg>{{tab_clips}}</button>
 <button class="tab" data-v="remote"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="7" y="2.5" width="10" height="19" rx="3"/><circle cx="12" cy="8" r="2"/><path d="M10 14h4M10 17h4"/></svg>{{title}}</button>
+<button class="tab" data-v="set"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>{{tab_set}}</button>
 </nav>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script nonce="{{nonce}}">
@@ -897,8 +1394,13 @@ const $=id=>document.getElementById(id);
 let timer=0,toastTimer=0,inflight=false,online=true,expired=false,view='clips';
 const two=n=>String(n).padStart(2,'0');
 const fmt=s=>{s=Math.max(0,Math.floor(s));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return h?h+':'+two(m)+':'+two(x):m+':'+two(x)};
+const q=o=>Object.entries(o).map(([k,v])=>k+'='+encodeURIComponent(v)).join('&');
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function toast(msg,bad){const t=$('toast');t.textContent=msg;t.classList.toggle('bad',!!bad);t.classList.add('show');
-clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('show'),2600)}
+clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('show'),3000)}
+/* JSON from the PC; {status, json} (json null when there is none). */
+async function api(path,method){const r=await fetch(path,{method:method||'GET',cache:'no-store'});let j=null;try{j=await r.json()}catch(e){}
+if(r.status===404&&!j&&!path.startsWith('job/')){expired=true}return {status:r.status,j}}
 function setOnline(on){online=on;document.body.classList.toggle('off',!on);
 document.querySelectorAll('.btn').forEach(b=>b.disabled=!on)}
 function label(a,text,on){const b=$('b-'+a);b.querySelector('span').textContent=text;b.classList.toggle('on',!!on)}
@@ -927,7 +1429,7 @@ try{const r=await fetch('status',{cache:'no-store',signal:AbortSignal.timeout?Ab
 if(r.status===404){expired=true;lost(T.expired,'');return}
 if(!r.ok)throw new Error(r.status);
 render(await r.json());setOnline(true)}
-catch(e){lost(T.offline,T.offline_hint)}
+catch(e){lost(T.offline,lan?T.offline_hint:T.offline_away)}
 finally{inflight=false;if(!expired&&view==='remote')timer=setTimeout(poll,1000)}}
 document.querySelectorAll('.btn[data-a]').forEach(b=>b.addEventListener('click',async()=>{
 if(b.classList.contains('busy')||!online)return;
@@ -938,6 +1440,22 @@ let j=null;try{j=await r.json()}catch(e){}
 if(j)toast(j.message||(j.ok?T.done:T.offline),!j.ok);else if(r.status===404){expired=true;lost(T.expired,'')}else toast(T.offline,true)}
 catch(e){toast(T.offline,true)}
 finally{b.classList.remove('busy');poll()}}));
+/* ---- home network or on the go (through the relay server) */
+const lan=/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|169\.254\.|localhost$|\[?f[cd]|\[?fe80)|\.local$/i.test(location.hostname);
+let quality=localStorage.getItem('ct-quality')||'auto';
+const wantSmall=()=>quality==='small'||(quality==='auto'&&!lan);
+/* ---- work on the PC (phone version, cut, recap, montage): started, then asked how it goes */
+const running=new Map();let jobSeq=0;
+function showJobs(){const l=[...running.values()].filter(x=>x);$('jobs').hidden=!l.length;if(l.length)$('jobt').textContent=l[l.length-1]}
+async function runJob(path,text){const n=++jobSeq;
+try{let {j,status}=await api(path,'POST');if(!j)throw new Error(status===404?T.gone:T.offline);
+if(j.ok===false)throw new Error(j.message||T.failed);
+running.set(n,text);showJobs();
+for(let tries=0;j.state==='waiting'||j.state==='running';tries++){await sleep(tries<10?700:1500);
+let r;try{r=await api('job/'+j.id)}catch(e){if(tries>400)throw new Error(T.offline);continue}
+if(!r.j)throw new Error(T.failed);j=r.j}
+if(j.state!=='done')throw new Error(j.error||T.failed);return j.clip}
+finally{running.delete(n);showJobs()}}
 /* ---- gallery */
 let clips=[],filter='*',listAt=0;
 const loc=document.documentElement.lang==='de'?'de-DE':'en-GB';
@@ -952,6 +1470,7 @@ const seen=new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){
 function shown(){return clips.filter(c=>filter==='*'||(filter==='fav'?c.favorite:c.game===filter))}
 function renderFilters(){
 const games=[...new Set(clips.map(c=>c.game))].sort((a,b)=>(a||T.other).localeCompare(b||T.other));
+if(filter!=='*'&&filter!=='fav'&&!games.includes(filter))filter='*';
 const box=$('filters');box.replaceChildren();
 const add=(v,text)=>{const b=el('button','chip'+(filter===v?' on':''),text);b.onclick=()=>{filter=v;renderFilters();renderGallery()};box.append(b)};
 add('*',T.all);if(clips.some(c=>c.favorite))add('fav','★ '+T.favs);
@@ -970,30 +1489,137 @@ g.append(t)}}
 async function loadClips(force){
 if(!force&&Date.now()-listAt<15000)return;
 try{const r=await fetch('clips',{cache:'no-store'});if(r.status===404){expired=true;toast(T.expired,true);return}
-clips=await r.json();listAt=Date.now();renderFilters();renderGallery()}catch(e){toast(T.offline,true)}}
+if(!r.ok)throw new Error(r.status);
+clips=await r.json();listAt=Date.now();renderFilters();renderGallery();openFromHash()}catch(e){toast(lan?T.offline:T.offline_away,true)}}
+function openFromHash(){const m=location.hash.match(/clip=([0-9a-f]{32})/);if(!m)return;
+history.replaceState(null,'',location.pathname);const c=clips.find(x=>x.id===m[1]);if(c){show('clips');open(c)}}
+addEventListener('hashchange',()=>loadClips(true));
 /* ---- viewer */
-let current=null;
-function open(c){current=c;$('vtitle').textContent=c.title||T.other;
+let current=null,openSeq=0,small=false,share=null;
+function open(c,again){current=c;const n=++openSeq;small=false;share=null;
+$('vtitle').textContent=c.title||T.other;
 $('vmeta').textContent=when(c.date)+' · '+size(c.size)+(c.duration?' · '+fmt(c.duration):'');
-const v=$('vvideo'),img=$('vimg');$('verr').hidden=true;
-v.hidden=c.image;img.hidden=!c.image;
-if(c.image){img.src='media/'+c.id}else{v.src='media/'+c.id;v.play().catch(()=>{})}
+const v=$('vvideo'),img=$('vimg');$('verr').hidden=true;$('vload').hidden=true;
+v.hidden=c.image;img.hidden=!c.image;$('vcut').disabled=c.image;
+showCut(false);markFav();shareLabel(T.share,false);
+$('vhint').textContent=canShare()?T.share_hint:T.save_hint;
+if(c.image){v.removeAttribute('src');img.src='media/'+c.id}
+else if(wantSmall())playSmall(c,n);
+else{v.src='media/'+c.id;v.play().catch(()=>{})}
 $('vdl').href='download/'+c.id;
-markFav();$('viewer').hidden=false;history.pushState({v:1},'')}
-function close(){const v=$('vvideo');v.pause();v.removeAttribute('src');v.load();$('vimg').removeAttribute('src');$('viewer').hidden=true;current=null}
+if(!again){$('viewer').hidden=false;history.pushState({v:1},'')}}
+async function playSmall(c,n){const v=$('vvideo');small=true;$('vload').hidden=false;
+try{await runJob('make/small/'+c.id,null);if(n!==openSeq)return;v.src='small/'+c.id;v.play().catch(()=>{})}
+catch(e){if(n!==openSeq)return;toast(e.message,true);small=false;v.src='media/'+c.id}
+finally{if(n===openSeq)$('vload').hidden=true}}
+function close(){openSeq++;const v=$('vvideo');v.pause();v.removeAttribute('src');v.load();$('vimg').removeAttribute('src');$('viewer').hidden=true;current=null;share=null}
 function markFav(){$('vfav').classList.toggle('on',!!(current&&current.favorite))}
-$('vvideo').addEventListener('error',()=>{if(current&&!current.image)$('verr').hidden=false});
+/* The original does not play (AV1 on an older phone): the phone version does. */
+$('vvideo').addEventListener('error',()=>{if(!current||current.image||!$('vvideo').getAttribute('src'))return;
+if(!small)playSmall(current,openSeq);else $('verr').hidden=false});
 $('vclose').onclick=()=>history.back();
 addEventListener('popstate',()=>{if(!$('viewer').hidden)close()});
-$('vfav').onclick=async()=>{if(!current)return;const on=!current.favorite;
-try{const r=await fetch('favorite/'+current.id+'/'+(on?'on':'off'),{method:'POST'});if(!r.ok)throw 0;
-current.favorite=on;markFav();renderFilters();renderGallery();if(navigator.vibrate)navigator.vibrate(20)}catch(e){toast(T.offline,true)}};
+$('vfav').onclick=async()=>{if(!current)return;const c=current,on=!c.favorite;
+try{const r=await fetch('favorite/'+c.id+'/'+(on?'on':'off'),{method:'POST'});if(!r.ok)throw 0;
+c.favorite=on;markFav();renderFilters();renderGallery();if(navigator.vibrate)navigator.vibrate(20)}catch(e){toast(T.offline,true)}};
+/* After a change on the PC: the new list, and this clip again (its id may have changed). */
+async function reopen(id){await loadClips(true);const n=clips.find(x=>x.id===id);if(n){if($('viewer').hidden)open(n);else open(n,true)}return n}
+$('vren').onclick=async()=>{if(!current)return;const c=current;const parts=(c.title||'').split(' · ');
+const old=parts.length>1?parts.slice(1).join(' · '):(c.title||'');
+const name=prompt(T.rename_q,old);if(name==null||!name.trim()||name.trim()===old)return;
+try{const {j}=await api('rename/'+c.id+'?'+q({name:name.trim()}),'POST');if(!j||!j.ok)throw new Error(j&&j.message||T.failed);
+if(current===c)await reopen(j.id);toast(T.renamed)}catch(e){toast(e.message,true)}};
+$('vdel').onclick=async()=>{if(!current)return;const c=current;if(!confirm(T.delete_q))return;
+try{const {j}=await api('delete/'+c.id,'POST');if(!j||!j.ok)throw new Error(j&&j.message||T.failed);
+clips=clips.filter(x=>x.id!==c.id);if(current===c)history.back();renderFilters();renderGallery();toast(T.deleted)}catch(e){toast(e.message,true)}};
+/* ---- share: first the file onto the phone, then the share sheet (it needs a fresh tap) */
+function canShare(){try{return !!(window.isSecureContext&&navigator.canShare&&navigator.canShare({files:[new File([''],'a.mp4',{type:'video/mp4'})]}))}catch(e){return false}}
+function shareLabel(text,ready){$('vsharet').textContent=text;$('vshare').classList.toggle('ready',!!ready)}
+async function fetchFile(url,progress){const r=await fetch(url);if(!r.ok)throw new Error(T.failed);
+const total=+r.headers.get('content-length')||0;const type=r.headers.get('content-type')||'';
+if(!r.body||!total)return new Blob([await r.arrayBuffer()],{type});
+const reader=r.body.getReader(),parts=[];let got=0;
+for(;;){const {done,value}=await reader.read();if(done)break;parts.push(value);got+=value.length;progress(Math.min(99,Math.floor(got*100/total)))}
+return new Blob(parts,{type})}
+const fileName=c=>((c.title||'ClipTool').replace(/[\\/:*?"<>|·]+/g,' ').replace(/\s+/g,' ').trim()||'ClipTool')+(c.image?'.png':'.mp4');
+$('vshare').onclick=async()=>{if(!current)return;const c=current;
+if(share&&share.id===c.id&&share.file){try{await navigator.share({files:[share.file]})}catch(e){if(e.name!=='AbortError')toast(T.failed,true)}return}
+if(!canShare()){toast(lan?T.share_lan:T.share_none,true);return}
+if(share)return;share={id:c.id};shareLabel(T.loading+' …');
+try{let src='media/'+c.id;
+if(!c.image&&(c.size>80e6||wantSmall())){await runJob('make/small/'+c.id,null);src='small/'+c.id}
+const blob=await fetchFile(src,p=>{if(current===c)shareLabel(T.loading+' '+p+' %')});
+if(current!==c)return;
+share.file=new File([blob],fileName(c),{type:c.image?'image/png':'video/mp4'});shareLabel(T.share_now,true)}
+catch(e){share=null;shareLabel(T.share);toast(e.message,true)}};
+/* ---- cut */
+let cut={s:0,e:0,up:0,x:0.5};
+function showCut(on){$('cutp').hidden=!on;$('vmain').hidden=on}
+function renderCut(){$('cst').textContent=fmt(cut.s);$('cen').textContent=fmt(cut.e);
+$('clen').textContent=T.cut_len.replace('{n}',Math.round(cut.e-cut.s));
+document.querySelectorAll('#cfmt button').forEach(b=>b.classList.toggle('on',+b.dataset.f===cut.up));
+document.querySelectorAll('#cpos button').forEach(b=>b.classList.toggle('on',+b.dataset.x===cut.x));
+$('cpos').hidden=!cut.up;$('cgo').disabled=cut.e-cut.s<0.5}
+$('vcut').onclick=()=>{if(!current||current.image)return;const v=$('vvideo');const d=isFinite(v.duration)&&v.duration>0?v.duration:(current.duration||0);
+const t=v.currentTime||0;cut={s:Math.max(0,t>1?t-1:0),e:d,up:0,x:0.5};if(cut.e-cut.s<1)cut.s=0;showCut(true);renderCut()};
+$('cs').onclick=()=>{cut.s=Math.max(0,Math.min($('vvideo').currentTime||0,cut.e-0.5));renderCut()};
+$('ce').onclick=()=>{cut.e=Math.max($('vvideo').currentTime||0,cut.s+0.5);renderCut()};
+document.querySelectorAll('#cfmt button').forEach(b=>b.onclick=()=>{cut.up=+b.dataset.f;renderCut()});
+document.querySelectorAll('#cpos button').forEach(b=>b.onclick=()=>{cut.x=+b.dataset.x;renderCut()});
+$('cno').onclick=()=>showCut(false);
+$('cgo').onclick=async()=>{if(!current)return;const c=current;showCut(false);$('vvideo').pause();
+try{const id=await runJob('make/cut/'+c.id+'?'+q({s:cut.s.toFixed(2),e:cut.e.toFixed(2),up:cut.up,x:cut.x}),T.making_cut);
+toast(T.ready);if(current===c||$('viewer').hidden)await reopen(id);else loadClips(true)}catch(e){toast(e.message,true)}};
+/* ---- recap and montage */
+function favPick(){return clips.filter(c=>c.favorite&&!c.image&&(filter==='*'||filter==='fav'||c.game===filter)).sort((a,b)=>a.date-b.date).slice(-20)}
+$('mk').onclick=()=>{const f=favPick();$('mmont').disabled=f.length<2;
+$('mmonts').textContent=f.length<2?T.montage_none:T.montage_sub.replace('{n}',f.length);$('sheet').hidden=false};
+$('mno').onclick=()=>{$('sheet').hidden=true};
+$('sheet').onclick=e=>{if(e.target===$('sheet'))$('sheet').hidden=true};
+async function make(path,text){$('sheet').hidden=true;
+try{const id=await runJob(path,text);toast(T.ready);await reopen(id)}catch(e){toast(e.message,true)}}
+$('mrecap').onclick=()=>make('make/recap',T.making_recap);
+$('mmont').onclick=()=>{const f=favPick();if(f.length>=2)make('make/montage?'+q({ids:f.map(c=>c.id).join(',')}),T.making_montage)};
+/* ---- settings: quality */
+function renderQuality(){document.querySelectorAll('#qseg button').forEach(b=>b.classList.toggle('on',b.dataset.q===quality));
+$('qhint').textContent=quality==='auto'?(lan?T.q_auto_lan:T.q_auto_away):quality==='small'?T.q_small_hint:T.q_orig_hint}
+document.querySelectorAll('#qseg button').forEach(b=>b.onclick=()=>{quality=b.dataset.q;localStorage.setItem('ct-quality',quality);renderQuality()});
+$('conn').textContent=lan?T.conn_lan:T.conn_away;
+/* ---- settings: notifications (Web Push: https and the app on the home screen) */
+const pushCan='serviceWorker' in navigator&&'PushManager' in window&&window.isSecureContext;
+let reg=null,sub=null,pushKey=null,pushMode=localStorage.getItem('ct-push')||'best',pcKnows=false;
+const b64=s=>{s=s.replace(/-/g,'+').replace(/_/g,'/');s+='='.repeat((4-s.length%4)%4);return Uint8Array.from(atob(s),c=>c.charCodeAt(0))};
+function renderPush(){const on=!!(sub&&pcKnows);
+$('pdot').className='dot'+(on?' ok':'');
+$('pstate').textContent=on?(pushMode==='best'?T.push_on_best:T.push_on_all):T.push_off;
+document.querySelectorAll('#pseg button').forEach(b=>b.classList.toggle('on',b.dataset.p===pushMode));
+$('pctl').hidden=!pushCan||!reg;$('pon').hidden=on;$('ptest').hidden=!on;$('poff').hidden=!on;
+$('phint').textContent=!pushCan?(lan?T.push_need_away:T.push_need_app):!reg?T.push_need_app:T.push_hint}
+async function pushInit(){if(!pushCan){renderPush();return}
+try{reg=await navigator.serviceWorker.register('sw.js');sub=await reg.pushManager.getSubscription();
+const k=await api('push/key');pushKey=k.j&&k.j.key;
+if(sub){const {j}=await api('push/state?'+q({endpoint:sub.endpoint}));pcKnows=!!(j&&j.on);if(pcKnows)pushMode=j.best?'best':'all'}}
+catch(e){reg=null}renderPush()}
+async function tellPc(){const k=sub.toJSON().keys;
+const {j}=await api('push/on?'+q({endpoint:sub.endpoint,p256dh:k.p256dh,auth:k.auth,mode:pushMode}),'POST');
+if(!j||!j.ok)throw new Error(j&&j.message||T.failed);pcKnows=true}
+$('pon').onclick=async()=>{if(!reg||!pushKey){toast(T.offline,true);return}
+try{/* iPhone: subscribe straight from the tap (it asks for permission itself). */
+sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64(pushKey)});await tellPc();toast(T.push_ready)}
+catch(e){toast(Notification.permission==='denied'?T.push_denied:(T.failed+' ('+e.message+')'),true)}renderPush()};
+document.querySelectorAll('#pseg button').forEach(b=>b.onclick=async()=>{pushMode=b.dataset.p;localStorage.setItem('ct-push',pushMode);
+if(sub&&pcKnows){try{await tellPc()}catch(e){toast(e.message,true)}}renderPush()});
+$('ptest').onclick=async()=>{if(!sub)return;try{const {j}=await api('push/test?'+q({endpoint:sub.endpoint}),'POST');
+if(j&&j.ok)toast(T.push_sent);else{if(j&&j.gone){pcKnows=false;renderPush()}toast(j&&j.message||T.failed,true)}}catch(e){toast(T.offline,true)}};
+$('poff').onclick=async()=>{if(sub){try{await api('push/off?'+q({endpoint:sub.endpoint}),'POST')}catch(e){}try{await sub.unsubscribe()}catch(e){}}
+sub=null;pcKnows=false;renderPush()};
 /* ---- tabs */
-function show(v){view=v;$('v-clips').hidden=v!=='clips';$('v-remote').hidden=v!=='remote';
+function show(v){view=v;$('v-clips').hidden=v!=='clips';$('v-remote').hidden=v!=='remote';$('v-set').hidden=v!=='set';
 document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.v===v));
-if(v==='remote')poll();else{clearTimeout(timer);loadClips(false)}}
+if(v==='remote')poll();else{clearTimeout(timer);if(v==='clips')loadClips(false)}}
 document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>show(t.dataset.v));
-document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(view==='remote')poll();else loadClips(false)}});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(view==='remote')poll();else if(view==='clips')loadClips(false)}});
+renderQuality();pushInit();
 show(location.hash==='#remote'?'remote':'clips');loadClips(true);
 })();
 </script>
@@ -1053,14 +1679,176 @@ mod tests {
     fn http(url: &str, method: &str, path: &str) -> Option<(u16, String, String)> {
         let rest = url.strip_prefix("http://")?;
         let addr: SocketAddr = rest[..rest.find('/')?].parse().ok()?;
-        let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).ok()?;
-        s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(15))).ok()?;
         write!(s, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").ok()?;
         let mut buf = String::new();
         s.read_to_string(&mut buf).ok()?;
         let (head, body) = buf.split_once("\r\n\r\n")?;
         let code = head.split_whitespace().nth(1)?.parse().ok()?;
         Some((code, head.to_string(), body.to_string()))
+    }
+
+    #[test]
+    fn query_values() {
+        assert_eq!(param("a=1&name=Mein%20Ace+%C3%A4&x=%zz", "name").as_deref(), Some("Mein Ace ä"));
+        assert_eq!(param("x=%zz%4", "x").as_deref(), Some("%zz%4"));
+        assert_eq!(param("a=1", "b"), None);
+        assert_eq!(param("flag", "flag").as_deref(), Some(""));
+        let t = "0123456789abcdef0123456789abcdef";
+        assert_eq!(route(&format!("/{t}/make/cut/abc"), t), Some(Route::Make(Make::Cut("abc".into()))));
+        assert_eq!(route(&format!("/{t}/make/small/abc"), t), Some(Route::Make(Make::Small("abc".into()))));
+        assert_eq!(route(&format!("/{t}/make/recap"), t), Some(Route::Make(Make::Recap)));
+        assert_eq!(route(&format!("/{t}/push/on"), t), Some(Route::PushOn));
+        assert_eq!(route(&format!("/{t}/sw.js"), t), Some(Route::Worker));
+        assert_eq!(route(&format!("/{t}/make/other"), t), None);
+    }
+
+    /// Phone versions, cuts, montage, recap as background work; rename, delete; notifications.
+    #[test]
+    fn phone_work() {
+        let _g = setup();
+        let _p = lock(&crate::push::TEST_DIR);
+        let dir = std::env::temp_dir().join(format!("cliptool-remote-{}-work-clips", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("small")).unwrap();
+        crate::push::use_dir(Some(dir.join("push")));
+        let data: Vec<u8> = (0..50_000u32).map(|i| (i % 249) as u8).collect();
+        for name in ["VALORANT_2026-11-29_20-00-00_Ace.mp4", "VALORANT_2026-11-29_21-00-00_3K.mp4"] {
+            std::fs::write(dir.join(name), &data).unwrap();
+        }
+        let (d1, d2, d3, d4, d5) = (dir.clone(), dir.clone(), dir.clone(), dir.clone(), dir.clone());
+        set_library(Some(Library {
+            list: Arc::new(move || {
+                let mut v: Vec<ClipEntry> = std::fs::read_dir(&d1).unwrap().flatten().map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "mp4"))
+                    .map(|p| ClipEntry { id: ClipEntry::id_of(&p), title: p.file_stem().unwrap().to_string_lossy().into(),
+                                         game: "VALORANT".into(), date: 1, size: 50_000, duration: Some(10.0), favorite: false,
+                                         image: false, path: p })
+                    .collect();
+                v.sort_by(|a, b| a.path.cmp(&b.path));
+                v
+            }),
+            thumb: Arc::new(|_| None),
+            favorite: Arc::new(|_, _| {}),
+            small: Arc::new(move |p| Some(d2.join("small").join(p.file_name()?)).filter(|s| s.exists())),
+            work: Arc::new(move |w| {
+                std::thread::sleep(Duration::from_millis(150));
+                match w {
+                    Work::Small(p) => {
+                        let s = d3.join("small").join(p.file_name().unwrap());
+                        std::fs::write(&s, &std::fs::read(&p).unwrap()[..1000]).unwrap();
+                        Ok(s)
+                    }
+                    Work::Cut { path, start, end, upright, x } => {
+                        assert!((start - 1.5).abs() < 1e-9 && (end - 4.0).abs() < 1e-9 && upright && (x - 0.0).abs() < 1e-9);
+                        let out = d3.join("cut.mp4");
+                        std::fs::copy(&path, &out).unwrap();
+                        Ok(out)
+                    }
+                    Work::Montage(clips) => {
+                        assert_eq!(clips.len(), 2);
+                        let out = d3.join("Montage.mp4");
+                        std::fs::copy(&clips[0], &out).unwrap();
+                        Ok(out)
+                    }
+                    Work::Recap => Err("Nicht genug Clips".into()),
+                }
+            }),
+            delete: Arc::new(move |p| std::fs::remove_file(p).map_err(|e| e.to_string())),
+            rename: Arc::new(move |p, name| {
+                let t = d4.join(format!("VALORANT_2026-11-29_20-00-00_{name}.mp4"));
+                std::fs::rename(p, &t).map_err(|e| e.to_string())?;
+                Ok(t)
+            }),
+        }));
+        let _ = d5;
+        let (info, _) = start_test(&token_file("work"));
+        let b = base(&info.url);
+        let json = |method: &str, path: &str| -> serde_json::Value {
+            let (code, _, body) = http(&info.url, method, &format!("{b}{path}")).unwrap();
+            assert_eq!(code, 200, "{path}: {body}");
+            serde_json::from_str(&body).unwrap()
+        };
+        let wait = |job: serde_json::Value| -> serde_json::Value {
+            let mut j = job;
+            for _ in 0..100 {
+                if j["state"] == "done" || j["state"] == "failed" {
+                    return j;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                j = json("GET", &format!("job/{}", j["id"].as_str().unwrap()));
+            }
+            panic!("job did not end: {j}");
+        };
+        let list = json("GET", "clips");
+        let ace = list[0]["id"].as_str().unwrap().to_string();
+        let k3 = list[1]["id"].as_str().unwrap().to_string();
+
+        // Phone version: made once in the background, then served with ranges; the same asked twice runs once.
+        assert_eq!(http(&info.url, "GET", &format!("{b}small/{ace}")).unwrap().0, 404);
+        let first = json("POST", &format!("make/small/{ace}"));
+        let second = json("POST", &format!("make/small/{ace}"));
+        assert_eq!(first["id"], second["id"]);
+        let done = wait(first);
+        assert_eq!(done["clip"], ace.as_str());
+        let (code, head, part) = http_raw(&info.url, "GET", &format!("{b}small/{ace}"), "Range: bytes=10-19
+").unwrap();
+        assert!(code == 206 && part == data[10..20] && head.contains("/1000"), "{head}");
+        assert_eq!(json("POST", &format!("make/small/{ace}"))["state"], "done", "made already: at once");
+        assert_eq!(http(&info.url, "GET", &format!("{b}make/small/{ace}")).unwrap().0, 405);
+
+        // Cut: bad times are refused; the new clip is in the list.
+        assert_eq!(json("POST", &format!("make/cut/{ace}?s=3&e=3.2"))["ok"], false);
+        let cut = wait(json("POST", &format!("make/cut/{ace}?s=1.5&e=4&up=1&x=0")));
+        assert_eq!(cut["state"], "done");
+        let cut_id = cut["clip"].as_str().unwrap().to_string();
+        assert!(json("GET", "clips").as_array().unwrap().iter().any(|c| c["id"] == cut_id.as_str()), "cut in the list");
+
+        // Montage of two, recap that fails with its reason.
+        assert_eq!(json("POST", &format!("make/montage?ids={ace}"))["ok"], false, "one clip is no montage");
+        assert_eq!(wait(json("POST", &format!("make/montage?ids={ace},{k3}")))["state"], "done");
+        let recap = wait(json("POST", "make/recap"));
+        assert!(recap["state"] == "failed" && recap["error"] == "Nicht genug Clips", "{recap}");
+        assert_eq!(http(&info.url, "GET", &format!("{b}job/00000000000000000000000000000000")).unwrap().0, 404);
+
+        // Rename (new id), delete.
+        let renamed = json("POST", &format!("rename/{k3}?name=Mein%20Clip"));
+        assert_eq!(renamed["ok"], true);
+        let new_id = renamed["id"].as_str().unwrap().to_string();
+        assert!(dir.join("VALORANT_2026-11-29_20-00-00_Mein Clip.mp4").exists());
+        assert_eq!(json("POST", &format!("delete/{new_id}"))["ok"], true);
+        assert!(!json("GET", "clips").as_array().unwrap().iter().any(|c| c["id"] == new_id.as_str()));
+        assert_eq!(http(&info.url, "POST", &format!("{b}delete/{new_id}")).unwrap().0, 404, "gone");
+        assert_eq!(http(&info.url, "GET", &format!("{b}delete/{ace}")).unwrap().0, 405);
+
+        // Service worker and notifications.
+        let (code, head, body) = http(&info.url, "GET", &format!("{b}sw.js")).unwrap();
+        assert!(code == 200 && head.contains("text/javascript") && body.contains("showNotification"), "{head}");
+        let key = json("GET", "push/key")["key"].as_str().unwrap().to_string();
+        assert_eq!(key.len(), 87, "{key}");
+        let phone = p256::SecretKey::from_slice(&[3u8; 32]).unwrap();
+        use base64::Engine;
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let p256dh = b64(phone.public_key().to_encoded_point(false).as_bytes());
+        let endpoint = "https://web.push.apple.com/QAbcDEF";
+        let q = |s: &str| s.replace(':', "%3A").replace('/', "%2F");
+        assert_eq!(json("POST", &format!("push/on?endpoint={}&p256dh=AAAA&auth={}", q(endpoint), b64(&[1u8; 16])))["ok"], false);
+        assert_eq!(json("POST", &format!("push/on?endpoint={}&p256dh={p256dh}&auth={}&mode=best", q(endpoint), b64(&[1u8; 16])))["ok"], true);
+        let state = json("GET", &format!("push/state?endpoint={}", q(endpoint)));
+        assert!(state["on"] == true && state["best"] == true, "{state}");
+        json("POST", &format!("push/off?endpoint={}", q(endpoint)));
+        assert_eq!(json("GET", &format!("push/state?endpoint={}", q(endpoint)))["on"], false);
+        assert_eq!(json("POST", &format!("push/test?endpoint={}", q(endpoint)))["gone"], true);
+
+        // The page allows the service worker.
+        let (_, head, _) = http(&info.url, "GET", &b).unwrap();
+        assert!(head.contains("worker-src 'self'"), "{head}");
+        stop();
+        set_library(None);
+        crate::push::use_dir(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn base(url: &str) -> String {
@@ -1071,8 +1859,8 @@ mod tests {
     fn http_raw(url: &str, method: &str, path: &str, extra: &str) -> Option<(u16, String, Vec<u8>)> {
         let rest = url.strip_prefix("http://")?;
         let addr: SocketAddr = rest[..rest.find('/')?].parse().ok()?;
-        let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).ok()?;
-        s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(15))).ok()?;
         write!(s, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n").ok()?;
         let mut buf = Vec::new();
         s.read_to_end(&mut buf).ok()?;
@@ -1103,6 +1891,10 @@ mod tests {
             }),
             thumb: Arc::new(move |_| Some(t.clone())),
             favorite: Arc::new(move |p, on| lock(&f).push((p.to_path_buf(), on))),
+            small: Arc::new(|_| None),
+            work: Arc::new(|_| Err("no".into())),
+            delete: Arc::new(|_| Ok(())),
+            rename: Arc::new(|p, _| Ok(p.to_path_buf())),
         }));
         let (info, _) = start_test(&token_file("gallery"));
         let b = base(&info.url);

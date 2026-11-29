@@ -9,6 +9,18 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.11
+
+Die Handy-App (`remote.rs`) kann mehr:
+
+- **Kürzen und teilen**: Start und Ende im Video setzen, als Original oder im Hochformat (9:16, links/Mitte/rechts). Der PC macht daraus einen neuen Clip. „Teilen“ lädt die Datei aufs Handy und öffnet das Teilen-Menü (TikTok, Instagram, WhatsApp, „Video sichern“). Das Teilen-Menü braucht https, also den Unterwegs-Link.
+- **Benachrichtigungen** (`push.rs`): Web Push direkt vom PC an den Push-Dienst des Handys (Apple, Google, Mozilla, Microsoft). Die Nachricht ist für das Handy verschlüsselt (RFC 8291, „aes128gcm“) und mit dem Schlüssel des PCs signiert (VAPID, RFC 8292). Wählbar: bei jedem Clip oder nur bei Highlights. Ein Tipp auf die Nachricht öffnet den Clip. Auf dem iPhone geht das ab iOS 16.4, als App vom Home-Bildschirm und über den Unterwegs-Link.
+- **Löschen** (in den Papierkorb am PC) und **Umbenennen**: Spiel und Zeit bleiben vorn im Namen, so behält der Clip seinen Platz in der Liste.
+- **Rückblick und Montage vom Handy**: Rückblick der letzten Session; Montage aus den Favoriten, im Takt der eingestellten Musik.
+- **Handy-Qualität** (`mobile.rs`): Unterwegs schickt ClipTool eine 720p-Fassung (H.264, etwa 3 Mbit/s; Grafikkarte, sonst Prozessor). Sie wird einmal gemacht und aufgehoben, die neuesten bis 2 GB. Sie spielt auch AV1-Clips auf älteren Handys ab. Im WLAN läuft das Original; einstellbar unter Einstellungen.
+- Längere Arbeiten laufen am PC im Hintergrund, das Handy fragt nach dem Stand. Doppelte Aufträge laufen nur einmal, Handy-Fassungen haben eine eigene Warteschlange.
+- Der Handy-Server beendet Verbindungen jetzt sauber. Vorher konnte Windows die Verbindung zurücksetzen, und das Ende einer Antwort ging verloren.
+
 ## Neu in 2.10
 
 - **ClipTool aufs Handy** (`remote.rs`): Die Handy-Seite hat jetzt eine Galerie: Clips und Screenshots mit Vorschaubild, nach Spiel und Favoriten gefiltert, Player mit Vor- und Zurückspulen, Laden aufs Handy und Favorit setzen. Auf dem iPhone in Safari „Zum Home-Bildschirm“: ClipTool wird eine App mit eigenem Symbol.

@@ -549,7 +549,7 @@ mod tests {
     /// The real phone app server through the real relay (`rust/relay/main.py`), driven by a script:
     /// RELAY_E2E = "http://127.0.0.1:<port>#<key>", RELAY_E2E_DIR = a folder with "clip.mp4" and
     /// "thumb.jpg". Writes the token to RELAY_E2E_DIR/token.txt and serves until the file "stop"
-    /// appears there (at most 3 minutes).
+    /// appears there (at most 10 minutes).
     #[test]
     #[ignore]
     fn relay_e2e() {
@@ -557,21 +557,77 @@ mod tests {
         let code = std::env::var("RELAY_E2E").expect("RELAY_E2E");
         let dir = std::path::PathBuf::from(std::env::var("RELAY_E2E_DIR").expect("RELAY_E2E_DIR"));
         std::env::set_var("CLIPTOOL_PHONE_BIND", "127.0.0.1");
+        crate::push::use_dir(Some(dir.join("push")));
         let (clip, thumb) = (dir.join("clip.mp4"), dir.join("thumb.jpg"));
-        let size = std::fs::metadata(&clip).unwrap().len();
-        let c = clip.clone();
+        // The clips: clip.mp4 and what the phone makes from it (in RELAY_E2E_DIR/clips).
+        let clips = dir.join("clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        if std::fs::read_dir(&clips).map(|mut d| d.next().is_none()).unwrap_or(true) {
+            std::fs::copy(&clip, clips.join("VALORANT_2026-11-29_20-00-00_Ace.mp4")).unwrap();
+        }
+        let ff = crate::util::find_ffmpeg("").expect("ffmpeg");
+        let favs: Arc<Mutex<Vec<std::path::PathBuf>>> = Arc::default();
+        let (c1, f1, f2) = (clips.clone(), favs.clone(), favs.clone());
+        let (ff1, small_dir) = (ff.clone(), dir.join("small"));
+        let small_dir2 = small_dir.clone();
         remote::set_library(Some(Library {
             list: Arc::new(move || {
-                vec![ClipEntry { id: ClipEntry::id_of(&c), title: "VALORANT · Ace".into(), game: "VALORANT".into(),
-                                 date: 1_764_446_400, size, duration: Some(6.0), favorite: false, image: false, path: c.clone() }]
+                let mut v: Vec<ClipEntry> = std::fs::read_dir(&c1).unwrap().flatten().map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "mp4"))
+                    .map(|p| {
+                        let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
+                        let title = match stem.splitn(4, '_').nth(3) { Some(rest) => format!("VALORANT · {}", rest.replace('_', " ")), None => stem };
+                        let m = std::fs::metadata(&p).unwrap();
+                        let date = m.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+                        let favorite = lock(&f1).contains(&p);
+                        ClipEntry { id: ClipEntry::id_of(&p), title, game: "VALORANT".into(), date, size: m.len(),
+                                    duration: crate::media::probe_duration(&ff1, &p), favorite, image: false, path: p }
+                    })
+                    .collect();
+                v.sort_by(|a, b| b.date.cmp(&a.date));
+                v
             }),
             thumb: Arc::new(move |_| Some(thumb.clone())),
-            favorite: Arc::new(|p, on| log::info!("favorite {} {on}", p.display())),
+            favorite: Arc::new(move |p, on| {
+                let mut f = lock(&f2);
+                f.retain(|x| x != p);
+                if on {
+                    f.push(p.to_path_buf());
+                }
+            }),
+            small: Arc::new(move |p| crate::mobile::cached_in(&small_dir, p)),
+            work: Arc::new(move |w| match w {
+                remote::Work::Small(p) => crate::mobile::make_in(&small_dir2, &ff, "cpu", &p),
+                remote::Work::Cut { path, start, end, upright, x } => {
+                    let args: Vec<String> = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"].iter().map(|s| s.to_string()).collect();
+                    let dst = crate::exports::sibling(&path, if upright { "TikTok" } else { "kurz" }, "mp4");
+                    if upright {
+                        crate::exports::vertical(&ff, &args, &path, &dst, start, end, x, None)?;
+                    } else {
+                        crate::media::export_trim(&ff, &path, &dst, start, end, &args, None)?;
+                    }
+                    Ok(dst)
+                }
+                remote::Work::Montage(list) => {
+                    let dst = list[0].with_file_name("VALORANT_2026-11-29_23-00-00_Montage.mp4");
+                    std::fs::copy(&list[0], &dst).map_err(|e| e.to_string())?;
+                    Ok(dst)
+                }
+                remote::Work::Recap => Err("Noch keine Session gespielt".into()),
+            }),
+            delete: Arc::new(|p| std::fs::remove_file(p).map_err(|e| e.to_string())),
+            rename: Arc::new(|p, name| {
+                let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
+                let front: Vec<&str> = stem.splitn(4, '_').take(3).collect();
+                let t = p.with_file_name(format!("{}_{name}.mp4", front.join("_")));
+                std::fs::rename(p, &t).map_err(|e| e.to_string())?;
+                Ok(t)
+            }),
         }));
         let pc: remote::StatusFn = Arc::new(|| remote::Status { recording: true, game: Some("VALORANT".into()), ..Default::default() });
         remote::start(&dir.join("token.txt"), "de", Arc::new(|a| Ok(format!("ok {}", a.name()))), pc).unwrap();
         start(Relay::parse(&code).expect("code"), Arc::new(|| remote::local_link().map(|(a, _)| a)));
-        for _ in 0..1800 {
+        for _ in 0..6000 {
             if dir.join("stop").exists() {
                 break;
             }

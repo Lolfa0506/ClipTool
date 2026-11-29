@@ -18,6 +18,7 @@ mod hotkey;
 mod i18n;
 mod library;
 mod media;
+mod mobile;
 mod overlay;
 mod perf;
 mod perflog;
@@ -25,6 +26,7 @@ mod phone;
 mod proc_audio;
 mod recap;
 mod recorder;
+mod push;
 mod remote;
 mod replay;
 mod share;
@@ -708,6 +710,7 @@ fn recorder_event(app: &AppHandle, e: recorder::RecEvent) {
         recorder::RecEvent::SessionSaved(p) => {
             let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
             notify(app, t("session_title"), &tf("session_saved", &[("name", &name)]));
+            push_clip(app, &p, "push_session", false);
             let _ = app.emit("clip-saved", ClipSaved { path: Some(p.to_string_lossy().into_owned()), error: None });
         }
         recorder::RecEvent::SessionFailed(e) => {
@@ -1114,6 +1117,7 @@ fn recap_after_game(app: &AppHandle, game: String, from: i64) {
         match recap_flow(&app, &game, from, to) {
             Ok(Some(p)) => {
                 notify(&app, t("recap_title"), &tf("recap_done", &[("game", &game)]));
+                push_clip(&app, &p, "push_recap", true);
                 let _ = app.emit("clip-saved", ClipSaved { path: Some(p.to_string_lossy().into_owned()), error: None });
             }
             Ok(None) => log::info!("recap: not enough clips of {game}"),
@@ -1195,9 +1199,85 @@ fn remote_status(app: &AppHandle) -> remote::Status {
     }
 }
 
-/// The clips for the phone's gallery: list, preview pictures (made if missing), favorites.
+/// Longer work the phone asked for (see remote::Work); Ok(the file made).
+fn phone_work(app: &AppHandle, work: remote::Work) -> Result<PathBuf, String> {
+    let st = state(app);
+    let ffmpeg = st.recorder.ensure_ffmpeg()?;
+    let made = match work {
+        remote::Work::Small(p) => {
+            let family = st.recorder.pick_encoder().map(|(f, _)| f).unwrap_or_else(|_| "cpu".into());
+            return mobile::make_in(&mobile::cache_dir(), &ffmpeg, &family, &p);
+        }
+        remote::Work::Cut { path, start, end, upright, x } => {
+            let mark = mark_for(app, &path);
+            let args = quality_args(app)?;
+            let dst = if upright {
+                let dst = exports::sibling(&path, t("vertical_suffix"), "mp4");
+                exports::vertical(&ffmpeg, &args, &path, &dst, start, end, x, mark.as_ref())?;
+                dst
+            } else {
+                let dst = exports::sibling(&path, t("trim_suffix"), "mp4");
+                media::export_trim(&ffmpeg, &path, &dst, start, end, &args, mark.as_ref())?;
+                dst
+            };
+            note_mark(app, &path, &dst, mark.is_some());
+            dst
+        }
+        remote::Work::Recap => {
+            let now = chrono::Local::now().timestamp();
+            let (game, from) = st.last_session.lock().unwrap().clone().unwrap_or_else(|| (String::new(), now - 3 * 3600));
+            recap_flow(app, &game, from, now)?.ok_or_else(|| t("recap_none").to_string())?
+        }
+        remote::Work::Montage(clips) => montage_flow(app, &clips)?,
+    };
+    log::info!("phone: made {}", made.display());
+    let _ = app.emit("clips-changed", ());
+    Ok(made)
+}
+
+/// A new name from the phone: game and time stay in front ("VALORANT_2026-11-29_20-00-00_<name>"),
+/// so the clip keeps its place in the list.
+fn phone_rename(app: &AppHandle, p: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = util::safe_filename(name);
+    if name.is_empty() {
+        return Err(t("invalid_name").into());
+    }
+    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let re = regex::Regex::new(r"^(.+?_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})").unwrap();
+    let new_stem = match re.captures(&stem) {
+        Some(c) => format!("{}_{name}", &c[1]),
+        None => name,
+    };
+    let ext = p.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "mp4".into());
+    let target = p.with_file_name(format!("{new_stem}.{ext}"));
+    if target == p {
+        return Ok(target);
+    }
+    if target.exists() {
+        return Err(t("name_exists").into());
+    }
+    std::fs::rename(p, &target).map_err(|e| e.to_string())?;
+    let root = clip_root(app);
+    library::renamed(&library::key(&root, p), &library::key(&root, &target));
+    let _ = app.emit("clips-changed", ());
+    Ok(target)
+}
+
+/// A notification on the phones that asked for one (see push.rs), with the clip to open.
+fn push_clip(app: &AppHandle, p: &Path, key: &'static str, highlight: bool) {
+    if !state(app).cfg.lock().unwrap().remote_enabled {
+        return;
+    }
+    let (_, _, title) = describe(p, chrono::Local::now().timestamp());
+    let id = remote::ClipEntry::id_of(p);
+    push::notify(push::Message { title: "ClipTool".into(), body: tf(key, &[("t", &title)]), url: format!("./#clip={id}"), tag: id }, highlight);
+}
+
+/// The clips for the phone's gallery: list, preview pictures (made if missing), favorites,
+/// phone versions, work (cut, recap, montage), delete and rename.
 fn phone_library(app: &AppHandle) -> remote::Library {
     let (a, b, c) = (app.clone(), app.clone(), app.clone());
+    let (d, e, f) = (app.clone(), app.clone(), app.clone());
     remote::Library {
         list: Arc::new(move || {
             let root = clip_root(&a);
@@ -1235,6 +1315,17 @@ fn phone_library(app: &AppHandle) -> remote::Library {
             library::set_favorite(&library::key(&clip_root(&c), p), on);
             let _ = c.emit("clips-changed", ());
         }),
+        small: Arc::new(|p: &Path| mobile::cached_in(&mobile::cache_dir(), p)),
+        work: Arc::new(move |w| phone_work(&d, w)),
+        delete: Arc::new(move |p: &Path| {
+            if !util::move_to_recycle_bin(p) {
+                return Err(t("delete_failed").into());
+            }
+            library::removed(&library::key(&clip_root(&e), p));
+            let _ = e.emit("clips-changed", ());
+            Ok(())
+        }),
+        rename: Arc::new(move |p: &Path, name: &str| phone_rename(&f, p, name)),
     }
 }
 
@@ -1401,22 +1492,27 @@ async fn export_clip(app: AppHandle, path: String, kind: String, start: f64, end
     .map_err(|e| e.to_string())?
 }
 
+/// A montage of `clips` (in this order) in the clip folder.
+fn montage_flow(app: &AppHandle, clips: &[PathBuf]) -> Result<PathBuf, String> {
+    let ffmpeg = state(app).recorder.ensure_ffmpeg()?;
+    let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
+    let dst = clip_root(app).join(format!("Montage_{stamp}.mp4"));
+    let cfg = state(app).cfg.lock().unwrap().clone();
+    let mark = watermark::Mark::from_config(&cfg);
+    let marked: Vec<bool> = clips.iter().map(|c| is_marked(app, c)).collect();
+    exports::montage(&ffmpeg, &quality_args(app)?, clips, &dst, &montage_opts(&cfg, mark.as_ref(), marked.clone()))?;
+    if mark.is_some() || marked.iter().all(|m| *m) {
+        library::set_marked(&library::key(&clip_root(app), &dst));
+    }
+    log::info!("montage of {} clips: {}", clips.len(), dst.display());
+    Ok(dst)
+}
+
 #[tauri::command]
 async fn make_montage(app: AppHandle, paths: Vec<String>) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
         let clips: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
-        let dst = clip_root(&app).join(format!("Montage_{stamp}.mp4"));
-        let cfg = state(&app).cfg.lock().unwrap().clone();
-        let mark = watermark::Mark::from_config(&cfg);
-        let marked: Vec<bool> = clips.iter().map(|c| is_marked(&app, c)).collect();
-        exports::montage(&ffmpeg, &quality_args(&app)?, &clips, &dst, &montage_opts(&cfg, mark.as_ref(), marked.clone()))?;
-        if mark.is_some() || marked.iter().all(|m| *m) {
-            library::set_marked(&library::key(&clip_root(&app), &dst));
-        }
-        log::info!("montage of {} clips: {}", clips.len(), dst.display());
-        Ok(dst.to_string_lossy().into_owned())
+        montage_flow(&app, &clips).map(|p| p.to_string_lossy().into_owned())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1955,6 +2051,7 @@ fn save_clip_flow(app: AppHandle, seconds: Option<u32>, label: Option<String>) {
         }
         match &res {
             Ok(p) => {
+                push_clip(&app, p, if label.is_some() { "push_best" } else { "push_clip" }, label.is_some());
                 *state(&app).last_clip.lock().unwrap() = Some(p.file_name().unwrap_or_default().to_string_lossy().into_owned());
                 notify(&app, t("saved_title"),
                             &tf("saved", &[("name", &p.file_name().unwrap_or_default().to_string_lossy())]))

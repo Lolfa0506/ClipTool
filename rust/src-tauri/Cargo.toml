@@ -22,6 +22,10 @@ md5 = "0.7"
 regex = "1"
 ureq = { version = "2", features = ["json", "native-tls"] }
 native-tls = "0.2"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+hkdf = "0.12"
+aes-gcm = "0.10"
+base64 = "0.22"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "native-tls"] }
 sha2 = "0.10"
 getrandom = "0.2"

@@ -6,7 +6,7 @@
 //! play videos in the browser.
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -126,7 +126,11 @@ fn serve(listener: TcpListener, token: String, items: Arc<Vec<Item>>, stop: Arc<
                 active.fetch_add(1, Ordering::SeqCst);
                 let (token, items, stop, active) = (token.clone(), items.clone(), stop.clone(), active.clone());
                 std::thread::spawn(move || {
+                    let end = stream.try_clone().ok();
                     let _ = handle(stream, &token, &items, &stop);
+                    if let Some(s) = end {
+                        finish(&s);
+                    }
                     active.fetch_sub(1, Ordering::SeqCst);
                 });
             }
@@ -139,6 +143,8 @@ fn serve(listener: TcpListener, token: String, items: Arc<Vec<Item>>, stop: Arc<
 pub(crate) struct Request {
     pub(crate) method: String,
     pub(crate) path: String,
+    /// What follows "?" in the address (still %-encoded).
+    pub(crate) query: String,
     range: Option<String>,
 }
 
@@ -148,7 +154,11 @@ pub(crate) fn read_request(stream: &TcpStream) -> Option<Request> {
     r.read_line(&mut line).ok()?;
     let mut parts = line.split_whitespace();
     let method = parts.next()?.to_string();
-    let path = parts.next()?.split('?').next()?.to_string();
+    let target = parts.next()?;
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.to_string(), String::new()),
+    };
     let mut range = None;
     let mut total = line.len();
     loop {
@@ -164,7 +174,7 @@ pub(crate) fn read_request(stream: &TcpStream) -> Option<Request> {
             }
         }
     }
-    Some(Request { method, path, range })
+    Some(Request { method, path, query, range })
 }
 
 /// Byte range from a Range header: Ok(None) = whole file, Err = not satisfiable (416).
@@ -197,6 +207,23 @@ pub fn parse_range(header: Option<&str>, size: u64) -> Result<Option<(u64, u64)>
         return Err(());
     }
     Ok(Some((start, end)))
+}
+
+/// Ends a connection gently: nothing more to send, then read what the other side still sends
+/// until it closes (at most a moment). Closing at once can make Windows reset the connection,
+/// and the other side may then lose the end of the answer.
+pub(crate) fn finish(stream: &TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let until = Instant::now() + Duration::from_secs(2);
+    let mut buf = [0u8; 2048];
+    let mut s = stream;
+    while Instant::now() < until {
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
 }
 
 pub(crate) fn respond(stream: &mut TcpStream, status: &str, headers: &[(&str, String)], body: &[u8], head: bool) -> std::io::Result<()> {
