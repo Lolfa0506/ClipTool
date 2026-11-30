@@ -233,7 +233,7 @@ fn run(gen: u64, relay: Relay, local: LocalFn, stop: Arc<AtomicBool>, control: A
     }
 }
 
-/// WebSocket to `path` of the relay, and a handle of its socket (to set timeouts, or close it).
+/// WebSocket to `path` of the relay, and a handle of its socket (to close it).
 fn connect(relay: &Relay, path: &str, read_timeout: Duration) -> Result<(Ws, TcpStream), String> {
     let unreachable = || crate::i18n::t("relay_unreachable").to_string();
     let mut req = relay.ws_url(path).into_client_request().map_err(|e| e.to_string())?;
@@ -259,8 +259,19 @@ fn connect(relay: &Relay, path: &str, read_timeout: Duration) -> Result<(Ws, Tcp
         HandshakeError::Failure(e) => format!("{} ({e})", unreachable()),
         HandshakeError::Interrupted(_) => unreachable(),
     })?;
-    raw.set_read_timeout(Some(read_timeout)).map_err(|e| e.to_string())?;
+    // On the stream that is read: on Windows a timeout set on a clone (`raw`) changes nothing here,
+    // and the control connection would end at the handshake's 20 s, before the relay's first ping.
+    socket(&ws).set_read_timeout(Some(read_timeout)).map_err(|e| e.to_string())?;
     Ok((ws, raw))
+}
+
+/// The socket `ws` reads from.
+fn socket(ws: &Ws) -> &TcpStream {
+    match ws.get_ref() {
+        MaybeTlsStream::Plain(s) => s,
+        MaybeTlsStream::NativeTls(s) => s.get_ref(),
+        _ => unreachable!("no other TLS is built in"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -637,6 +648,24 @@ mod tests {
         stop();
         remote::stop();
         assert_eq!(state, "online");
+    }
+
+    /// The read timeout counts from the connection on, not the one of the handshake (20 s): with
+    /// that the control connection ended before the relay's first ping, every 20 s.
+    #[test]
+    fn read_timeout() {
+        let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = relay.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (c, _) = relay.accept().unwrap();
+            let mut ws = tungstenite::accept(c).unwrap();
+            let _ = ws.read(); // silent until the PC is gone
+        });
+        let r = Relay::parse(&format!("http://127.0.0.1:{port}#{}", "x".repeat(40))).unwrap();
+        let (mut ws, _raw) = connect(&r, "/agent/control", Duration::from_secs(1)).unwrap();
+        let t = Instant::now();
+        assert!(ws.read().is_err());
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     }
 
     #[test]

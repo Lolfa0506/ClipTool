@@ -9,6 +9,10 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.11.1
+
+- Die Verbindung zum Weiterleitungs-Server hält jetzt durch. Vorher brach sie alle 21 Sekunden kurz ab, und das Handy meldete in der Lücke „Dein PC ist aus“: Unter Windows wirkt ein Lese-Timeout nicht, wenn es an einer Kopie des Sockets gesetzt wird.
+
 ## Neu in 2.11
 
 Die Handy-App (`remote.rs`) kann mehr:
