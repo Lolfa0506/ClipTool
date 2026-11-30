@@ -24,6 +24,7 @@ address is known (first visit).
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -32,7 +33,7 @@ import secrets
 import time
 from pathlib import Path
 
-from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
+from aiohttp import ClientSession, ClientTimeout, WSCloseCode, WSMsgType, web
 
 HERE = Path(__file__).parent
 KEY_FILE = HERE / "agent_key.txt"
@@ -162,8 +163,15 @@ def info_page(status, html):
 
 
 def address(request):
-    # The last one is written by the proxy in front of this server; those before can be made up.
-    return request.headers.get("X-Forwarded-For", request.remote or "").split(",")[-1].strip()
+    """Who asks, for the limits by address. The hosting's edge sets the first one; its own
+    machines add theirs behind it, so the last one is the same for everybody."""
+    addr = request.headers.get("X-Forwarded-For", request.remote or "").split(",")[0].strip()
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return addr[:64]
+    # One home has a whole /64 of IPv6 addresses.
+    return str(ipaddress.ip_network((ip, 64), strict=False)) if ip.version == 6 else str(ip)
 
 
 def too_many(what, limit):
@@ -511,6 +519,12 @@ async def started(_app):
         await load_pages()
 
 
+async def stopping(_app):
+    """The PCs hold their connection open: without this a restart waits a minute for them."""
+    socks = [pc.ws for pc in pcs.values()] + [a.sock for a in pending.values() if a.sock is not None]
+    await asyncio.gather(*(ws.close(code=WSCloseCode.GOING_AWAY) for ws in socks), return_exceptions=True)
+
+
 async def health(_request):
     pc = pcs.get("")
     return web.json_response({"pc": pc is not None and not pc.ws.closed})
@@ -519,6 +533,7 @@ async def health(_request):
 def make_app():
     app = web.Application(client_max_size=1 << 16)
     app.on_startup.append(started)
+    app.on_shutdown.append(stopping)
     app.router.add_get("/agent/control", control)
     app.router.add_get("/agent/data/{id}", data)
     app.router.add_get("/pc/control", guest_control)
