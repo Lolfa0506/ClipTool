@@ -1529,6 +1529,7 @@ function buildSettings() {
     group(t("g_remote"), [
       row(t("s_remote"), t("h_remote"), sw("remote_enabled")),
       row(t("s_remote_qr"), t("h_remote_qr"), `<button id="remote-qr" class="ghost">${esc(t("remote_show"))}</button>`, "remote-qr-row"),
+      row(t("s_away"), t("h_away"), sw("away_enabled"), "away-row"),
       row(t("s_relay"), t("h_relay"), `<input id="relay_code" type="password" class="path key" autocomplete="off" spellcheck="false" placeholder="https://…#…">`, "relay-row"),
     ]) +
     group(t("g_voice"), [
@@ -1662,7 +1663,7 @@ function fillSettings() {
   for (const k of ["draw_mouse", "game_audio", "mic", "start_buffer_on_launch", "sound_feedback", "auto_game", "bitrate_auto",
     "overlay", "auto_clips", "capture_window", "separate_tracks", "bestof_weekly", "watermark", "hdr_tonemap", "session_auto",
     "voice_command", "overlay_chat", "overlay_alerts", "perf_data", "session_recap", "montage_beats", "archive_favorites",
-    "remote_enabled"]) $(`#${k}`).checked = !!c[k];
+    "remote_enabled", "away_enabled"]) $(`#${k}`).checked = !!c[k];
   for (const k of ["twitch_channel", "overlay_text", "overlay_chat_pos", "archive_days", "relay_code"]) $(`#${k}`).value = c[k] ?? "";
   if ($("#update_check")) $("#update_check").checked = c.update_check;
   $("#watermark_kind").value = c.watermark_image ? "image" : "text";
@@ -1736,6 +1737,7 @@ function updateLabels() {
   for (const id of ["#twitch-row", "#overlay-chat-row", "#overlay-alerts-row"]) $(id).classList.toggle("hidden", !twitch);
   $("#overlay_chat_pos").disabled = !$("#overlay_chat").checked;
   $("#remote-qr").disabled = !($("#remote_enabled").checked && state.cfg && state.cfg.remote_enabled);
+  for (const id of ["#away_enabled", "#relay_code"]) $(id).disabled = !$("#remote_enabled").checked;
   $("#archive_favorites").disabled = $("#archive_days").value === "0";
   $("#audio_source").disabled = !$("#game_audio").checked;
   $("#mic_denoise").disabled = !$("#mic").checked;
@@ -1811,6 +1813,7 @@ function collect() {
     archive_days: n("archive_days"),
     archive_favorites: $("#archive_favorites").checked,
     remote_enabled: $("#remote_enabled").checked,
+    away_enabled: $("#away_enabled").checked,
     relay_code: $("#relay_code").value.replace(/\s+/g, ""),
     clip_seconds: n("clip_seconds"),
     clip_seconds_long: n("clip_seconds_long"),
@@ -2572,7 +2575,9 @@ Object.assign(STR.de, {
   remote_title: "ClipTool aufs Handy", remote_scan: "Richte die Kamera deines Handys auf den Code und öffne den Link. Handy und PC müssen im selben WLAN sein, und ClipTool muss am PC laufen.",
   remote_home: "iPhone: In Safari auf Teilen und „Zum Home-Bildschirm“ tippen – dann ist ClipTool eine App mit eigenem Symbol.",
   remote_new: "Neuen Link erstellen", remote_new_hint: "Der alte Link funktioniert dann nicht mehr.", remote_firewall: "Fragt Windows nach der Firewall, auf „Zulassen“ klicken.",
-  s_relay: "Unterwegs (über deinen Server)", h_relay: "Verbindungscode deines Weiterleitungs-Servers einfügen – dann gehen Clips und Fernbedienung überall, solange der PC an ist",
+  s_away: "Unterwegs", h_away: "Handy-App überall, nicht nur im WLAN – solange der PC an ist. Läuft über den ClipTool-Server: Er speichert nichts und jeder PC hat seine eigene geheime Adresse. Der Betreiber könnte beim Durchleiten mitlesen",
+  s_relay: "Eigener Server", h_relay: "Nur wenn du selbst einen Weiterleitungs-Server hast: Verbindungscode einfügen. Er wird statt des ClipTool-Servers benutzt",
+  away_tip: "Auch unterwegs? Schalte in den Einstellungen „Unterwegs“ ein.",
   remote_scan_away: "Richte die Kamera deines Handys auf den Code und öffne den Link. Er geht überall – im WLAN und unterwegs –, solange ClipTool am PC läuft.",
   away_lan: "Nur im WLAN:", away_connecting: "Unterwegs: verbinde mit dem Server …", away_error: "Unterwegs: keine Verbindung – {e}",
   s_perf_data: "Leistungsdaten mitschreiben", h_perf_data: "FPS, Frametimes, CPU und GPU zu jedem Clip – als Kurve im Player",
@@ -2596,7 +2601,9 @@ Object.assign(STR.en, {
   remote_title: "ClipTool on your phone", remote_scan: "Point your phone's camera at the code and open the link. Phone and PC must be on the same Wi-Fi, and ClipTool must run on the PC.",
   remote_home: "iPhone: tap Share and “Add to Home Screen” in Safari – then ClipTool is an app with its own icon.",
   remote_new: "Create a new link", remote_new_hint: "The old link stops working.", remote_firewall: "If Windows asks about the firewall, click “Allow”.",
-  s_relay: "On the go (through your server)", h_relay: "Paste the connection code of your relay server – then clips and the remote work anywhere while the PC is on",
+  s_away: "On the go", h_away: "The phone app anywhere, not just on Wi-Fi – while the PC is on. Runs through ClipTool's server: it stores nothing, and every PC has its own secret address. Its operator could read along as data passes through",
+  s_relay: "Own server", h_relay: "Only if you run a relay server yourself: paste its connection code. It is used instead of ClipTool's server",
+  away_tip: "On the go too? Turn on “On the go” in the settings.",
   remote_scan_away: "Point your phone's camera at the code and open the link. It works anywhere – on Wi-Fi and on the go – while ClipTool runs on the PC.",
   away_lan: "Wi-Fi only:", away_connecting: "On the go: connecting to the server …", away_error: "On the go: no connection – {e}",
   s_perf_data: "Record performance data", h_perf_data: "FPS, frame times, CPU and GPU with every clip – as a graph in the player",
@@ -2633,6 +2640,7 @@ async function showRemote() {
     box.innerHTML = `<div class="qr">${away ? i.away_qr : i.qr}</div><div class="phone-text">
       <p>${esc(t(away ? "remote_scan_away" : "remote_scan"))}</p><p class="url">${esc(away || i.url)}</p>
       ${away ? `<p class="muted">${esc(t("away_lan"))} ${esc(i.url)}</p>` : ""}${line ? `<p class="muted away-state">${esc(line)}</p>` : ""}
+      ${!away && st === "off" ? `<p class="muted">${esc(t("away_tip"))}</p>` : ""}
       <p class="muted">${esc(t("remote_home"))}</p>${away ? "" : `<p class="muted">${esc(t("remote_firewall"))}</p>`}
       <p><button class="ghost remote-new">${esc(t("remote_new"))}</button></p><p class="muted">${esc(t("remote_new_hint"))}</p></div>`;
     box.querySelector(".remote-new").onclick = async () => {

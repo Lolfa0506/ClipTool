@@ -880,6 +880,10 @@ fn route(path: &str, token: &str) -> Option<Route> {
 }
 
 const CSP_NONE: &str = "default-src 'none'; frame-ancestors 'none'";
+/// The relay sets the same one (PAGE_CSP in main.py).
+const CSP_PAGE: &str = "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; \
+img-src 'self'; media-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; \
+frame-ancestors 'none'";
 
 fn send(stream: &mut TcpStream, status: &str, ctype: &str, csp: &str, extra: &[(&str, String)], body: &[u8], head: bool)
         -> std::io::Result<()> {
@@ -1007,11 +1011,7 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
         }
         Route::Page => {
             let nonce = crate::phone::token().unwrap_or_default();
-            let csp = format!(
-                "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; \
-                 img-src 'self'; media-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; \
-                 frame-ancestors 'none'"
-            );
+            let csp = CSP_PAGE.replace("{nonce}", &nonce);
             let body = page(shared.cfg().lang, &nonce);
             send(&mut stream, "200 OK", "text/html; charset=utf-8", &csp, &[], body.as_bytes(), head)
         }
@@ -1626,6 +1626,29 @@ show(location.hash==='#remote'?'remote':'clips');loadClips(true);
 </body></html>
 "##;
 
+/// Hashes of everything in the phone app a browser runs or takes as a page (with empty nonces).
+/// ClipTool's server passes only these on for guests (relay/main.py), so they have to be in
+/// relay/pages.txt when a version is published.
+#[cfg(test)]
+fn page_hashes() -> Vec<(String, String)> {
+    use sha2::{Digest, Sha256};
+    let mut v = Vec::new();
+    let mut add = |ctype: &str, what: &str, body: &str| {
+        let mut h = Sha256::new();
+        h.update(ctype.as_bytes());
+        h.update(b"\n");
+        h.update(body.as_bytes());
+        v.push((h.finalize().iter().map(|b| format!("{b:02x}")).collect(), what.to_string()));
+    };
+    for lang in [Lang::De, Lang::En] {
+        add("text/html", &format!("page {}", lang.code()), &page(lang, ""));
+        add("application/manifest+json", &format!("manifest {}", lang.code()), &manifest(lang));
+    }
+    add("text/javascript", "sw.js", WORKER);
+    add("image/svg+xml", "icon.svg", ICON);
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1637,7 +1660,7 @@ mod tests {
 
     fn setup() -> MutexGuard<'static, ()> {
         let g = lock(&SERIAL);
-        std::env::set_var("CLIPTOOL_PHONE_BIND", "127.0.0.1");
+        std::env::set_var("CLIPTOOL_PHONE_BIND", "127.0.0.77");
         stop();
         g
     }
@@ -1687,6 +1710,28 @@ mod tests {
         let (head, body) = buf.split_once("\r\n\r\n")?;
         let code = head.split_whitespace().nth(1)?.parse().ok()?;
         Some((code, head.to_string(), body.to_string()))
+    }
+
+    /// The published list has this version's pages, and the relay sends the same page headers.
+    /// With CLIPTOOL_PAGES=1 missing ones are added to the list.
+    #[test]
+    fn official_pages() {
+        let relay = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("relay");
+        let file = relay.join("pages.txt");
+        let mut list = std::fs::read_to_string(&file).unwrap_or_default().replace("\r\n", "\n");
+        let missing: Vec<_> = page_hashes().into_iter().filter(|(h, _)| !list.lines().any(|l| l.starts_with(h.as_str()))).collect();
+        if std::env::var_os("CLIPTOOL_PAGES").is_some() && !missing.is_empty() {
+            for (h, what) in &missing {
+                list += &format!("{h}  {} {what}\n", env!("CARGO_PKG_VERSION"));
+            }
+            std::fs::write(&file, list).unwrap();
+        } else {
+            assert!(missing.is_empty(), "relay/pages.txt is missing (run this test with CLIPTOOL_PAGES=1): {missing:?}");
+        }
+        let main = std::fs::read_to_string(relay.join("main.py")).unwrap().replace("\r\n", "\n");
+        let csp: String = main.split("PAGE_CSP = (").nth(1).unwrap().split(")\n").next().unwrap()
+            .lines().map(|l| l.trim().trim_matches('"')).collect();
+        assert_eq!(csp, CSP_PAGE);
     }
 
     #[test]

@@ -9,6 +9,15 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.12
+
+**„Unterwegs“ für alle** (`tunnel.rs`, `relay/main.py`): Ein Schalter in den Einstellungen, ohne eigenen Server, Konto oder Code. Die Handy-App geht dann auch außerhalb vom WLAN, solange der PC an ist. Jeder PC ist streng für sich:
+
+- Jeder PC macht sich beim ersten Einschalten einen eigenen geheimen Schlüssel (`relay-key.txt`, 256 Bit). Seine Adresse `/p/<id>/` ist ein Hash davon. Nur wer den Schlüssel hat, kann sich als dieser PC melden; der Link fürs Handy enthält dazu wie bisher das 128-Bit-Token, das nur der PC kennt und prüft.
+- Alle PCs teilen sich die Web-Adresse des Servers. Damit ein böswilliger PC kein Programm auf ein Handy bringen und dort nach Links anderer PCs suchen kann, gibt der Server Seiten und Skripte nur weiter, wenn sie Byte für Byte von ClipTool sind (`relay/pages.txt`), und setzt alle Kopfzeilen selbst. Sonst gehen nur JSON, Bilder und MP4 durch.
+- Grenzen schützen den Server: 50 PCs, 5 GB pro PC und Tag, 50 GB insgesamt (einstellbar). Wer einen eigenen Server hat, trägt wie bisher dessen Verbindungscode ein.
+- Fällt die Verbindung kurz aus, wartet das Handy bis zu 5 Sekunden, statt „Dein PC ist aus“ zu zeigen. Abgebrochene Antworten enden sofort.
+
 ## Neu in 2.11.1
 
 - Die Verbindung zum Weiterleitungs-Server hält jetzt durch. Vorher brach sie alle 21 Sekunden kurz ab, und das Handy meldete in der Lücke „Dein PC ist aus“: Unter Windows wirkt ein Lese-Timeout nicht, wenn es an einer Kopie des Sockets gesetzt wird.

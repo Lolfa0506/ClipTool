@@ -56,6 +56,13 @@ Set-InFile "$PSScriptRoot\src-tauri\Cargo.toml" '^version = "[^"]+"' "version = 
 Set-InFile "$PSScriptRoot\src-tauri\tauri.conf.json" '"version": "[^"]+"' "`"version`": `"$Version`""
 Set-InFile "$PSScriptRoot\packaging\ClipTool.iss" '#define AppVersion "[^"]+"' "#define AppVersion `"$Version`""
 
+# --- the phone app's pages must be in relay/pages.txt, or ClipTool's server does not pass them on
+Push-Location "$PSScriptRoot\src-tauri"
+cargo test --release official_pages
+$ok = $LASTEXITCODE
+Pop-Location
+if ($ok -ne 0) { throw "relay/pages.txt is not up to date: run the test official_pages with CLIPTOOL_PAGES=1" }
+
 # --- build (app + installer)
 & "$PSScriptRoot\build.ps1"
 Assert-Ok "build"

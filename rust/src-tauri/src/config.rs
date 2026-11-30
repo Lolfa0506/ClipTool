@@ -174,7 +174,9 @@ pub struct Config {
     pub archive_favorites: bool,
     /// Phone as a remote control (see remote.rs).
     pub remote_enabled: bool,
-    /// Phone app from anywhere: "https://<relay server>#<key>" (see tunnel.rs), empty = off.
+    /// Phone app from anywhere through ClipTool's server (see tunnel.rs).
+    pub away_enabled: bool,
+    /// Phone app from anywhere through an own server: "https://<relay server>#<key>", empty = none.
     pub relay_code: String,
 }
 
@@ -261,6 +263,7 @@ impl Default for Config {
             archive_days: 0,
             archive_favorites: false,
             remote_enabled: false,
+            away_enabled: false,
             relay_code: String::new(),
         }
     }

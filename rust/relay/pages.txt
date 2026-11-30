@@ -1,0 +1,8 @@
+# Hashes of the phone app's pages (remote.rs). ClipTool's server passes only these on for the PCs of others.
+# Added by: CLIPTOOL_PAGES=1 cargo test official_pages. Old versions stay in, so they keep working.
+995d1528aac1793594fed6a86b4d214bad62f144ef25f339ae8ee418d14ed5de  2.12.0 page de
+af248fb97852e768833a3b6bcc202dafb5dd9d52cc38642f16ff437f7a1bcbbe  2.12.0 manifest de
+5405687a861c6980cffb2c276c72a6c283512b4413799e12597a7f3c5befeede  2.12.0 page en
+7c96a12f2d204579c11f22d90f84b65a85bd5258544d2e4f6412fb536cafe766  2.12.0 manifest en
+ec593a75e44ab79645cb7db0748ab4ea14f5660dcc411d6966b9f40eccc9ed7e  2.12.0 sw.js
+9487100a5a4fef4d7479676daa99318bda97d567e0a5dade07eba3407fa36d08  2.12.0 icon.svg

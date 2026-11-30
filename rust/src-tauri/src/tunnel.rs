@@ -7,10 +7,17 @@
 //! text message per request: `{"id", "method", "path", "range"}`. The answer goes over a new
 //! WebSocket `/agent/data/<id>`: a text message `{"status", "headers": [[name, value], ...]}`,
 //! then the body as binary messages. Both carry `Authorization: Bearer <key>`.
+//!
+//! Two ways in: with the connection code of an own server ("owner", the only PC at `/`), or as a
+//! "guest" of ClipTool's server. A guest PC makes its own secret key and is reached at
+//! `/p/<id>/`, the id being a hash of that key: every PC has its own address, and nobody else can
+//! answer there. Guests use `/pc/control` and `/pc/data/<id>`.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -22,6 +29,9 @@ use tungstenite::{HandshakeError, Message, WebSocket};
 pub type LocalFn = Arc<dyn Fn() -> Option<SocketAddr> + Send + Sync>;
 
 type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
+
+/// ClipTool's server, for everyone who turns on "Unterwegs" without an own server.
+pub const PUBLIC: &str = "https://d33mg1rdb0.apps.bot-hosting.cloud";
 
 /// Requests answered at once; more wait on the relay (which gives up after a while).
 const MAX_ACTIVE: usize = 32;
@@ -62,6 +72,8 @@ pub struct Relay {
     /// `https://host` (`http://127.0.0.1:port` only for tests), no slash at the end.
     pub base: String,
     pub key: String,
+    /// One of many PCs on ClipTool's server, at its own address there.
+    pub guest: bool,
 }
 
 impl Relay {
@@ -86,7 +98,44 @@ impl Relay {
         if !tls && name != "127.0.0.1" && name != "localhost" {
             return None;
         }
-        Some(Relay { base: format!("{}://{host}", if tls { "https" } else { "http" }), key: key.to_string() })
+        Some(Relay { base: format!("{}://{host}", if tls { "https" } else { "http" }), key: key.to_string(), guest: false })
+    }
+
+    /// This PC as a guest of the server at `base`, with the key in `file` (made if there is none).
+    pub fn guest(base: &str, file: &Path) -> Result<Relay, String> {
+        let saved = std::fs::read_to_string(file).unwrap_or_default();
+        let mut key = saved.trim().to_string();
+        if !valid_guest_key(&key) {
+            key = new_guest_key()?;
+            if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            std::fs::write(file, &key).map_err(|e| format!("{}: {e}", file.display()))?;
+        }
+        Ok(Relay { base: base.to_string(), key, guest: true })
+    }
+
+    /// The guest's part of the address. The server works it out from the key the same way.
+    fn id(&self) -> String {
+        let hash = Sha256::digest(format!("cliptool-pc:{}", self.key).as_bytes());
+        hash[..16].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Where the phone finds this PC (no slash at the end).
+    fn link_base(&self) -> String {
+        if self.guest {
+            format!("{}/p/{}", self.base, self.id())
+        } else {
+            self.base.clone()
+        }
+    }
+
+    fn control_path(&self) -> &'static str {
+        if self.guest { "/pc/control" } else { "/agent/control" }
+    }
+
+    fn data_path(&self, id: &str) -> String {
+        format!("{}/data/{id}", if self.guest { "/pc" } else { "/agent" })
     }
 
     fn ws_url(&self, path: &str) -> String {
@@ -95,6 +144,18 @@ impl Relay {
             None => format!("ws://{}{path}", self.base.trim_start_matches("http://")),
         }
     }
+}
+
+/// 32 random bytes in base64url.
+fn new_guest_key() -> Result<String, String> {
+    use base64::Engine;
+    let mut b = [0u8; 32];
+    getrandom::getrandom(&mut b).map_err(|e| e.to_string())?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b))
+}
+
+fn valid_guest_key(key: &str) -> bool {
+    key.len() == 43 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -172,11 +233,12 @@ pub fn status() -> Status {
     lock(&STATUS).1.clone()
 }
 
-/// `https://host` of the relay while connected to it.
+/// Start of this PC's links at the relay while connected to it: `https://host`, for a guest
+/// `https://host/p/<id>`.
 pub fn online_base() -> Option<String> {
     let guard = lock(&TUNNEL);
     let t = guard.as_ref()?;
-    (status().state == "online").then(|| t.relay.base.clone())
+    (status().state == "online").then(|| t.relay.link_base())
 }
 
 fn run(gen: u64, relay: Relay, local: LocalFn, stop: Arc<AtomicBool>, control: Arc<Mutex<Option<TcpStream>>>) {
@@ -184,7 +246,7 @@ fn run(gen: u64, relay: Relay, local: LocalFn, stop: Arc<AtomicBool>, control: A
     let mut wait = 1u64;
     let mut last_error = String::new();
     while !stop.load(Ordering::SeqCst) {
-        match connect(&relay, "/agent/control", CONTROL_SILENCE) {
+        match connect(&relay, relay.control_path(), CONTROL_SILENCE) {
             Ok((mut ws, raw)) => {
                 *lock(&control) = Some(raw);
                 if stop.load(Ordering::SeqCst) {
@@ -252,9 +314,12 @@ fn connect(relay: &Relay, path: &str, read_timeout: Duration) -> Result<(Ws, Tcp
     let _ = tcp.set_nodelay(true);
     let raw = tcp.try_clone().map_err(|e| e.to_string())?;
     let (ws, _) = tungstenite::client_tls_with_config(req, tcp, None, None).map_err(|e| match e {
-        // The relay answers a wrong key like an unknown page.
+        // The relay answers a wrong key like an unknown page, and so it does when it takes no guests.
         HandshakeError::Failure(tungstenite::Error::Http(r)) if r.status().as_u16() == 404 => {
-            crate::i18n::t("relay_bad_code").to_string()
+            crate::i18n::t(if relay.guest { "relay_no_guests" } else { "relay_bad_code" }).to_string()
+        }
+        HandshakeError::Failure(tungstenite::Error::Http(r)) if relay.guest && matches!(r.status().as_u16(), 429 | 503) => {
+            crate::i18n::t("relay_full").to_string()
         }
         HandshakeError::Failure(e) => format!("{} ({e})", unreachable()),
         HandshakeError::Interrupted(_) => unreachable(),
@@ -383,7 +448,7 @@ fn answer(relay: &Relay, local: Option<SocketAddr>, job: &Job) -> Result<(), Str
         conn.write_all(head.as_bytes()).map_err(|_| "phone app not reachable")?;
         Ok(conn)
     });
-    let (mut ws, raw) = connect(relay, &format!("/agent/data/{}", job.id), Duration::from_secs(15))?;
+    let (mut ws, raw) = connect(relay, &relay.data_path(&job.id), Duration::from_secs(15))?;
     let _ = raw; // the socket closes with `ws`
     let mut conn = match asked {
         Ok(c) => c,
@@ -453,6 +518,8 @@ mod tests {
         let r = Relay::parse(&format!(" https://My-App.apps.bot-hosting.cloud/#{}\r\n{} ", &key[..20], &key[20..])).unwrap();
         assert_eq!(r.base, "https://my-app.apps.bot-hosting.cloud");
         assert_eq!(r.key, key);
+        assert_eq!((r.guest, r.link_base()), (false, r.base.clone()));
+        assert_eq!((r.control_path(), r.data_path("ab").as_str()), ("/agent/control", "/agent/data/ab"));
         assert_eq!(r.ws_url("/agent/control"), "wss://my-app.apps.bot-hosting.cloud/agent/control");
         let t = Relay::parse(&format!("http://127.0.0.1:8080#{key}")).unwrap();
         assert_eq!(t.ws_url("/x"), "ws://127.0.0.1:8080/x");
@@ -468,6 +535,31 @@ mod tests {
         ] {
             assert_eq!(Relay::parse(&bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn guest_key() {
+        let dir = std::env::temp_dir().join(format!("cliptool-guest-{}", std::process::id()));
+        let (a, b) = (dir.join("a").join("key.txt"), dir.join("b.txt"));
+        let one = Relay::guest("https://example.com", &a).unwrap();
+        assert!(one.guest && valid_guest_key(&one.key));
+        // The same PC keeps its address, another PC has another one.
+        assert_eq!(Relay::guest("https://example.com", &a).unwrap(), one);
+        let two = Relay::guest("https://example.com", &b).unwrap();
+        assert!(one.key != two.key && one.id() != two.id());
+        assert_eq!(one.id().len(), 32);
+        assert_eq!(one.link_base(), format!("https://example.com/p/{}", one.id()));
+        // The address does not give the key away, and is what the server makes of it (main.py).
+        assert!(!one.link_base().contains(&one.key));
+        let known = Relay { base: "https://h".into(), key: "A".repeat(43), guest: true };
+        assert_eq!(known.id(), "a03c6443892730e13cfc7018717951ea");
+        assert_eq!((known.control_path(), known.data_path("ab").as_str()), ("/pc/control", "/pc/data/ab"));
+        // A broken file gets a new key.
+        std::fs::write(&b, "oops").unwrap();
+        assert!(valid_guest_key(&Relay::guest("https://example.com", &b).unwrap().key));
+        std::fs::remove_dir_all(&dir).unwrap();
+        // What the app uses.
+        assert!(PUBLIC.starts_with("https://") && !PUBLIC.ends_with('/'));
     }
 
     #[test]
@@ -558,7 +650,8 @@ mod tests {
     }
 
     /// The real phone app server through the real relay (`rust/relay/main.py`), driven by a script:
-    /// RELAY_E2E = "http://127.0.0.1:<port>#<key>", RELAY_E2E_DIR = a folder with "clip.mp4" and
+    /// RELAY_E2E = "http://127.0.0.1:<port>#<key>" ("#guest": as a guest, with the key in
+    /// RELAY_E2E_DIR/relay-key.txt; its address goes to RELAY_E2E_DIR/link.txt), RELAY_E2E_DIR = a folder with "clip.mp4" and
     /// "thumb.jpg". Writes the token to RELAY_E2E_DIR/token.txt and serves until the file "stop"
     /// appears there (at most 10 minutes).
     #[test]
@@ -567,7 +660,7 @@ mod tests {
         use crate::remote::{self, ClipEntry, Library};
         let code = std::env::var("RELAY_E2E").expect("RELAY_E2E");
         let dir = std::path::PathBuf::from(std::env::var("RELAY_E2E_DIR").expect("RELAY_E2E_DIR"));
-        std::env::set_var("CLIPTOOL_PHONE_BIND", "127.0.0.1");
+        std::env::set_var("CLIPTOOL_PHONE_BIND", "127.0.0.77");
         crate::push::use_dir(Some(dir.join("push")));
         let (clip, thumb) = (dir.join("clip.mp4"), dir.join("thumb.jpg"));
         // The clips: clip.mp4 and what the phone makes from it (in RELAY_E2E_DIR/clips).
@@ -637,7 +730,12 @@ mod tests {
         }));
         let pc: remote::StatusFn = Arc::new(|| remote::Status { recording: true, game: Some("VALORANT".into()), ..Default::default() });
         remote::start(&dir.join("token.txt"), "de", Arc::new(|a| Ok(format!("ok {}", a.name()))), pc).unwrap();
-        start(Relay::parse(&code).expect("code"), Arc::new(|| remote::local_link().map(|(a, _)| a)));
+        let relay = match code.strip_suffix("#guest") {
+            Some(base) => Relay::guest(base, &dir.join("relay-key.txt")).expect("guest"),
+            None => Relay::parse(&code).expect("code"),
+        };
+        std::fs::write(dir.join("link.txt"), relay.link_base()).unwrap();
+        start(relay, Arc::new(|| remote::local_link().map(|(a, _)| a)));
         for _ in 0..6000 {
             if dir.join("stop").exists() {
                 break;

@@ -1345,15 +1345,26 @@ fn apply_remote(app: &AppHandle) -> Result<Option<remote::RemoteInfo>, String> {
     info.map(Some)
 }
 
-/// Connect to the relay server (phone app from anywhere) if the phone app is on and a
-/// connection code is set; else disconnect.
+/// This PC's own key for ClipTool's server (see tunnel.rs).
+fn relay_key_file() -> PathBuf {
+    config::app_dir().join("relay-key.txt")
+}
+
+/// Connect to the relay server (phone app from anywhere) if the phone app is on and a connection
+/// code of an own server is set, or "on the go" is on (ClipTool's server); else disconnect.
 fn apply_tunnel(app: &AppHandle) {
     let st = state(app);
-    let (on, code) = {
+    let (on, away, code) = {
         let c = st.cfg.lock().unwrap();
-        (c.remote_enabled, c.relay_code.clone())
+        (c.remote_enabled && remote::local_link().is_some(), c.away_enabled, c.relay_code.clone())
     };
-    match tunnel::Relay::parse(&code).filter(|_| on && remote::local_link().is_some()) {
+    let guest = || tunnel::Relay::guest(tunnel::PUBLIC, &relay_key_file()).map_err(|e| log::warn!("relay: {e}")).ok();
+    let relay = match tunnel::Relay::parse(&code) {
+        _ if !on => None,
+        None if away => guest(),
+        own => own,
+    };
+    match relay {
         Some(relay) => tunnel::start(relay, Arc::new(|| remote::local_link().map(|(addr, _)| addr))),
         None => tunnel::stop(),
     }
@@ -2242,7 +2253,7 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
         if let Err(e) = apply_remote(&app) {
             log::warn!("remote control: {e}");
         }
-    } else if new.relay_code != old.relay_code {
+    } else if new.relay_code != old.relay_code || new.away_enabled != old.away_enabled {
         apply_tunnel(&app);
     }
     if new.voice_command != old.voice_command || (new.voice_command && new.language != old.language) {
