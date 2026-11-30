@@ -10,7 +10,7 @@ use base64::Engine;
 use hkdf::Hkdf;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -93,7 +93,7 @@ fn signing_key() -> Result<SecretKey, String> {
 }
 
 fn public_of(key: &SecretKey) -> String {
-    B64.encode(key.public_key().to_encoded_point(false).as_bytes())
+    B64.encode(key.public_key().to_sec1_point(false).as_bytes())
 }
 
 /// The key the phone needs to subscribe ("applicationServerKey").
@@ -111,8 +111,10 @@ pub fn valid_endpoint(url: &str) -> bool {
         return true;
     }
     let Some(rest) = url.strip_prefix("https://") else { return false };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if host.contains(['@', ':']) {
+    let host = rest.split('/').next().unwrap_or("");
+    // Only plain names: to the HTTP library a backslash ends the name as well, and other
+    // characters have their own meanings ("https://192.168.1.1\\.notify.windows.com/").
+    if rest.contains('\\') || !host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-') {
         return false;
     }
     HOSTS.iter().any(|h| match h.strip_prefix('.') {
@@ -122,7 +124,19 @@ pub fn valid_endpoint(url: &str) -> bool {
 }
 
 fn load() -> Vec<Sub> {
-    std::fs::read_to_string(dir().join("push-subs.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    let mut list: Vec<Sub> =
+        std::fs::read_to_string(dir().join("push-subs.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    list.retain(|s| valid_endpoint(&s.endpoint)); // also what an older version let in
+    list
+}
+
+/// Nobody is notified any more (a new link: who had the old one must not hear about new clips).
+pub fn forget_all() -> Result<(), String> {
+    let _g = lock(&FILES);
+    match std::fs::remove_file(dir().join("push-subs.json")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
 }
 
 fn save(list: &[Sub]) -> Result<(), String> {
@@ -185,7 +199,7 @@ fn encrypt_with(ephemeral: &SecretKey, salt: &[u8; 16], ua_public: &[u8], auth: 
     }
     let ua = PublicKey::from_sec1_bytes(ua_public).map_err(|_| "bad key")?;
     let shared = p256::ecdh::diffie_hellman(ephemeral.to_nonzero_scalar(), ua.as_affine());
-    let as_public = ephemeral.public_key().to_encoded_point(false);
+    let as_public = ephemeral.public_key().to_sec1_point(false);
     let mut info = b"WebPush: info\0".to_vec();
     info.extend_from_slice(ua_public);
     info.extend_from_slice(as_public.as_bytes());
@@ -200,7 +214,7 @@ fn encrypt_with(ephemeral: &SecretKey, salt: &[u8; 16], ua_public: &[u8], auth: 
     padded.push(2);
     let sealed = Aes128Gcm::new_from_slice(&cek)
         .map_err(|e| e.to_string())?
-        .encrypt(Nonce::from_slice(&nonce), padded.as_ref())
+        .encrypt(&Nonce::from(nonce), padded.as_ref())
         .map_err(|e| e.to_string())?;
     let mut out = salt.to_vec();
     out.extend_from_slice(&RECORD.to_be_bytes());
@@ -231,7 +245,10 @@ fn post(sub: &Sub, msg: &Message) -> Result<u16, String> {
     let auth = decode(&sub.auth).ok_or("bad secret")?;
     let body = encrypt(&ua, &auth, &serde_json::to_vec(msg).unwrap_or_default())?;
     let authorization = vapid(&sub.endpoint, &key, chrono::Utc::now().timestamp());
-    let res = crate::updater::agent()
+    // Straight to the push service, not wherever an answer points to.
+    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).https_only(!cfg!(test)).redirects(0)
+        .user_agent(concat!("ClipTool/", env!("CARGO_PKG_VERSION"))).build();
+    let res = agent
         .post(&sub.endpoint)
         .timeout(Duration::from_secs(20))
         .set("TTL", "86400")
@@ -246,7 +263,11 @@ fn post(sub: &Sub, msg: &Message) -> Result<u16, String> {
             log::warn!("push: {code} {}", r.into_string().unwrap_or_default().chars().take(200).collect::<String>());
             Ok(code)
         }
-        Err(e) => Err(e.to_string()),
+        // Without details: they go to the phone, which does not have to know what is reachable here.
+        Err(e) => {
+            log::warn!("push: {e}");
+            Err("not reachable".into())
+        }
     }
 }
 
@@ -329,6 +350,13 @@ mod tests {
 
     #[test]
     fn endpoints() {
+        // Names that mean another host to the HTTP library.
+        for bad in [r"https://evil.example\.notify.windows.com/x", r"https://192.168.1.1\.notify.windows.com/", "https://evil.example;.notify.windows.com/",
+                    "https://evil.example%2f.notify.windows.com/", "https://a?.notify.windows.com/", "https://a#.notify.windows.com/",
+                    "https://x@wns.notify.windows.com/", "https://wns.notify.windows.com:8443/", "https://WNS.notify.windows.com/",
+                    r"https://wns.notify.windows.com/a\b", "https://web.push.apple.com.evil.example/"] {
+            assert!(!valid_endpoint(bad), "{bad}");
+        }
         for ok in ["https://web.push.apple.com/QGxyz", "https://fcm.googleapis.com/fcm/send/abc",
                    "https://wns2-par02p.notify.windows.com/w/?token=x", "https://updates.push.services.mozilla.com/wpush/v2/x"] {
             assert!(valid_endpoint(ok), "{ok}");
@@ -408,7 +436,7 @@ mod tests {
         let shared = p256::ecdh::diffie_hellman(ua.to_nonzero_scalar(), as_public.as_affine());
         let mut info = b"WebPush: info\0".to_vec();
         info.extend_from_slice(&b(&p256dh));
-        info.extend_from_slice(as_public.to_encoded_point(false).as_bytes());
+        info.extend_from_slice(as_public.to_sec1_point(false).as_bytes());
         let mut ikm = [0u8; 32];
         Hkdf::<Sha256>::new(Some(&[5u8; 16]), shared.raw_secret_bytes()).expand(&info, &mut ikm).unwrap();
         let hk = Hkdf::<Sha256>::new(Some(salt), &ikm);
@@ -416,7 +444,7 @@ mod tests {
         hk.expand(b"Content-Encoding: aes128gcm\0", &mut cek).unwrap();
         hk.expand(b"Content-Encoding: nonce\0", &mut nonce).unwrap();
         let plain = Aes128Gcm::new_from_slice(&cek).unwrap()
-            .decrypt(Nonce::from_slice(&nonce), &body[21 + body[20] as usize..]).unwrap();
+            .decrypt(&Nonce::from(nonce), &body[21 + body[20] as usize..]).unwrap();
         assert_eq!(plain.last(), Some(&2));
         let json: serde_json::Value = serde_json::from_slice(&plain[..plain.len() - 1]).unwrap();
         assert_eq!(json["body"], "VALORANT · Ace");

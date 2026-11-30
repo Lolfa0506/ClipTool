@@ -514,7 +514,7 @@ impl Recorder {
     /// Test source instead of the screen (CLIPTOOL_TEST_SOURCE=1, or "hdr" for 10-bit HDR10
     /// frames): lets automated tests run the whole recorder without capturing anything.
     fn test_source(fps: u32) -> Option<(String, Frames)> {
-        let v = std::env::var("CLIPTOOL_TEST_SOURCE").ok()?;
+        let v = crate::util::test_env("CLIPTOOL_TEST_SOURCE")?;
         let hdr = v == "hdr";
         let fmt = if hdr { "x2bgr10le" } else { "bgra" };
         Some((format!("testsrc2=s=1280x720:r={fps},format={fmt},realtime"), if hdr { Frames::SoftHdr } else { Frames::Soft }))
@@ -841,7 +841,7 @@ impl Recorder {
     fn start_perf(&self, cfg: &Config) {
         let mut p = self.perf.lock().unwrap();
         // Not with the test picture, unless a test wants it (CLIPTOOL_TEST_PERF; counts screen updates only).
-        let test = Self::test_source(cfg.fps).is_some() && std::env::var_os("CLIPTOOL_TEST_PERF").is_none();
+        let test = Self::test_source(cfg.fps).is_some() && crate::util::test_env("CLIPTOOL_TEST_PERF").is_none();
         if !cfg.perf_data || test {
             if let Some((_, _, old)) = p.take() {
                 old.stop();

@@ -18,9 +18,10 @@ pub fn send_file(webhook: &str, file: &Path, text: &str) -> Result<(), String> {
         return Err(crate::i18n::t("webhook_invalid").into());
     }
     let data = std::fs::read(file).map_err(|e| e.to_string())?;
-    let name = file.file_name().unwrap_or_default().to_string_lossy().replace('"', "");
+    let name = file.file_name().unwrap_or_default().to_string_lossy().replace(['"', '\r', '\n'], "");
     let boundary = format!("----ClipTool{}", chrono::Local::now().timestamp_nanos_opt().unwrap_or(0));
-    let payload = serde_json::json!({ "content": text }).to_string();
+    // A clip named "@everyone" must not ping the server.
+    let payload = serde_json::json!({ "content": text, "allowed_mentions": { "parse": [] } }).to_string();
     let mut body = Vec::with_capacity(data.len() + 1024);
     body.extend_from_slice(format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n{payload}\r\n"
@@ -41,6 +42,25 @@ pub fn send_file(webhook: &str, file: &Path, text: &str) -> Result<(), String> {
             let msg = resp.into_string().unwrap_or_default();
             Err(format!("Discord {code}: {}", msg.chars().take(200).collect::<String>()))
         }
-        Err(e) => Err(e.to_string()),
+        // Without the address: it contains the webhook's secret, and the message shows up on screen.
+        Err(ureq::Error::Transport(t)) => Err(format!("Discord: {}", t.kind())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webhook_stays_secret() {
+        assert!(valid_webhook("https://discord.com/api/webhooks/123/abc-DEF_1"));
+        for bad in ["http://discord.com/api/webhooks/1/a", "https://discord.com.evil.example/api/webhooks/1/a", "https://evil.example/https://discord.com/api/webhooks/1/a",
+                    "https://discord.com/api/webhooks/1/a?x=1", "https://discord.com@evil.example/api/webhooks/1/a"] {
+            assert!(!valid_webhook(bad), "{bad}");
+        }
+        // A connection error (nobody listens there) must not show the address.
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+        let Err(ureq::Error::Transport(t)) = agent.post("https://127.0.0.1:9/api/webhooks/1/SECRET").send_bytes(b"") else { panic!("expected an error") };
+        assert!(t.to_string().contains("SECRET") && !format!("Discord: {}", t.kind()).contains("SECRET"));
     }
 }

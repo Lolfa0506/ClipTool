@@ -97,7 +97,7 @@ pub fn is_hdr(index: u32) -> bool {
     use windows::core::Interface;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     use windows::Win32::Graphics::Dxgi::IDXGIOutput6;
-    if std::env::var_os("CLIPTOOL_FAKE_HDR").is_some() {
+    if crate::util::test_env("CLIPTOOL_FAKE_HDR").is_some() {
         return true;
     }
     unsafe {

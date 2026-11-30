@@ -11,7 +11,8 @@
 //! Two ways in: with the connection code of an own server ("owner", the only PC at `/`), or as a
 //! "guest" of ClipTool's server. A guest PC makes its own secret key and is reached at
 //! `/p/<id>/`, the id being a hash of that key: every PC has its own address, and nobody else can
-//! answer there. Guests use `/pc/control` and `/pc/data/<id>`.
+//! answer there. Guests use `/pc/control` and `/pc/data/<id>`. The control connection also says the
+//! SHA-256 of the token in the links (`X-Token-Hash`): the relay turns other requests away itself.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -37,6 +38,9 @@ pub const PUBLIC: &str = "https://d33mg1rdb0.apps.bot-hosting.cloud";
 const MAX_ACTIVE: usize = 32;
 /// The relay pings the control connection every 20 s: this long without anything means it is gone.
 const CONTROL_SILENCE: Duration = Duration::from_secs(70);
+/// Largest message taken from the relay (a request: path and range), and requests taken in a second.
+const MAX_MESSAGE: usize = 64 * 1024;
+const MAX_RATE: usize = 60;
 /// Pieces of the body sent to the relay.
 const PIECE: usize = 64 * 1024;
 /// Connections to the local server at once: it takes 8 and drops more, so the others wait here
@@ -169,6 +173,7 @@ const OFF: Status = Status { state: "off", error: None };
 
 struct Tunnel {
     relay: Relay,
+    token: String,
     stop: Arc<AtomicBool>,
     /// The control connection's socket, to end a blocking read at once.
     control: Arc<Mutex<Option<TcpStream>>>,
@@ -200,11 +205,13 @@ fn set_status(gen: u64, state: &'static str, error: Option<String>) {
 }
 
 /// Connect to `relay` (or keep the connection if it is the same) and answer through `local`.
-pub fn start(relay: Relay, local: LocalFn) {
+/// `token`: the one in the links. The relay gets its hash, so it can turn strangers away itself.
+pub fn start(relay: Relay, token: &str, local: LocalFn) {
     let mut guard = lock(&TUNNEL);
-    if guard.as_ref().is_some_and(|t| t.relay == relay) {
+    if guard.as_ref().is_some_and(|t| t.relay == relay && t.token == token) {
         return;
     }
+    let token_hash: String = Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     if let Some(old) = guard.take() {
         old.end();
     }
@@ -213,11 +220,11 @@ pub fn start(relay: Relay, local: LocalFn) {
     let stop = Arc::new(AtomicBool::new(false));
     let control = Arc::new(Mutex::new(None));
     let (s, c, r) = (stop.clone(), control.clone(), relay.clone());
-    let spawned = std::thread::Builder::new().name("relay-tunnel".into()).spawn(move || run(gen, r, local, s, c));
+    let spawned = std::thread::Builder::new().name("relay-tunnel".into()).spawn(move || run(gen, r, token_hash, local, s, c));
     if let Err(e) = spawned {
         set_status(gen, "error", Some(e.to_string()));
     }
-    *guard = Some(Tunnel { relay, stop, control });
+    *guard = Some(Tunnel { relay, token: token.to_string(), stop, control });
 }
 
 pub fn stop() {
@@ -241,12 +248,12 @@ pub fn online_base() -> Option<String> {
     (status().state == "online").then(|| t.relay.link_base())
 }
 
-fn run(gen: u64, relay: Relay, local: LocalFn, stop: Arc<AtomicBool>, control: Arc<Mutex<Option<TcpStream>>>) {
+fn run(gen: u64, relay: Relay, token_hash: String, local: LocalFn, stop: Arc<AtomicBool>, control: Arc<Mutex<Option<TcpStream>>>) {
     let active = Arc::new(AtomicUsize::new(0));
     let mut wait = 1u64;
     let mut last_error = String::new();
     while !stop.load(Ordering::SeqCst) {
-        match connect(&relay, relay.control_path(), CONTROL_SILENCE) {
+        match connect(&relay, relay.control_path(), CONTROL_SILENCE, &token_hash) {
             Ok((mut ws, raw)) => {
                 *lock(&control) = Some(raw);
                 if stop.load(Ordering::SeqCst) {
@@ -255,9 +262,17 @@ fn run(gen: u64, relay: Relay, local: LocalFn, stop: Arc<AtomicBool>, control: A
                 log::info!("relay: connected to {}", relay.base);
                 set_status(gen, "online", None);
                 (wait, last_error) = (1, String::new());
+                let (mut second, mut taken) = (Instant::now(), 0);
                 let why = loop {
                     match ws.read() {
                         Ok(msg) if msg.is_text() => {
+                            if second.elapsed() >= Duration::from_secs(1) {
+                                (second, taken) = (Instant::now(), 0);
+                            }
+                            taken += 1;
+                            if taken > MAX_RATE {
+                                continue; // the relay answers the phone with a timeout
+                            }
                             if let Ok(text) = msg.to_text() {
                                 job(text, &relay, &local, &active);
                             }
@@ -296,12 +311,17 @@ fn run(gen: u64, relay: Relay, local: LocalFn, stop: Arc<AtomicBool>, control: A
 }
 
 /// WebSocket to `path` of the relay, and a handle of its socket (to close it).
-fn connect(relay: &Relay, path: &str, read_timeout: Duration) -> Result<(Ws, TcpStream), String> {
+fn connect(relay: &Relay, path: &str, read_timeout: Duration, token_hash: &str) -> Result<(Ws, TcpStream), String> {
     let unreachable = || crate::i18n::t("relay_unreachable").to_string();
     let mut req = relay.ws_url(path).into_client_request().map_err(|e| e.to_string())?;
     let auth = format!("Bearer {}", relay.key).parse().map_err(|_| crate::i18n::t("relay_bad_code").to_string())?;
     req.headers_mut().insert("Authorization", auth);
     req.headers_mut().insert("User-Agent", concat!("ClipTool/", env!("CARGO_PKG_VERSION")).parse().expect("ascii"));
+    if let Ok(v) = tungstenite::http::HeaderValue::from_str(token_hash) {
+        if !token_hash.is_empty() {
+            req.headers_mut().insert("X-Token-Hash", v);
+        }
+    }
     let host = req.uri().host().ok_or_else(unreachable)?.trim_start_matches('[').trim_end_matches(']').to_string();
     let port = req.uri().port_u16().unwrap_or(if relay.base.starts_with("https://") { 443 } else { 80 });
     let addrs: Vec<SocketAddr> = (host.as_str(), port).to_socket_addrs().map_err(|_| unreachable())?.collect();
@@ -313,7 +333,9 @@ fn connect(relay: &Relay, path: &str, read_timeout: Duration) -> Result<(Ws, Tcp
     tcp.set_write_timeout(Some(Duration::from_secs(60))).map_err(|e| e.to_string())?;
     let _ = tcp.set_nodelay(true);
     let raw = tcp.try_clone().map_err(|e| e.to_string())?;
-    let (ws, _) = tungstenite::client_tls_with_config(req, tcp, None, None).map_err(|e| match e {
+    // The relay sends short messages only; a hostile one must not fill the memory.
+    let limits = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
+    let (ws, _) = tungstenite::client_tls_with_config(req, tcp, Some(limits), None).map_err(|e| match e {
         // The relay answers a wrong key like an unknown page, and so it does when it takes no guests.
         HandshakeError::Failure(tungstenite::Error::Http(r)) if r.status().as_u16() == 404 => {
             crate::i18n::t(if relay.guest { "relay_no_guests" } else { "relay_bad_code" }).to_string()
@@ -368,8 +390,9 @@ fn job(text: &str, relay: &Relay, local: &LocalFn, active: &Arc<AtomicUsize>) {
     }
 }
 
-/// The request to the local server, or None if the relay sent something odd.
-fn request_head(job: &Job, addr: SocketAddr) -> Option<String> {
+/// The request to the local server, or None if the relay sent something odd. `guest`: the relay is
+/// run by someone else, so not everything is allowed (see remote.rs).
+fn request_head(job: &Job, addr: SocketAddr, guest: bool) -> Option<String> {
     let method = match job.method.as_str() {
         m @ ("GET" | "HEAD" | "POST") => m,
         _ => return None,
@@ -384,6 +407,9 @@ fn request_head(job: &Job, addr: SocketAddr) -> Option<String> {
     });
     if let Some(r) = range {
         head.push_str(&format!("Range: {r}\r\n"));
+    }
+    if guest {
+        head.push_str("X-ClipTool-Guest: 1\r\n");
     }
     head.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
     Some(head)
@@ -442,13 +468,13 @@ fn answer(relay: &Relay, local: Option<SocketAddr>, job: &Job) -> Result<(), Str
         if held.is_none() {
             return Err("busy");
         }
-        let head = request_head(job, addr).ok_or("bad request")?;
+        let head = request_head(job, addr, relay.guest).ok_or("bad request")?;
         let mut conn = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|_| "phone app not reachable")?;
         conn.set_read_timeout(Some(Duration::from_secs(60))).map_err(|_| "socket")?;
         conn.write_all(head.as_bytes()).map_err(|_| "phone app not reachable")?;
         Ok(conn)
     });
-    let (mut ws, raw) = connect(relay, &relay.data_path(&job.id), Duration::from_secs(15))?;
+    let (mut ws, raw) = connect(relay, &relay.data_path(&job.id), Duration::from_secs(15), "")?;
     let _ = raw; // the socket closes with `ws`
     let mut conn = match asked {
         Ok(c) => c,
@@ -474,30 +500,31 @@ fn answer(relay: &Relay, local: Option<SocketAddr>, job: &Job) -> Result<(), Str
     send_head(&mut ws, status, &headers)?;
     let no_body = job.method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status);
     if !no_body {
-        // As much as Content-Length says, or up to the end of the connection.
-        let mut left: Option<u64> = headers
+        // As much as Content-Length says, or up to the end of the connection. In whole pieces: the
+        // relay does not take crumbs.
+        let mut left: u64 = headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-            .and_then(|(_, v)| v.parse().ok());
-        let mut send = |bytes: &[u8], ws: &mut Ws| -> Result<bool, String> {
-            let take = left.map_or(bytes.len(), |l| bytes.len().min(l as usize));
-            for piece in bytes[..take].chunks(PIECE) {
-                ws.send(Message::binary(piece.to_vec())).map_err(|e| e.to_string())?;
-            }
-            if let Some(l) = left.as_mut() {
-                *l -= take as u64;
-                return Ok(*l > 0);
-            }
-            Ok(true)
-        };
-        let mut more = send(&first, &mut ws)?;
+            .and_then(|(_, v)| v.parse().ok())
+            .unwrap_or(u64::MAX);
+        let mut buf = first;
         let mut chunk = vec![0u8; PIECE];
-        while more {
-            let n = conn.read(&mut chunk).map_err(|e| e.to_string())?;
-            if n == 0 {
+        loop {
+            let want = left.min(PIECE as u64) as usize;
+            while buf.len() < want {
+                let n = conn.read(&mut chunk[..want - buf.len()]).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let take = buf.len().min(want);
+            if take == 0 {
                 break;
             }
-            more = send(&chunk[..n], &mut ws)?;
+            ws.send(Message::binary(buf[..take].to_vec())).map_err(|e| e.to_string())?;
+            buf.drain(..take);
+            left -= take as u64;
         }
     }
     finish(ws);
@@ -566,13 +593,16 @@ mod tests {
     fn request_to_local_server() {
         let addr: SocketAddr = "127.0.0.1:47820".parse().unwrap();
         let job = |m: &str, p: &str, r: Option<&str>| Job { id: "ab".into(), method: m.into(), path: p.into(), range: r.map(Into::into) };
-        let h = request_head(&job("GET", "/tok/media/x?a=1", Some("bytes=0-99")), addr).unwrap();
+        let h = request_head(&job("GET", "/tok/media/x?a=1", Some("bytes=0-99")), addr, false).unwrap();
         assert_eq!(h, "GET /tok/media/x?a=1 HTTP/1.1\r\nHost: 127.0.0.1:47820\r\nRange: bytes=0-99\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         // A strange Range is left out, a strange request is refused.
-        assert!(!request_head(&job("GET", "/x", Some("bytes=0-1\r\nX: y")), addr).unwrap().contains("Range"));
-        assert!(request_head(&job("PUT", "/x", None), addr).is_none());
-        assert!(request_head(&job("GET", "/x HTTP/1.1\r\nX: y", None), addr).is_none());
-        assert!(request_head(&job("GET", "x", None), addr).is_none());
+        assert!(!request_head(&job("GET", "/x", Some("bytes=0-1\r\nX: y")), addr, false).unwrap().contains("Range"));
+        // Through ClipTool's server: marked, and the mark cannot be taken away or added from outside.
+        let g = request_head(&job("POST", "/tok/action/record", None), addr, true).unwrap();
+        assert!(g.contains("\r\nX-ClipTool-Guest: 1\r\n") && !h.contains("Guest"));
+        assert!(request_head(&job("PUT", "/x", None), addr, false).is_none());
+        assert!(request_head(&job("GET", "/x HTTP/1.1\r\nX: y", None), addr, false).is_none());
+        assert!(request_head(&job("GET", "x", None), addr, false).is_none());
     }
 
     /// A relay that hands one request to the PC and collects the answer, against a local server
@@ -611,6 +641,10 @@ mod tests {
                     let auth = req.headers().get("Authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
                     assert_eq!(auth, format!("Bearer {k}"));
                     assert!(req.uri().path().starts_with(path), "{}", req.uri());
+                    // The token's hash goes with the control connection (never the token itself).
+                    let hash = req.headers().get("X-Token-Hash").map(|v| v.to_str().unwrap().to_string());
+                    let want: String = Sha256::digest(b"tok").iter().map(|b| format!("{b:02x}")).collect();
+                    assert_eq!(hash, (path == "/agent/control").then_some(want));
                     Ok(resp)
                 }
             };
@@ -635,7 +669,7 @@ mod tests {
             let _ = control.read();
         });
         let code = format!("http://127.0.0.1:{port}#{key}");
-        start(Relay::parse(&code).unwrap(), Arc::new(move || Some(local_addr)));
+        start(Relay::parse(&code).unwrap(), "tok", Arc::new(move || Some(local_addr)));
         let (head, got) = out_rx.recv_timeout(Duration::from_secs(20)).expect("answer at the relay");
         let req = req_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(req.starts_with("GET /tok/media/x HTTP/1.1\r\n") && req.contains("Range: bytes=1000-200999\r\n"), "{req}");
@@ -735,7 +769,8 @@ mod tests {
             None => Relay::parse(&code).expect("code"),
         };
         std::fs::write(dir.join("link.txt"), relay.link_base()).unwrap();
-        start(relay, Arc::new(|| remote::local_link().map(|(a, _)| a)));
+        let (_, token) = remote::local_link().unwrap();
+        start(relay, &token, Arc::new(|| remote::local_link().map(|(a, _)| a)));
         for _ in 0..6000 {
             if dir.join("stop").exists() {
                 break;
@@ -760,7 +795,7 @@ mod tests {
             let _ = ws.read(); // silent until the PC is gone
         });
         let r = Relay::parse(&format!("http://127.0.0.1:{port}#{}", "x".repeat(40))).unwrap();
-        let (mut ws, _raw) = connect(&r, "/agent/control", Duration::from_secs(1)).unwrap();
+        let (mut ws, _raw) = connect(&r, "/agent/control", Duration::from_secs(1), "").unwrap();
         let t = Instant::now();
         assert!(ws.read().is_err());
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
@@ -779,7 +814,7 @@ mod tests {
             });
         });
         let r = Relay::parse(&format!("http://127.0.0.1:{port}#{}", "x".repeat(40))).unwrap();
-        let err = connect(&r, "/agent/control", Duration::from_secs(5)).err().unwrap();
+        let err = connect(&r, "/agent/control", Duration::from_secs(5), "").err().unwrap();
         assert_eq!(err, crate::i18n::t("relay_bad_code"));
     }
 }

@@ -14,17 +14,23 @@ Zwei Arten von PCs:
 | wer | wer den Schlüssel des Servers kennt (ein PC) | jeder mit ClipTool und eingeschaltetem „Unterwegs“ |
 | Adresse | `https://server/<Token>/` | `https://server/p/<id>/<Token>/` |
 | Schlüssel | `agent_key.txt` auf dem Server | macht jeder PC selbst, bleibt auf dem PC; die id ist ein Hash davon |
-| Grenzen | keine | Anzahl, GB pro Tag, offene Anfragen |
+| Grenzen | kein Tagesvolumen, immer ein Platz frei | Anzahl, GB pro Tag, offene Anfragen |
+| Löschen, Umbenennen, Aufnehmen, Live, Screenshot vom Handy | immer | nur, wenn am PC „Unterwegs fernsteuern“ an ist |
 
-Ein Gast kann sich nicht als anderer PC melden, keine Anfragen anderer sehen oder beantworten und sieht nur, was an seine Adresse geht. Weil alle dieselbe Web-Adresse teilen, gibt der Server von Gästen nur JSON, Bilder und MP4 weiter; Seiten und Skripte nur, wenn ihr Hash in `pages.txt` steht (die echten von ClipTool), mit eigenen Kopfzeilen und eigener Nonce. Die Liste holt er sich aus diesem Repository.
+Ein Gast kann sich nicht als anderer PC melden, keine Anfragen anderer sehen oder beantworten und sieht nur, was an seine Adresse geht. Weil alle dieselbe Web-Adresse teilen, gibt der Server nur JSON, Bilder und MP4 weiter; Seiten und Skripte nur, wenn ihr Hash in `pages.txt` steht (die echten von ClipTool), mit eigenen Kopfzeilen und eigener Nonce. Das gilt auch für den PC des Besitzers, damit ein gestohlener Schlüssel den anderen nicht schadet. Die Liste holt er sich aus diesem Repository.
+
+Der PC nennt beim Verbinden den SHA-256 des Tokens aus seinen Links (`X-Token-Hash`, ab 2.13). Anfragen ohne richtiges Token weist der Server damit selbst ab: Sie kosten keinen Platz und den PC nichts.
+
+Was der Betreiber des Servers (und der Hoster) könnte: Er sieht beim Durchleiten Links und Inhalte. Wer das nicht möchte, nimmt einen eigenen Server oder bleibt im WLAN.
 
 ## Einrichten (z. B. Bot-Hosting.net)
 
 1. Neues Deployment: Anwendung, Quelle „Leer“, Laufzeit Python. 256 MB RAM reichen.
-2. `main.py` und `requirements.txt` aus diesem Ordner hochladen. Startdatei ist `main.py`.
+2. `main.py`, `requirements.txt` und `pages.txt` aus diesem Ordner hochladen. Startdatei ist `main.py`.
+   (`pages.txt` sind die Seiten, die der Server kennt. Neuere holt er sich selbst von GitHub. Ohne die Datei und ohne GitHub zeigt er „Bitte ClipTool aktualisieren“; ClipTool bis 2.11 kennt er nicht.)
 3. Unter „Domains“ die HTTPS-Adresse aktivieren, dann starten.
-4. Die Adresse einmal im Browser öffnen. In der Konsole steht danach:
-   `Verbindungscode (ClipTool > Einstellungen > Handy-App > Eigener Server): https://…#…`
+4. In der Konsole steht beim ersten Start der Verbindungscode: `https://<Adresse dieses Servers>#<Schlüssel>`.
+   Als Adresse die aus Schritt 3 einsetzen. Später zeigt ihn die Konsole nur mit der Umgebungsvariable `SHOW_CODE=1`.
 5. Diesen Code in ClipTool unter Einstellungen → ClipTool aufs Handy → „Eigener Server“ einfügen.
    Der QR-Code („QR-Code zeigen“) führt dann über den Server und geht überall.
 
@@ -45,4 +51,12 @@ Grenzen für Gäste (Umgebungsvariablen): `GUESTS` (PCs gleichzeitig, sonst 50; 
 | `/p/<id>/…` | wird an den Gast mit dieser id weitergereicht |
 | alles andere | wird an den PC des Besitzers weitergereicht (GET, HEAD, POST) |
 
-Der Server gibt Stücke nur so schnell weiter, wie das Handy sie abnimmt (Warteschlange mit 4 Plätzen). Videos laufen deshalb ohne Zwischenspeicher. Grenzen: 96 offene Anfragen (Gäste zusammen 64, ein Gast 16), 600 Anfragen pro Minute und Adresse.
+Der Server gibt Stücke nur so schnell weiter, wie das Handy sie abnimmt (Warteschlange mit 2 Plätzen). Videos laufen deshalb ohne Zwischenspeicher.
+
+Damit einer allein die anderen nicht ausbremsen kann:
+
+- 96 offene Anfragen, davon Gäste zusammen 64. Die Gäste einer Adresse haben 16 Plätze, wird es eng 4; ein Handy wartet bis zu 4 Sekunden auf einen Platz.
+- Ein Besucher: 16 offene Anfragen je PC, 48 insgesamt, 600 pro Minute (gilt auch beim Besitzer).
+- Gäste: 5 PCs je Adresse, `GUEST_GB` pro Tag und PC, das Doppelte pro Adresse, `GUESTS_GB` für alle.
+- Nachrichten ohne Kompression und höchstens 128 KB. Steht eine Antwort 60 Sekunden still, endet sie; solange sie vorankommt, darf sie Stunden dauern. Ein angehaltenes Video holt sich den Rest von selbst neu.
+- Wer Nachrichten schickt, die ClipTool nie schickt, wird getrennt.

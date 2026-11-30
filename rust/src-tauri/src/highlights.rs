@@ -33,8 +33,8 @@ pub struct Moment {
 pub fn levels(ffmpeg: &Path, src: &Path) -> Result<Vec<f64>, String> {
     const RATE: usize = 8000;
     let out = hidden_command(ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-i"])
-        .arg(src)
+        .args(["-hide_banner", "-loglevel", "error"])
+        .args(crate::util::input(src))
         .args(["-map", "0:a:0", "-vn", "-ac", "1", "-ar", &RATE.to_string(), "-f", "s16le", "-"])
         .stderr(Stdio::piped())
         .output()

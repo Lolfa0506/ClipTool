@@ -13,7 +13,7 @@ use serde::Deserialize;
 
 use crate::exports::{probe, Probe};
 use crate::i18n::t;
-use crate::util::hidden_command;
+use crate::util::{hidden_command, input};
 use crate::watermark::Mark;
 
 pub const MAX_EFFECTS: usize = 60;
@@ -497,20 +497,21 @@ pub fn render(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, effe
             if i + 1 < segs.len() {
                 args.extend(["-t".into(), format!("{:.3}", s.end - s.start)]);
             }
-            args.extend(["-i".into(), src.to_string_lossy().into_owned()]);
+            args.extend(input(src));
         }
         for (j, e) in effects.iter().filter(|e| matches!(e, Effect::Sticker { .. })).enumerate() {
             let Effect::Sticker { image, .. } = e else { continue };
             let from = assets.join("stickers").join(image);
             std::fs::copy(&from, work.join(format!("s{j}.png"))).map_err(|_| t("file_missing").to_string())?;
-            args.extend(["-loop".into(), "1".into(), "-framerate".into(), p.fps.clone(), "-i".into(), format!("s{j}.png")]);
+            args.extend(["-loop".into(), "1".into(), "-framerate".into(), p.fps.clone()]);
+            args.extend(input(Path::new(&format!("s{j}.png"))));
         }
         for (j, e) in effects.iter().filter(|e| matches!(e, Effect::Sound { .. })).enumerate() {
             let Effect::Sound { sound, .. } = e else { continue };
             let from = sound_file(ffmpeg, assets, sound)?;
             let ext = from.extension().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "wav".into());
             std::fs::copy(&from, work.join(format!("x{j}.{ext}"))).map_err(|e| e.to_string())?;
-            args.extend(["-i".into(), format!("x{j}.{ext}")]);
+            args.extend(input(Path::new(&format!("x{j}.{ext}"))));
         }
         let has_audio = p.audio || effects.iter().any(|e| matches!(e, Effect::Sound { .. }));
         args.extend(["-filter_complex".into(), graph(&p, &segs, &effects, &font, mix, mark), "-map".into(), "[vout]".into()]);

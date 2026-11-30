@@ -11,9 +11,10 @@
 //! Categories: "knife" (CS2), "1k", "2k", "3k", "4k", "ace" (5 kills / pentakill). A clip
 //! starts a few seconds before the first kill, so a 4K spread over 30 s is complete.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -203,6 +204,25 @@ fn cs2_cfg_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
+/// The game sends this back with every message ("auth" in its file). Other programs and web pages
+/// can reach the port as well, but do not know it: they cannot make ClipTool save clips.
+fn cs2_token() -> &'static str {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let file = crate::config::app_dir().join("cs2-token.txt");
+        let saved = std::fs::read_to_string(&file).unwrap_or_default().trim().to_string();
+        if saved.len() == 32 && saved.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return saved;
+        }
+        let new = crate::phone::token().unwrap_or_default();
+        let _ = std::fs::create_dir_all(crate::config::app_dir());
+        if let Err(e) = std::fs::write(&file, &new) {
+            log::warn!("{}: {e}", file.display());
+        }
+        new
+    })
+}
+
 /// Write the Game State Integration file. Returns "ok", "missing" (CS2 not found) or an error text.
 /// CS2 reads it at its next start.
 pub fn install_cs2() -> String {
@@ -211,7 +231,8 @@ pub fn install_cs2() -> String {
         return "missing".into();
     }
     let content = format!(
-        "\"ClipTool\"\n{{\n  \"uri\" \"http://127.0.0.1:{CS2_PORT}/\"\n  \"timeout\" \"1.0\"\n  \"buffer\" \"0.1\"\n  \"throttle\" \"0.2\"\n  \"heartbeat\" \"10.0\"\n  \"data\"\n  {{\n    \"provider\" \"1\"\n    \"player_id\" \"1\"\n    \"player_state\" \"1\"\n    \"player_weapons\" \"1\"\n    \"round\" \"1\"\n  }}\n}}\n"
+        "\"ClipTool\"\n{{\n  \"uri\" \"http://127.0.0.1:{CS2_PORT}/\"\n  \"timeout\" \"1.0\"\n  \"buffer\" \"0.1\"\n  \"throttle\" \"0.2\"\n  \"heartbeat\" \"10.0\"\n  \"auth\"\n  {{\n    \"token\" \"{}\"\n  }}\n  \"data\"\n  {{\n    \"provider\" \"1\"\n    \"player_id\" \"1\"\n    \"player_state\" \"1\"\n    \"player_weapons\" \"1\"\n    \"round\" \"1\"\n  }}\n}}\n",
+        cs2_token()
     );
     let mut result = "ok".to_string();
     for d in dirs {
@@ -244,55 +265,107 @@ fn cs2_server(active: ActiveFn) {
             return;
         }
     };
-    let mut last_kills: u64 = 0;
+    let last_kills = Arc::new(Mutex::new(0u64));
+    let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
-        let Some(body) = read_request(stream) else { continue };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else { continue };
-        if v["round"]["phase"].as_str() == Some("over") {
-            finish(Game::Cs2);
-        }
-        let me = v["provider"]["steamid"].as_str();
-        if me.is_none() || v["player"]["steamid"].as_str() != me {
-            // Spectating someone else: the local player is dead, no more kills this round.
-            finish(Game::Cs2);
+        // Each in its own thread: one that says nothing must not hold up the game's messages.
+        if open.fetch_add(1, Ordering::SeqCst) >= MAX_OPEN {
+            open.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
-        if v["player"]["state"]["health"].as_u64() == Some(0) {
-            finish(Game::Cs2);
+        let (kills, done, active) = (last_kills.clone(), open.clone(), active.clone());
+        let spawned = std::thread::Builder::new().name("cs2-state".into()).spawn(move || {
+            if let Some(v) = read_request(stream).and_then(|body| from_game(&body, cs2_token())) {
+                cs2_state(&v, &mut kills.lock().unwrap(), &active);
+            }
+            done.fetch_sub(1, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            open.fetch_sub(1, Ordering::SeqCst);
         }
-        let Some(kills) = v["player"]["state"]["round_kills"].as_u64() else { continue };
-        if kills < last_kills {
-            finish(Game::Cs2); // new round
-        }
-        if kills > last_kills && active() {
-            kill(Game::Cs2, Some(kills as u32), active_weapon_is_knife(&v), Duration::from_secs(25));
-        }
-        last_kills = kills;
     }
 }
 
+/// A message of the game: it knows the token from its file.
+fn from_game(body: &str, token: &str) -> Option<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    if !token.is_empty() && v["auth"]["token"].as_str() == Some(token) {
+        return Some(v);
+    }
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| log::warn!("CS2: a message without our token was ignored (if it was the game: restart CS2 once, it reads its file only then)"));
+    None
+}
+
+fn cs2_state(v: &serde_json::Value, last_kills: &mut u64, active: &ActiveFn) {
+    if v["round"]["phase"].as_str() == Some("over") {
+        finish(Game::Cs2);
+    }
+    let me = v["provider"]["steamid"].as_str();
+    if me.is_none() || v["player"]["steamid"].as_str() != me {
+        // Spectating someone else: the local player is dead, no more kills this round.
+        finish(Game::Cs2);
+        return;
+    }
+    if v["player"]["state"]["health"].as_u64() == Some(0) {
+        finish(Game::Cs2);
+    }
+    let Some(kills) = v["player"]["state"]["round_kills"].as_u64() else { return };
+    if kills < *last_kills {
+        finish(Game::Cs2); // new round
+    }
+    if kills > *last_kills && active() {
+        kill(Game::Cs2, Some(kills.min(99) as u32), active_weapon_is_knife(v), Duration::from_secs(25));
+    }
+    *last_kills = kills;
+}
+
+/// Connections at once, size of a request's head and body, and how long it may take altogether.
+const MAX_OPEN: usize = 8;
+const MAX_HEAD: usize = 16 * 1024;
+const MAX_BODY: usize = 1 << 20;
+const REQUEST_TIME: Duration = Duration::from_secs(2);
+
 /// Read one HTTP request, answer 200, return its body.
 fn read_request(mut stream: TcpStream) -> Option<String> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let mut reader = BufReader::new(stream.try_clone().ok()?);
-    let mut len = 0usize;
+    let end = Instant::now() + REQUEST_TIME;
+    let _ = stream.set_write_timeout(Some(REQUEST_TIME));
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut need: Option<(usize, usize)> = None; // where the body starts and ends
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
+        if let Some((start, stop)) = need {
+            if buf.len() >= stop {
+                let body = String::from_utf8(buf[start..stop].to_vec()).ok();
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return body;
+            }
+        }
+        let left = end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+        stream.set_read_timeout(Some(left)).ok()?;
+        let n = stream.read(&mut chunk).ok().filter(|n| *n > 0)?;
+        buf.extend_from_slice(&chunk[..n]);
+        if need.is_some() {
+            continue;
+        }
+        let Some(head) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            if buf.len() > MAX_HEAD {
+                return None;
+            }
+            continue;
+        };
+        let text = String::from_utf8_lossy(&buf[..head]).to_ascii_lowercase();
+        // Browsers say where a request comes from, the game does not.
+        if text.lines().any(|l| l.starts_with("origin:") || l.starts_with("sec-fetch-")) {
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return None;
         }
-        let l = line.trim_end();
-        if l.is_empty() {
-            break;
+        let len = text.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        if len > MAX_BODY {
+            return None;
         }
-        if let Some(v) = l.to_ascii_lowercase().strip_prefix("content-length:") {
-            len = v.trim().parse().unwrap_or(0);
-        }
+        need = Some((head + 4, head + 4 + len));
     }
-    let mut body = vec![0u8; len.min(1 << 20)];
-    reader.read_exact(&mut body).ok()?;
-    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    String::from_utf8(body).ok()
 }
 
 // --------------------------------------------------------- League of Legends
@@ -303,8 +376,17 @@ fn lol_agent() -> Option<ureq::Agent> {
         ureq::AgentBuilder::new()
             .tls_connector(Arc::new(tls))
             .timeout(Duration::from_millis(1500))
+            // Without checking certificates it must not be sent anywhere else.
+            .redirects(0)
             .build(),
     )
+}
+
+fn lol_get(agent: &ureq::Agent, url: &str) -> Option<serde_json::Value> {
+    let r = agent.get(url).call().ok().filter(|r| r.status() == 200)?;
+    let mut text = String::new();
+    r.into_reader().take(4 << 20).read_to_string(&mut text).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 fn lol_poller(active: ActiveFn) {
@@ -313,8 +395,7 @@ fn lol_poller(active: ActiveFn) {
     let mut last_id: Option<i64> = None;
     let mut me = String::new();
     loop {
-        let name: Option<String> = agent.get(&format!("{base}/activeplayername")).call().ok()
-            .and_then(|r| r.into_json().ok());
+        let name = lol_get(&agent, &format!("{base}/activeplayername")).and_then(|v| v.as_str().map(String::from));
         let Some(name) = name else {
             last_id = None; // no match running
             std::thread::sleep(Duration::from_secs(3));
@@ -324,8 +405,7 @@ fn lol_poller(active: ActiveFn) {
             me = name;
             last_id = None;
         }
-        let events: Option<serde_json::Value> = agent.get(&format!("{base}/eventdata")).call().ok()
-            .and_then(|r| r.into_json().ok());
+        let events = lol_get(&agent, &format!("{base}/eventdata"));
         if let Some(list) = events.as_ref().and_then(|e| e["Events"].as_array()) {
             let newest = list.iter().filter_map(|e| e["EventID"].as_i64()).max().unwrap_or(-1);
             match last_id {
@@ -360,6 +440,49 @@ fn lol_poller(active: ActiveFn) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sends `parts` (with a pause between them) and returns what read_request made of it.
+    fn ask(parts: Vec<Vec<u8>>, pause: Duration) -> (Option<String>, Duration) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            for p in parts {
+                if s.write_all(&p).is_err() {
+                    return;
+                }
+                std::thread::sleep(pause);
+            }
+            let _ = s.read(&mut [0u8; 256]);
+        });
+        let t = Instant::now();
+        let r = read_request(l.accept().unwrap().0);
+        (r, t.elapsed())
+    }
+
+    #[test]
+    fn game_state_only_from_the_game() {
+        let post = |extra: &str, body: &str| format!("POST / HTTP/1.1\r\nHost: 127.0.0.1:27532\r\n{extra}Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
+        let none = Duration::ZERO;
+        // As the game sends it, also in pieces.
+        assert_eq!(ask(vec![post("User-Agent: Valve/Steam HTTP Client 1.0\r\n", "{\"a\":1}")], none).0.as_deref(), Some("{\"a\":1}"));
+        let whole = post("", "{\"a\":12345678}");
+        assert_eq!(ask(whole.chunks(20).map(|c| c.to_vec()).collect(), Duration::from_millis(20)).0.as_deref(), Some("{\"a\":12345678}"));
+        // A web page in the browser.
+        assert_eq!(ask(vec![post("Origin: https://evil.example\r\n", "{}")], none).0, None);
+        assert_eq!(ask(vec![post("sec-fetch-site: cross-site\r\n", "{}")], none).0, None);
+        // Endless head, announced size, dripping bytes: refused, and soon.
+        assert_eq!(ask(vec![vec![b'x'; 200_000]], none).0, None);
+        assert_eq!(ask(vec![b"POST / HTTP/1.1\r\nContent-Length: 999999999999\r\n\r\n".to_vec()], none).0, None);
+        let (r, took) = ask(vec![b"x".to_vec(); 60], Duration::from_millis(100));
+        assert!(r.is_none() && took < Duration::from_secs(4), "{took:?}");
+        // Only with the token of the game's file.
+        assert!(from_game(r#"{"auth":{"token":"abc"},"round":{}}"#, "abc").is_some());
+        for bad in [r#"{"auth":{"token":"abd"}}"#, r#"{"auth":{}}"#, "{}", "[]", "no json", r#"{"auth":{"token":["abc"]}}"#] {
+            assert!(from_game(bad, "abc").is_none(), "{bad}");
+        }
+        assert!(from_game(r#"{"auth":{"token":""}}"#, "").is_none());
+    }
 
     #[test]
     fn decide_follows_the_picked_categories() {

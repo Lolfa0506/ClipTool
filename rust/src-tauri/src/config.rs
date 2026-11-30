@@ -176,6 +176,8 @@ pub struct Config {
     pub remote_enabled: bool,
     /// Phone app from anywhere through ClipTool's server (see tunnel.rs).
     pub away_enabled: bool,
+    /// On the go also delete, rename, record, stream and take screenshots (through ClipTool's server).
+    pub away_control: bool,
     /// Phone app from anywhere through an own server: "https://<relay server>#<key>", empty = none.
     pub relay_code: String,
 }
@@ -264,6 +266,7 @@ impl Default for Config {
             archive_favorites: false,
             remote_enabled: false,
             away_enabled: false,
+            away_control: false,
             relay_code: String::new(),
         }
     }
@@ -278,6 +281,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn secrets_in_the_file() {
+        let mut c = Config { stream_key: "live_1_geheim".into(), discord_webhook: "https://discord.com/api/webhooks/1/geheim".into(),
+                             relay_code: String::new(), ..Config::default() };
+        let plain = c.clone();
+        c.seal_secrets();
+        let file = serde_json::to_string(&c).unwrap();
+        assert!(!file.contains("geheim") && c.stream_key.starts_with(SEALED) && c.relay_code.is_empty());
+        let sealed = c.stream_key.clone();
+        c.seal_secrets();
+        assert_eq!(c.stream_key, sealed, "not twice");
+        assert!(!c.open_secrets(), "nothing plain in the file");
+        assert_eq!((&c.stream_key, &c.discord_webhook, &c.relay_code), (&plain.stream_key, &plain.discord_webhook, &plain.relay_code));
+        // From an older version: as it is, and to be encrypted.
+        let mut old = plain.clone();
+        assert!(old.open_secrets());
+        assert_eq!((old.stream_key.as_str(), opened(&old.stream_key)), ("live_1_geheim", "live_1_geheim"));
+        // From another Windows user: kept, but not used.
+        let mut other = Config { stream_key: format!("{SEALED}AAAA"), ..Config::default() };
+        assert!(!other.open_secrets());
+        assert_eq!((other.stream_key.as_str(), opened(&other.stream_key)), ("dpapi:AAAA", ""));
+        other.seal_secrets();
+        assert_eq!(other.stream_key, "dpapi:AAAA");
+        assert!(!Config::default().open_secrets());
+    }
+
+    #[test]
     fn marker_hotkey_gives_way() {
         let mut c = Config { hotkey_screenshot: "Alt+F5".into(), ..Config::default() };
         c.fix_hotkeys();
@@ -289,6 +318,14 @@ mod tests {
         c.fix_hotkeys();
         assert_eq!((c.hotkey_marker.as_str(), c.hotkey_replay.as_str(), c.hotkey_session.as_str()), ("alt+f5", "", ""));
     }
+}
+
+/// Start of an encrypted value in the settings file.
+const SEALED: &str = "dpapi:";
+
+/// A secret of the settings; "" if it is one that could not be decrypted here.
+pub fn opened(s: &str) -> &str {
+    if s.starts_with(SEALED) { "" } else { s.trim() }
 }
 
 impl Config {
@@ -305,7 +342,15 @@ impl Config {
             .ok()
             .and_then(|s| serde_json::from_str::<Config>(&s).ok())
             .map(|mut c| {
+                let plain = c.open_secrets();
                 c.fix_hotkeys();
+                // From a version before 2.13: not only with the next change of a setting.
+                if plain {
+                    match c.save() {
+                        Ok(()) => log::info!("settings: secrets are encrypted now"),
+                        Err(e) => log::warn!("settings: {e}"),
+                    }
+                }
                 c
             })
             .unwrap_or_default()
@@ -329,10 +374,43 @@ impl Config {
         }
     }
 
+    /// Values a copy of the settings file (backup, cloud, screenshot) must not give away.
+    fn secrets(&mut self) -> [&mut String; 3] {
+        [&mut self.stream_key, &mut self.discord_webhook, &mut self.relay_code]
+    }
+
+    /// Encrypted for this Windows user in the file ("dpapi:..."), readable only for ClipTool here.
+    fn seal_secrets(&mut self) {
+        for s in self.secrets() {
+            if !s.is_empty() && !s.starts_with(SEALED) {
+                if let Some(p) = crate::util::protect(s) {
+                    *s = format!("{SEALED}{p}");
+                }
+            }
+        }
+    }
+
+    /// The other way round; true if there was a plain value (from an older version). What cannot
+    /// be read (another Windows user, another PC) stays as it is, so nothing is lost by saving,
+    /// and counts as not set (see `opened`).
+    fn open_secrets(&mut self) -> bool {
+        let mut plain = false;
+        for s in self.secrets() {
+            match s.strip_prefix(SEALED).map(crate::util::unprotect) {
+                Some(Some(p)) => *s = p,
+                Some(None) => log::warn!("settings: a secret was encrypted by another Windows user, enter it again"),
+                None => plain |= !s.is_empty(),
+            }
+        }
+        plain
+    }
+
     pub fn save(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(app_dir())?;
         let tmp = config_file().with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self).unwrap_or_default())?;
+        let mut file = self.clone();
+        file.seal_secrets();
+        std::fs::write(&tmp, serde_json::to_string_pretty(&file).unwrap_or_default())?;
         std::fs::rename(tmp, config_file())
     }
 

@@ -39,8 +39,8 @@ fn video_args(family: &str) -> Vec<&'static str> {
 
 fn encode(ffmpeg: &Path, family: &str, src: &Path, dst: &Path) -> Result<(), String> {
     let out = hidden_command(ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(src)
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(crate::util::input(src))
         // Picture and the first sound track (the mix, when a clip has several).
         .args(["-map", "0:v:0", "-map", "0:a:0?", "-vf", "scale=-2:'min(720,ih)',format=yuv420p"])
         .args(video_args(family))

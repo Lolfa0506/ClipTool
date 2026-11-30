@@ -54,7 +54,7 @@ pub fn pick_encoder(ffmpeg: &Path) -> String {
 
 /// Video codec, duration and number of audio streams of a file.
 fn info(ffmpeg: &Path, p: &Path) -> Option<(String, f64, usize)> {
-    let out = hidden_command(ffmpeg).args(["-hide_banner", "-i"]).arg(p).output().ok()?;
+    let out = hidden_command(ffmpeg).arg("-hide_banner").args(crate::util::input(p)).output().ok()?;
     let text = String::from_utf8_lossy(&out.stderr);
     let codec = text.lines().find_map(|l| l.split(": Video: ").nth(1)).map(|v| v.split([' ', ',']).next().unwrap_or("").to_string())?;
     let dur = text.lines().find_map(|l| l.trim().strip_prefix("Duration: ")).and_then(|d| {
@@ -119,8 +119,8 @@ pub fn convert(ffmpeg: &Path, enc: &str, quality: u32, src: &Path, stop: &Atomic
     let (size, mtime) = (meta.len(), meta.modified().ok());
     let name = src.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let tmp = src.with_file_name(format!(".{name}.archive.mp4"));
-    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y", "-i"].map(String::from).to_vec();
-    args.push(src.to_string_lossy().into_owned());
+    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y"].map(String::from).to_vec();
+    args.extend(crate::util::input(src));
     // All streams with their names (game, microphone, voice chat); sound is copied as it is.
     args.extend(["-map", "0", "-map_metadata", "0", "-c:a", "copy", "-c:s", "copy"].map(String::from));
     args.extend(encoder_args(enc, quality));

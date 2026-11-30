@@ -299,7 +299,7 @@ impl AudioMixer {
         let running = Arc::new(AtomicBool::new(true));
         let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
         let cfg = cfg.clone();
-        let test = std::env::var_os("CLIPTOOL_TEST_AUDIO").is_some();
+        let test = crate::util::test_env("CLIPTOOL_TEST_AUDIO").is_some();
 
         // Sources are created and kept on this thread.
         let run = running.clone();

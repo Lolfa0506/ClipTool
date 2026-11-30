@@ -387,17 +387,17 @@ fn update_flow(app: AppHandle) {
             let _ = app.emit("update-failed", e);
         };
         match result {
-            Ok(path) if std::env::var("CLIPTOOL_UPDATE_DRYRUN").is_ok() => {
+            Ok(setup) if util::test_env("CLIPTOOL_UPDATE_DRYRUN").is_some() => {
                 // Test mode: everything except starting the installer.
-                log::info!("update dry run, not starting {}", path.display());
+                log::info!("update dry run, not starting {}", setup.path.display());
                 st.updating.store(false, Ordering::SeqCst);
-                let _ = app.emit("update-done", path.to_string_lossy().into_owned());
+                let _ = app.emit("update-done", setup.path.to_string_lossy().into_owned());
             }
-            Ok(path) => {
+            Ok(setup) => {
                 notify(&app, t("update_title"), &tf("updating", &[("v", &info.version)]));
                 st.hotkeys.lock().unwrap().clear();
                 st.recorder.stop();
-                match updater::launch_installer(&path) {
+                match updater::launch_installer(setup) {
                     Ok(()) => {
                         std::thread::sleep(std::time::Duration::from_millis(800));
                         app.exit(0);
@@ -625,7 +625,7 @@ const MAX_STREAM_KBPS: u32 = 50_000;
 
 /// RTMP address of the stream settings.
 fn stream_target(cfg: &Config) -> Result<recorder::StreamTarget, String> {
-    let key = cfg.stream_key.trim();
+    let key = config::opened(&cfg.stream_key);
     let server = match cfg.stream_service.as_str() {
         "youtube" => "rtmp://a.rtmp.youtube.com/live2".to_string(),
         "custom" => cfg.stream_server.trim().trim_end_matches('/').to_string(),
@@ -773,15 +773,15 @@ async fn share_link(app: AppHandle, path: String, start: f64, end: f64) -> Resul
         let st = state(&app);
         let host = st.cfg.lock().unwrap().share_host.clone();
         let host = if host == "catbox" { "catbox" } else { "litterbox" };
-        let src = PathBuf::from(&path);
+        let src = clip_path(&app, &path)?;
         let ffmpeg = st.recorder.ensure_ffmpeg()?;
         let dur = media::probe_duration(&ffmpeg, &src).ok_or_else(|| t("file_missing").to_string())?;
         let (start, end) = (start.max(0.0), end.min(dur));
         let full = start <= 0.05 && end >= dur - 0.05;
         let mark = mark_for(&app, &src);
-        let dir = std::env::temp_dir().join("ClipTool-Share");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        // A folder of its own (gone afterwards): two uploads at once must not mix up their files.
+        let work = watermark::Work::new("Share")?;
+        let dir = &work.0;
         let mut file = src.clone();
         if !full || mark.is_some() {
             let _ = app.emit("share-progress", -1); // preparing
@@ -805,7 +805,6 @@ async fn share_link(app: AppHandle, path: String, start: f64, end: f64) -> Resul
                 let _ = app.emit("share-progress", pct);
             }
         });
-        let _ = std::fs::remove_dir_all(&dir);
         let link = res.map_err(|e| tf("share_failed", &[("e", &e)]))?;
         let _ = util::copy_text_to_clipboard(&link);
         log::info!("share link for {}", src.display());
@@ -893,8 +892,8 @@ async fn store_sticker(app: AppHandle, request: tauri::ipc::Request<'_>) -> Resu
         std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
         let new = dir.join(".new.png");
         let ok = util::hidden_command(&ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-            .arg(&tmp)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(util::input(&tmp))
             .args(["-frames:v", "1", "-vf", "scale='min(512,iw)':'min(512,ih)':force_original_aspect_ratio=decrease:flags=lanczos",
                    "-pix_fmt", "rgba"])
             .arg(&new)
@@ -944,8 +943,8 @@ async fn store_sound(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result
             i += 1;
         }
         let ok = util::hidden_command(&ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-            .arg(&tmp)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(util::input(&tmp))
             .args(["-vn", "-t", "10", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le"])
             .arg(&out)
             .output()
@@ -1201,6 +1200,15 @@ fn remote_status(app: &AppHandle) -> remote::Status {
 
 /// Longer work the phone asked for (see remote::Work); Ok(the file made).
 fn phone_work(app: &AppHandle, work: remote::Work) -> Result<PathBuf, String> {
+    phone_work_flow(app, work).map_err(|e| {
+        log::warn!("phone: {e}");
+        // What ffmpeg says names folders of this PC: the phone gets our own short texts only.
+        let ours = e.len() <= 160 && !e.contains(['\\', '/', '\n']) && !e.contains("Error");
+        if ours { e } else { t("ffmpeg_error").to_string() }
+    })
+}
+
+fn phone_work_flow(app: &AppHandle, work: remote::Work) -> Result<PathBuf, String> {
     let st = state(app);
     let ffmpeg = st.recorder.ensure_ffmpeg()?;
     let made = match work {
@@ -1317,15 +1325,40 @@ fn phone_library(app: &AppHandle) -> remote::Library {
         }),
         small: Arc::new(|p: &Path| mobile::cached_in(&mobile::cache_dir(), p)),
         work: Arc::new(move |w| phone_work(&d, w)),
-        delete: Arc::new(move |p: &Path| {
-            if !util::move_to_recycle_bin(p) {
-                return Err(t("delete_failed").into());
-            }
-            library::removed(&library::key(&clip_root(&e), p));
-            let _ = e.emit("clips-changed", ());
-            Ok(())
-        }),
+        delete: Arc::new(move |p: &Path| phone_delete(&e, p)),
         rename: Arc::new(move |p: &Path, name: &str| phone_rename(&f, p, name)),
+    }
+}
+
+/// Delete a clip from the phone: only into the recycle bin. Where Windows would ask something (file
+/// too large for the bin, bin turned off), the phone does not wait for an answer at the PC.
+fn phone_delete(app: &AppHandle, p: &Path) -> Result<(), String> {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if !util::on_fixed_drive(p) {
+        return Err(t("delete_no_bin").into());
+    }
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return Err(t("delete_at_pc").into());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (app, path) = (app.clone(), p.to_path_buf());
+    let spawned = std::thread::Builder::new().name("phone-delete".into()).spawn(move || {
+        let ok = util::move_to_recycle_bin(&path, true);
+        if ok {
+            library::removed(&library::key(&clip_root(&app), &path));
+            let _ = app.emit("clips-changed", ());
+        }
+        BUSY.store(false, Ordering::SeqCst);
+        let _ = tx.send(ok);
+    });
+    if spawned.is_err() {
+        BUSY.store(false, Ordering::SeqCst);
+        return Err(t("delete_failed").into());
+    }
+    match rx.recv_timeout(std::time::Duration::from_secs(8)) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(t("delete_failed").into()),
+        Err(_) => Err(t("delete_at_pc").into()),
     }
 }
 
@@ -1354,18 +1387,24 @@ fn relay_key_file() -> PathBuf {
 /// code of an own server is set, or "on the go" is on (ClipTool's server); else disconnect.
 fn apply_tunnel(app: &AppHandle) {
     let st = state(app);
+    let link = remote::local_link();
     let (on, away, code) = {
         let c = st.cfg.lock().unwrap();
-        (c.remote_enabled && remote::local_link().is_some(), c.away_enabled, c.relay_code.clone())
+        remote::set_away_control(c.away_control);
+        (c.remote_enabled && link.is_some(), c.away_enabled, c.relay_code.clone())
     };
     let guest = || tunnel::Relay::guest(tunnel::PUBLIC, &relay_key_file()).map_err(|e| log::warn!("relay: {e}")).ok();
     let relay = match tunnel::Relay::parse(&code) {
         _ if !on => None,
-        None if away => guest(),
+        // (Not if there is a code that does not work: it was meant to go through the own server.)
+        None if away && code.trim().is_empty() => guest(),
         own => own,
     };
     match relay {
-        Some(relay) => tunnel::start(relay, Arc::new(|| remote::local_link().map(|(addr, _)| addr))),
+        Some(relay) => {
+            let token = link.map(|(_, t)| t).unwrap_or_default();
+            tunnel::start(relay, &token, Arc::new(|| remote::local_link().map(|(addr, _)| addr)))
+        }
         None => tunnel::stop(),
     }
 }
@@ -1397,8 +1436,12 @@ fn remote_info(app: AppHandle) -> Result<Option<PhoneInfo>, String> {
 
 /// New link: the old one (a bookmark on a phone) stops working.
 #[tauri::command]
-fn remote_new_link() -> Result<Option<PhoneInfo>, String> {
-    Ok(remote::new_link(&remote_token_file())?.map(phone_info))
+fn remote_new_link(app: AppHandle) -> Result<Option<PhoneInfo>, String> {
+    // Who had the old link gets no notifications any more, whatever happens next.
+    push::forget_all()?;
+    let info = remote::new_link(&remote_token_file());
+    apply_tunnel(&app); // the relay learns the new token
+    Ok(info?.map(phone_info))
 }
 
 /// Watermark for an export of `src`, if the settings ask for one and `src` does not carry it
@@ -1433,8 +1476,15 @@ fn clip_root(app: &AppHandle) -> PathBuf {
     PathBuf::from(&state(app).cfg.lock().unwrap().output_dir)
 }
 
-/// Copy of `src` below Discord's limit in a temp folder (or `src` itself if it is small enough).
-fn discord_sized(app: &AppHandle, src: &Path, start: f64, end: f64) -> Result<(PathBuf, bool), String> {
+/// A clip or screenshot the page names. The page has only paths from the clip folder; whatever
+/// else might call a command must not read, send or delete other files.
+fn clip_path(app: &AppHandle, path: &str) -> Result<PathBuf, String> {
+    util::file_in(&clip_root(app), Path::new(path), &["mp4", "png", "gif"]).ok_or_else(|| t("file_missing").to_string())
+}
+
+/// Copy of `src` below Discord's limit in a temp folder of its own, which goes with the `Work`
+/// (or `src` itself if it is small enough).
+fn discord_sized(app: &AppHandle, src: &Path, start: f64, end: f64) -> Result<(PathBuf, Option<watermark::Work>), String> {
     let st = state(app);
     let ffmpeg = st.recorder.ensure_ffmpeg()?;
     let (fam, _) = st.recorder.pick_encoder()?;
@@ -1442,42 +1492,37 @@ fn discord_sized(app: &AppHandle, src: &Path, start: f64, end: f64) -> Result<(P
     let mark = mark_for(app, src);
     // Small enough already: sent as it is, unless the watermark has to go on.
     if full && mark.is_none() && src.metadata().map(|m| m.len() <= share::DISCORD_LIMIT).unwrap_or(false) {
-        return Ok((src.to_path_buf(), false));
+        return Ok((src.to_path_buf(), None));
     }
-    let dir = std::env::temp_dir().join("ClipTool-Export");
-    let _ = std::fs::create_dir_all(&dir);
+    let work = watermark::Work::new("Discord")?;
     let mut input = src.to_path_buf();
     if !full {
-        let cut = dir.join("cut.mp4");
+        let cut = work.0.join(".cut.mp4");
         media::export_trim(&ffmpeg, src, &cut, start, end, &quality_args(app)?, None)?;
         input = cut;
     }
-    let out = dir.join(src.file_name().unwrap_or_default());
+    let out = work.0.join(src.file_name().unwrap_or_default());
     exports::discord(&ffmpeg, &fam, &input, &out, share::DISCORD_LIMIT, mark.as_ref())?;
-    if !full {
-        let _ = std::fs::remove_file(&input);
-    }
-    Ok((out, true))
+    Ok((out, Some(work)))
 }
 
 #[tauri::command]
 async fn export_clip(app: AppHandle, path: String, kind: String, start: f64, end: f64, x: f64) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let src = PathBuf::from(&path);
+        let src = clip_path(&app, &path)?;
         let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
         let dst = match kind.as_str() {
             "discord" => {
                 let applied = mark_for(&app, &src).is_some();
-                let (tmp, is_copy) = discord_sized(&app, &src, start, end)?;
+                let (tmp, work) = discord_sized(&app, &src, start, end)?;
                 let dst = exports::sibling(&src, "discord", "mp4");
-                if is_copy {
+                if work.is_some() {
                     std::fs::rename(&tmp, &dst).or_else(|_| std::fs::copy(&tmp, &dst).map(|_| ()))
                         .map_err(|e| e.to_string())?;
-                    let _ = std::fs::remove_file(&tmp);
                 } else {
                     std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
                 }
-                note_mark(&app, &src, &dst, applied && is_copy);
+                note_mark(&app, &src, &dst, applied && work.is_some());
                 dst
             }
             "vertical" => {
@@ -1522,7 +1567,7 @@ fn montage_flow(app: &AppHandle, clips: &[PathBuf]) -> Result<PathBuf, String> {
 #[tauri::command]
 async fn make_montage(app: AppHandle, paths: Vec<String>) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let clips: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        let clips = paths.iter().map(|p| clip_path(&app, p)).collect::<Result<Vec<PathBuf>, String>>()?;
         montage_flow(&app, &clips).map(|p| p.to_string_lossy().into_owned())
     })
     .await
@@ -1532,23 +1577,21 @@ async fn make_montage(app: AppHandle, paths: Vec<String>) -> Result<String, Stri
 #[tauri::command]
 async fn share_discord(app: AppHandle, path: String, start: f64, end: f64) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let webhook = state(&app).cfg.lock().unwrap().discord_webhook.clone();
-        if webhook.trim().is_empty() {
+        let webhook = config::opened(&state(&app).cfg.lock().unwrap().discord_webhook).to_string();
+        if webhook.is_empty() {
             return Err(t("webhook_missing").to_string());
         }
         if !share::valid_webhook(&webhook) {
             return Err(t("webhook_invalid").to_string());
         }
-        let src = PathBuf::from(&path);
-        let (file, is_copy) = discord_sized(&app, &src, start, end)?;
+        let src = clip_path(&app, &path)?;
+        let (file, work) = discord_sized(&app, &src, start, end)?;
         let mtime = src.metadata().ok().and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
         let (game, _, title) = describe(&src, mtime);
         let text = if game.is_empty() { title } else { format!("{title} – ClipTool") };
         let res = share::send_file(&webhook, &file, &text);
-        if is_copy {
-            let _ = std::fs::remove_file(&file);
-        }
+        drop(work);
         res?;
         log::info!("sent to Discord: {}", src.display());
         Ok(())
@@ -1581,7 +1624,7 @@ fn montage_opts<'a>(cfg: &'a Config, mark: Option<&'a watermark::Mark>, marked: 
 #[tauri::command]
 async fn render_edit(app: AppHandle, path: String, effects: Vec<edits::Effect>, mix: Option<edits::AudioMix>) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let src = PathBuf::from(&path);
+        let src = clip_path(&app, &path)?;
         let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
         let dst = exports::sibling(&src, t("edit_suffix"), "mp4");
         let mark = mark_for(&app, &src);
@@ -1685,11 +1728,10 @@ fn weekly_bestof(app: &AppHandle) {
 
 /// Offer clips to a phone in the home network. Returns the address and its QR code.
 #[tauri::command]
-fn phone_share(paths: Vec<String>) -> Result<phone::ShareInfo, String> {
+fn phone_share(app: AppHandle, paths: Vec<String>) -> Result<phone::ShareInfo, String> {
     let items = paths
         .iter()
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
+        .filter_map(|p| clip_path(&app, p).ok())
         .map(|p| {
             let mtime = p.metadata().ok().and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
@@ -1714,7 +1756,7 @@ fn phone_stop() {
 async fn upload_prepare(app: AppHandle, path: String, target: String, start: f64, end: f64, x: f64) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let st = state(&app);
-        let src = PathBuf::from(&path);
+        let src = clip_path(&app, &path)?;
         let ffmpeg = st.recorder.ensure_ffmpeg()?;
         let dur = media::probe_duration(&ffmpeg, &src).ok_or_else(|| t("file_missing").to_string())?;
         let (start, end) = (start.max(0.0), end.min(dur));
@@ -1764,7 +1806,8 @@ fn add_marker(app: AppHandle) {
 #[tauri::command]
 async fn find_highlights(app: AppHandle, path: String) -> Result<Vec<highlights::Moment>, String> {
     let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
-    tauri::async_runtime::spawn_blocking(move || highlights::find(&ffmpeg, Path::new(&path)))
+    let path = clip_path(&app, &path)?;
+    tauri::async_runtime::spawn_blocking(move || highlights::find(&ffmpeg, &path))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1808,7 +1851,8 @@ async fn get_stats(app: AppHandle) -> Result<stats::Stats, String> {
 #[tauri::command]
 async fn audio_tracks(app: AppHandle, path: String) -> Result<u32, String> {
     let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
-    tauri::async_runtime::spawn_blocking(move || exports::probe(&ffmpeg, Path::new(&path)).map(|p| p.audio_tracks))
+    let path = clip_path(&app, &path)?;
+    tauri::async_runtime::spawn_blocking(move || exports::probe(&ffmpeg, &path).map(|p| p.audio_tracks))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1847,7 +1891,7 @@ async fn auto_subtitles(app: AppHandle, path: String, lang: Option<String>) -> R
         _ => i18n::current(),
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let src = PathBuf::from(&path);
+        let src = clip_path(&app, &path)?;
         let tracks = exports::probe(&ffmpeg, &src)?.audio_tracks;
         if tracks == 0 {
             return Err(t("hl_no_audio").to_string());
@@ -1936,8 +1980,8 @@ async fn store_watermark(app: AppHandle, request: tauri::ipc::Request<'_>) -> Re
         let new = dir.join("watermark-new.png");
         std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
         let out = util::hidden_command(&ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-            .arg(&tmp)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(util::input(&tmp))
             .args(["-frames:v", "1", "-vf", "scale='min(1024,iw)':-2:flags=lanczos", "-pix_fmt", "rgba"])
             .arg(&new)
             .output();
@@ -2210,6 +2254,8 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     let st = state(&app);
     let old = st.cfg.lock().unwrap().clone();
     let mut new = cfg;
+    // Which program runs as ffmpeg is not up to the page.
+    new.ffmpeg_path = old.ffmpeg_path.clone();
     new.fix_buffer();
     new.replay_seconds = new.replay_seconds.clamp(5, 30);
     new.stream_bitrate_kbps = new.stream_bitrate_kbps.clamp(1000, MAX_STREAM_KBPS);
@@ -2253,7 +2299,7 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
         if let Err(e) = apply_remote(&app) {
             log::warn!("remote control: {e}");
         }
-    } else if new.relay_code != old.relay_code || new.away_enabled != old.away_enabled {
+    } else if new.relay_code != old.relay_code || new.away_enabled != old.away_enabled || new.away_control != old.away_control {
         apply_tunnel(&app);
     }
     if new.voice_command != old.voice_command || (new.voice_command && new.language != old.language) {
@@ -2340,7 +2386,7 @@ fn list_clips(app: AppHandle) -> Vec<ClipInfo> {
 async fn clip_meta(app: AppHandle, path: String) -> Result<ClipMeta, String> {
     let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
     tauri::async_runtime::spawn_blocking(move || {
-        let p = PathBuf::from(&path);
+        let p = clip_path(&app, &path)?;
         let key = file_key(&p).ok_or_else(|| t("file_missing").to_string())?;
         let thumb = config::thumb_dir().join(format!("{key}.jpg"));
         if !thumb.exists() {
@@ -2360,16 +2406,15 @@ async fn clip_meta(app: AppHandle, path: String) -> Result<ClipMeta, String> {
 
 #[tauri::command]
 fn clip_action(app: AppHandle, action: String, path: String) -> Result<(), String> {
-    let p = PathBuf::from(&path);
     match action.as_str() {
-        "open" => util::shell_open(&p),
-        "reveal" => util::show_in_explorer(&p),
+        "reveal" => util::show_in_explorer(&clip_path(&app, &path)?),
         "copy" => {
-            util::copy_file_to_clipboard(&p)?;
+            util::copy_file_to_clipboard(&clip_path(&app, &path)?)?;
             notify(&app, "ClipTool", t("copied"));
         }
         "delete" => {
-            if !util::move_to_recycle_bin(&p) {
+            let p = clip_path(&app, &path)?;
+            if !util::move_to_recycle_bin(&p, true) {
                 return Err(t("delete_failed").into());
             }
             library::removed(&library::key(&clip_root(&app), &p));
@@ -2377,7 +2422,10 @@ fn clip_action(app: AppHandle, action: String, path: String) -> Result<(), Strin
         "folder" => {
             let d = PathBuf::from(&state(&app).cfg.lock().unwrap().output_dir);
             let _ = std::fs::create_dir_all(&d);
-            util::shell_open(&d);
+            // Only a folder: a file here would be started.
+            if d.is_dir() {
+                util::shell_open(&d);
+            }
         }
         "logs" => util::shell_open(&util::real_path(&config::app_dir())),
         // A share link in the browser (only web links).
@@ -2387,9 +2435,24 @@ fn clip_action(app: AppHandle, action: String, path: String) -> Result<(), Strin
     Ok(())
 }
 
+/// Several clips into the recycle bin, in one go.
+#[tauri::command]
+async fn delete_clips(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        // (What is gone already does not keep the others from being deleted.)
+        let list: Vec<PathBuf> = paths.iter().filter_map(|p| clip_path(&app, p).ok()).collect();
+        let ok = util::move_all_to_recycle_bin(&list, true);
+        let root = clip_root(&app);
+        list.iter().filter(|p| !p.exists()).for_each(|p| library::removed(&library::key(&root, p)));
+        if ok { Ok(()) } else { Err(t("delete_failed").into()) }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn rename_clip(app: AppHandle, path: String, name: String) -> Result<String, String> {
-    let p = PathBuf::from(&path);
+    let p = clip_path(&app, &path)?;
     let name = util::safe_filename(&name);
     if name.is_empty() {
         return Err(t("invalid_name").into());
@@ -2415,7 +2478,7 @@ async fn trim_clip(app: AppHandle, path: String, start: f64, end: f64) -> Result
     tauri::async_runtime::spawn_blocking(move || {
         let ffmpeg = rec.ensure_ffmpeg()?;
         let (fam, enc) = rec.pick_encoder()?;
-        let src = PathBuf::from(&path);
+        let src = clip_path(&app, &path)?;
         let stem = src.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let suffix = t("trim_suffix");
         let mut dst = src.with_file_name(format!("{stem}_{suffix}.mp4"));
@@ -2567,12 +2630,12 @@ fn main() {
             allow_asset_dir(&handle, &config::thumb_dir());
             allow_asset_dir(&handle, &config::local_dir());
             allow_asset_dir(&handle, &std::env::temp_dir().join("ClipTool-Replay"));
-            // Main window from tauri.conf.json. CLIPTOOL_DEVTOOLS_PORT opens a local
-            // DevTools port for automated UI tests; it is off unless that variable is set.
+            // Main window from tauri.conf.json. CLIPTOOL_DEVTOOLS_PORT opens a local DevTools port
+            // for automated UI tests (only in builds with the feature "dev").
             let mut win = app.config().app.windows.iter().find(|w| w.label == "main").cloned()
                 .expect("main window in tauri.conf.json");
             win.theme = theme_of(&cfg.lock().unwrap().theme);
-            if let Ok(port) = std::env::var("CLIPTOOL_DEVTOOLS_PORT") {
+            if let Some(port) = util::test_env("CLIPTOOL_DEVTOOLS_PORT") {
                 if port.parse::<u16>().is_ok() {
                     win.additional_browser_args = Some(format!(
                         "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port}"));
@@ -2664,7 +2727,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_info, get_config, get_encoder, list_devices, get_autostart, apply_settings, toggle_recording,
-            save_clip, hotkey_capture, list_clips, clip_meta, clip_action, rename_clip, trim_clip,
+            save_clip, hotkey_capture, list_clips, clip_meta, clip_action, delete_clips, rename_clip, trim_clip,
             preview_monitor, quit_app, list_monitors, check_update, install_update, export_clip, make_montage,
             share_discord, set_favorite, set_tags, cleanup_now, take_screenshot, render_edit, make_bestof,
             phone_share, phone_stop, upload_prepare, add_marker, find_highlights, get_stats, audio_tracks,

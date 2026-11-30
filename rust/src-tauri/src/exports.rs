@@ -6,7 +6,7 @@ use std::process::Stdio;
 
 use crate::i18n::{t, tf};
 use crate::media;
-use crate::util::hidden_command;
+use crate::util::{hidden_command, input};
 use crate::watermark::{self, Mark, Work};
 
 pub(crate) struct Probe {
@@ -23,7 +23,7 @@ pub(crate) struct Probe {
 }
 
 pub(crate) fn probe(ffmpeg: &Path, path: &Path) -> Result<Probe, String> {
-    let out = hidden_command(ffmpeg).arg("-hide_banner").arg("-i").arg(path).stdout(Stdio::null()).output()
+    let out = hidden_command(ffmpeg).arg("-hide_banner").args(input(path)).stdout(Stdio::null()).output()
         .map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&out.stderr);
     let size = regex::Regex::new(r"Video: .*?, (\d{2,5})x(\d{2,5})").unwrap();
@@ -132,8 +132,8 @@ pub fn discord(ffmpeg: &Path, family: &str, src: &Path, dst: &Path, limit: u64, 
         let width = ((p.width as f64 * height as f64 / p.height.max(1) as f64).round() as u32 / 2 * 2).max(2);
         let fps = if video_k < 1500.0 { 30 } else { 60 };
         let graph = watermark::complex(mark, &work.0, &format!("scale=-2:{height},fps={fps}"), width, height)?;
-        let mut args = s(&["-hide_banner", "-loglevel", "error", "-y", "-i"]);
-        args.push(path_arg(src));
+        let mut args = s(&["-hide_banner", "-loglevel", "error", "-y"]);
+        args.extend(input(src));
         args.extend(s(&["-filter_complex", &graph, "-map", "[vout]", "-map", "0:a:0?"]));
         args.extend(bitrate_args(family, video_k as u32));
         args.extend(s(&["-c:a", "aac", "-b:a", "96k", "-ac", "2", "-movflags", "+faststart"]));
@@ -163,8 +163,8 @@ pub fn vertical(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, st
     let left = (((p.width - cw) as f64 * x.clamp(0.0, 1.0)) as u32) / 2 * 2;
     let work = Work::new("Export")?;
     let graph = watermark::complex(mark, &work.0, &format!("crop={cw}:{ch}:{left}:0,scale=1080:1920:flags=lanczos,setsar=1"), 1080, 1920)?;
-    let mut args = s(&["-hide_banner", "-loglevel", "error", "-y", "-ss", &format!("{start:.3}"), "-i"]);
-    args.push(path_arg(src));
+    let mut args = s(&["-hide_banner", "-loglevel", "error", "-y", "-ss", &format!("{start:.3}")]);
+    args.extend(input(src));
     args.extend(s(&["-t", &format!("{:.3}", (end - start).max(0.1)), "-filter_complex", &graph, "-map", "[vout]", "-map", "0:a:0?"]));
     args.extend(video_args.iter().cloned());
     args.extend(s(&["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]));
@@ -183,8 +183,8 @@ pub fn gif(ffmpeg: &Path, src: &Path, dst: &Path, start: f64, end: f64, mark: Op
     let work = Work::new("Export")?;
     let pre = watermark::complex(mark, &work.0, &format!("fps=15,scale={w}:{h}:flags=lanczos"), w, h)?;
     let graph = format!("{};[vout]split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5[gif]", pre);
-    let mut args = s(&["-hide_banner", "-loglevel", "error", "-y", "-ss", &format!("{start:.3}"), "-i"]);
-    args.push(path_arg(src));
+    let mut args = s(&["-hide_banner", "-loglevel", "error", "-y", "-ss", &format!("{start:.3}")]);
+    args.extend(input(src));
     args.extend(s(&["-t", &format!("{:.3}", (end - start).max(0.1)), "-filter_complex", &graph, "-map", "[gif]", "-loop", "0"]));
     args.push(path_arg(dst));
     run_in(ffmpeg, &args, Some(&work.0))
@@ -384,12 +384,11 @@ pub fn montage(ffmpeg: &Path, video_args: &[String], clips: &[PathBuf], dst: &Pa
         if skip > 0.01 {
             args.extend(["-ss".to_string(), format!("{skip:.3}")]);
         }
-        args.push("-i".into());
-        args.push(path_arg(c));
+        args.extend(input(c));
     }
     if let Some(m) = &opts.music {
-        args.extend(s(&["-stream_loop", "-1", "-i"]));
-        args.push(path_arg(m));
+        args.extend(s(&["-stream_loop", "-1"]));
+        args.extend(input(m));
     }
     args.extend(s(&["-filter_complex", &graph, "-map", "[vout]", "-map", "[aout]", "-t", &format!("{len:.3}")]));
     args.extend(video_args.iter().cloned());

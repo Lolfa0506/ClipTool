@@ -125,6 +125,8 @@ const TEXTS: &[(&str, &str, &str)] = &[
      "No home network found. Is the PC connected to Wi-Fi or LAN?"),
     ("relay_bad_code", "Der Verbindungscode passt nicht zum Server (Schlüssel falsch).",
      "The connection code does not match the server (wrong key)."),
+    ("delete_no_bin", "Dieser Ordner hat keinen Papierkorb. Lösch den Clip am PC.", "This folder has no recycle bin. Delete the clip on the PC."),
+    ("delete_at_pc", "Am PC fragt Windows nach: Dort bestätigen.", "Windows is asking on the PC: confirm there."),
     ("relay_no_guests", "Der ClipTool-Server nimmt gerade keine PCs an.", "ClipTool's server takes no PCs right now."),
     ("relay_full", "Der ClipTool-Server ist gerade voll, es wird weiter versucht.", "ClipTool's server is full right now, trying again."),
     ("relay_unreachable", "Server nicht erreichbar", "Server not reachable"),

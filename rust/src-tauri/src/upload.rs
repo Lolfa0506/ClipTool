@@ -31,13 +31,20 @@ impl<R: Read, F: FnMut(u64, u64)> Read for Progress<R, F> {
     }
 }
 
+/// The link goes to the clipboard and can be opened: only one of the host itself.
+fn valid_link(s: &str) -> bool {
+    ["https://files.catbox.moe/", "https://litter.catbox.moe/"].iter().any(|h| {
+        s.strip_prefix(h).is_some_and(|f| !f.is_empty() && f.len() <= 100 && f.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+    })
+}
+
 /// Upload `path` to "litterbox" or "catbox". Returns the link. `progress(sent, total)`.
 pub fn upload(path: &Path, host: &str, progress: impl FnMut(u64, u64)) -> Result<String, String> {
     let size = path.metadata().map_err(|e| e.to_string())?.len();
     if size > limit(host) {
         return Err(crate::i18n::tf("share_too_big", &[("mb", &(limit(host) / 1_000_000).to_string())]));
     }
-    let url = std::env::var("CLIPTOOL_UPLOAD_URL").unwrap_or_else(|_| (if host == "catbox" { CATBOX } else { LITTERBOX }).into());
+    let url = crate::util::test_env("CLIPTOOL_UPLOAD_URL").unwrap_or_else(|| (if host == "catbox" { CATBOX } else { LITTERBOX }).into());
     let mut rnd = [0u8; 12];
     let _ = getrandom::getrandom(&mut rnd);
     let boundary = format!("----ClipTool{}", rnd.iter().map(|b| format!("{b:02x}")).collect::<String>());
@@ -74,7 +81,7 @@ pub fn upload(path: &Path, host: &str, progress: impl FnMut(u64, u64)) -> Result
             other => other.to_string(),
         })?;
     let text = resp.into_string().map_err(|e| e.to_string())?.trim().to_string();
-    if text.starts_with("https://") && !text.contains(char::is_whitespace) {
+    if valid_link(&text) {
         log::info!("uploaded {} ({size} bytes) to {host}", path.display());
         Ok(text)
     } else {
@@ -137,6 +144,15 @@ mod tests {
         assert!(text.contains("name=\"reqtype\"\r\n\r\nfileupload") && text.contains("name=\"time\"\r\n\r\n72h"));
         assert!(text.contains("filename=\"VALORANT_Ace.mp4\"\r\nContent-Type: video/mp4"));
         assert!(request.windows(content.len()).any(|w| w == &content[..]), "file bytes in the body");
+    }
+
+    #[test]
+    fn only_links_of_the_host() {
+        assert!(valid_link("https://litter.catbox.moe/abc123.mp4") && valid_link("https://files.catbox.moe/x_1-2.gif"));
+        for bad in ["https://evil.example/a.mp4", "https://litter.catbox.moe.evil.example/a", "https://litter.catbox.moe/", "http://files.catbox.moe/a",
+                    "https://files.catbox.moe/a b", "https://files.catbox.moe/../x", "https://files.catbox.moe/a?u=https://evil.example", "javascript:alert(1)"] {
+            assert!(!valid_link(bad), "{bad}");
+        }
     }
 
     #[test]

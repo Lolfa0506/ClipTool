@@ -9,6 +9,23 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.13
+
+Sicherheit: eine Durchsicht der ganzen App und des Servers, alle gefundenen Lücken sind zu.
+
+- **Präparierte Dateien** (`util::input`): ffmpeg geht nach dem Inhalt, nicht nach der Endung. Eine Abspielliste, die sich `.mp4` nennt, hätte schon beim Vorschaubild andere Dateien oder Netzwerkpfade geöffnet (Windows schickt dabei die Anmeldung mit). Jede Eingabe nennt jetzt ihre Formate.
+- **Oberfläche**: strenge Content-Security-Policy. Befehle nehmen nur noch Dateien aus dem Clip-Ordner an, „öffnen“ gibt es nicht mehr, und welches ffmpeg läuft, entscheidet nicht die Seite.
+- **CS2-Schnittstelle** (`events.rs`): nur noch mit dem Geheimnis aus der Datei, die das Spiel liest (`cs2-token.txt`), nie von Webseiten, mit Grenzen für Größe und Zeit. CS2 einmal neu starten.
+- **Update** (`updater.rs`): Der geprüfte Installer ist bis zum Start gesperrt, niemand kann ihn austauschen.
+- **Geheimnisse**: Stream-Schlüssel, Discord-Webhook und Verbindungscode stehen verschlüsselt in der `config.json` (DPAPI, nur für diesen Windows-Nutzer). Der Webhook steht nie in einer Fehlermeldung.
+- **Twitch-Chat** läuft verschlüsselt, Zeilen und Hinweise haben Grenzen.
+- **Handy-App**: Push-Nachrichten gehen nur an die Dienste der Browser (ein Backslash in der Adresse umging die Prüfung), Anfragen haben Grenzen für Größe und Zeit, höchstens 8 offene Arbeiten, ein neuer Link beendet auch alte Benachrichtigungen. Über den ClipTool-Server sind Löschen, Umbenennen, Aufnehmen, Live und Screenshots gesperrt, bis man „Unterwegs fernsteuern“ einschaltet. Löschen vom Handy geht nur in den Papierkorb.
+- **Server** (`relay/main.py`): Einer allein kann Plätze, Speicher, Prozessor und Tagesvolumen nicht mehr aufbrauchen; Fremde weist er ohne den PC ab (siehe `relay/README.md`).
+- **Veröffentlichen**: Der Workflow baut ohne Schreibrechte und veröffentlicht in einem eigenen Schritt, fremde Actions sind auf einen Commit festgelegt. `release.ps1` nimmt nur die Versionsdateien in den Commit.
+- Aktualisiert: p256 0.14 (crypto-bigint 0.7), hkdf 0.13, aes-gcm 0.11, sha2 0.11.
+- Testschalter über Umgebungsvariablen (DevTools, andere Server) gibt es nur noch in Testversionen (`--features dev`).
+- Nebenbei: Lag im Ordner ein Clip ohne Spielnamen, zeigte ClipTool beim Start nur „Sonstige“.
+
 ## Neu in 2.12
 
 **„Unterwegs“ für alle** (`tunnel.rs`, `relay/main.py`): Ein Schalter in den Einstellungen, ohne eigenen Server, Konto oder Code. Die Handy-App geht dann auch außerhalb vom WLAN, solange der PC an ist. Jeder PC ist streng für sich:
@@ -63,7 +80,7 @@ Die Handy-App (`remote.rs`) kann mehr:
 - **Editor**: Tempo 0,25× bis 4× (schneller behält die Tonhöhe, `atempo`), weiche Rampen, Rückwärts (bis 10 s), Sticker (Emojis oder eigene Bilder, im Player verschiebbar) und Sound-Effekte (Hitmarker, Airhorn, Boom, Whoosh, Ding – von ffmpeg erzeugt – oder eigene Sounds).
 - **Teilen-Link** (`upload.rs`): Lädt den Clip (oder den Zuschnitt) zu Litterbox (72 Stunden) oder Catbox hoch und kopiert den Link. Zu große Clips werden vorher verkleinert. Beim ersten Mal fragt ClipTool nach.
 - **Sofort-Replay** (`replay.rs`, `ui/replay.html`): Hotkey (Standard Alt + F12) spielt die letzten Sekunden in einem kleinen Fenster unten rechts über dem Spiel; das Fenster nimmt keinen Fokus und lässt Klicks durch.
-- Tests ohne Bildschirm und Mikrofon: `CLIPTOOL_TEST_SOURCE=1` (oder `hdr`) und `CLIPTOOL_TEST_AUDIO=1` ersetzen Bild und Ton durch Testsignale, `CLIPTOOL_UPLOAD_URL` lenkt Uploads auf einen lokalen Server.
+- Tests ohne Bildschirm und Mikrofon: `CLIPTOOL_TEST_SOURCE=1` (oder `hdr`) und `CLIPTOOL_TEST_AUDIO=1` ersetzen Bild und Ton durch Testsignale, `CLIPTOOL_UPLOAD_URL` lenkt Uploads auf einen lokalen Server. Alle diese Schalter wirken nur in Testversionen (`cargo build --features dev`, Debug-Builds und `cargo test`).
 
 ## Neu in 2.7
 
@@ -183,12 +200,12 @@ Das schreibt das Manifest nach `rust\winget\manifests\l\Lolfa0506\ClipTool\<Vers
 Installierte ClipTools (ab 2.2.0) sehen das Release beim nächsten Start bzw. innerhalb von 6 Stunden:
 
 - `updater.rs` fragt `api.github.com/repos/Lolfa0506/ClipTool/releases/latest` ab und vergleicht die Version.
-- Der Installer wird nach `%TEMP%\ClipTool-Update` geladen und nur gestartet, wenn seine SHA-256 zur Angabe von GitHub passt.
+- Der Installer wird in einen neuen Ordner unter `%TEMP%\ClipTool-Update` geladen und nur gestartet, wenn seine SHA-256 zur Angabe von GitHub passt. Von der Prüfung bis zum Ende der Installation ist die Datei gesperrt.
 - Installiert wird erst nach Bestätigung: Die App zeigt einen Dialog „Update auf Version X" mit den Neuerungen (Jetzt aktualisieren / Später). Nach „Später" bleibt der Hinweis unten links.
 - Der Installer läuft still mit `/UPDATE=1`, ersetzt die App und startet sie mit `--updated` neu. Bei einer Installation unter `Program Files` fragt Windows einmal per UAC.
 
 ## Tests
 
-Die Oberfläche lässt sich automatisch steuern: Mit der Umgebungsvariable `CLIPTOOL_DEVTOOLS_PORT=9333` öffnet WebView2 einen lokalen DevTools-Port. Ohne diese Variable ist der Port zu.
+Die Oberfläche lässt sich automatisch steuern: In einer Testversion (`--features dev`) öffnet WebView2 mit der Umgebungsvariable `CLIPTOOL_DEVTOOLS_PORT=9333` einen lokalen DevTools-Port. Sonst ist der Port zu.
 
-Updater testen: `CLIPTOOL_FAKE_VERSION=2.0.0` lässt die App sich für älter halten. `CLIPTOOL_UPDATE_DRYRUN=1` lädt und prüft das Update, startet den Installer aber nicht.
+Updater testen (auch nur mit `--features dev`): `CLIPTOOL_FAKE_VERSION=2.0.0` lässt die App sich für älter halten. `CLIPTOOL_UPDATE_DRYRUN=1` lädt und prüft das Update, startet den Installer aber nicht.

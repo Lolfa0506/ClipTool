@@ -9,6 +9,9 @@ and installer, pack the share ZIP, commit + tag + push, create the GitHub releas
 the installer (GitHub publishes its SHA-256; the in-app updater checks it).
 
   -BuildOnly  build installer and ZIP with that version number, publish nothing
+  -PublishOnly  publish what -BuildOnly made (in rust\dist), build nothing. The workflow builds and
+              publishes in two jobs: only the second one may write to the repository, and it
+              runs no code of other people (crates, build tools)
   -Cloud      do everything on GitHub instead (Actions workflow "Release", no local build)
 
 The workflow .github/workflows/release.yml runs this script on a GitHub runner; it can also
@@ -18,6 +21,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
     [string[]]$Notes = @(),
     [switch]$BuildOnly,
+    [switch]$PublishOnly,
     [switch]$Cloud
 )
 # "Continue": git/gh/cargo write progress to stderr; failures are checked via $LASTEXITCODE.
@@ -44,6 +48,12 @@ if ($latest) {
     if (-not $cmp) { throw "Version $Version is not newer than the latest release $latest." }
 }
 if (git tag --list "v$Version") { throw "Tag v$Version already exists." }
+$versionFiles = 'rust/(src-tauri/(Cargo\.(toml|lock)|tauri\.conf\.json)|packaging/ClipTool\.iss)$'
+function Assert-Clean {
+    $left = git status --porcelain | Where-Object { $_ -notmatch $versionFiles }
+    if ($left) { throw "Uncommitted changes, commit them first (or ignore them in .gitignore):`n$($left -join "`n")" }
+}
+if (-not $BuildOnly) { Assert-Clean }
 
 # --- version numbers
 function Set-InFile($path, $pattern, $replacement) {
@@ -55,6 +65,11 @@ function Set-InFile($path, $pattern, $replacement) {
 Set-InFile "$PSScriptRoot\src-tauri\Cargo.toml" '^version = "[^"]+"' "version = `"$Version`""
 Set-InFile "$PSScriptRoot\src-tauri\tauri.conf.json" '"version": "[^"]+"' "`"version`": `"$Version`""
 Set-InFile "$PSScriptRoot\packaging\ClipTool.iss" '#define AppVersion "[^"]+"' "#define AppVersion `"$Version`""
+Set-InFile "$PSScriptRoot\src-tauri\Cargo.lock" '(?<=^name = "cliptool"\r?\n)version = "[^"]+"' "version = `"$Version`""
+$setup = "$PSScriptRoot\dist\ClipTool-Setup-$Version.exe"
+$zip = "$PSScriptRoot\dist\ClipTool-$Version.zip"
+
+if (-not $PublishOnly) {
 
 # --- the phone app's pages must be in relay/pages.txt, or ClipTool's server does not pass them on
 Push-Location "$PSScriptRoot\src-tauri"
@@ -66,7 +81,6 @@ if ($ok -ne 0) { throw "relay/pages.txt is not up to date: run the test official
 # --- build (app + installer)
 & "$PSScriptRoot\build.ps1"
 Assert-Ok "build"
-$setup = "$PSScriptRoot\dist\ClipTool-Setup-$Version.exe"
 if (-not (Test-Path $setup)) { throw "installer missing: $setup" }
 
 # --- share ZIP: installer + guides
@@ -74,15 +88,19 @@ $share = "$PSScriptRoot\dist\ClipTool zum Teilen"
 Remove-Item $share -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $share -ErrorAction Stop | Out-Null
 Copy-Item $setup, "$PSScriptRoot\packaging\So installierst du ClipTool.txt", "$PSScriptRoot\packaging\How to install ClipTool.txt" $share -ErrorAction Stop
-$zip = "$PSScriptRoot\dist\ClipTool-$Version.zip"
 Compress-Archive -Path "$share\*" -DestinationPath $zip -CompressionLevel Optimal -Force -ErrorAction Stop
 if ($BuildOnly) {
     Write-Host "Built ClipTool ${Version}: $setup and $zip (nothing published)"
     return
 }
+} # not PublishOnly
+foreach ($file in $setup, $zip) { if (-not (Test-Path $file)) { throw "missing: $file" } }
 
-# --- git
-git add -A
+# --- git (only the files with the version number: whatever else lies around is not published)
+Set-Location $root # (build.ps1 went elsewhere)
+Assert-Clean
+git add rust/src-tauri/Cargo.toml rust/src-tauri/Cargo.lock rust/src-tauri/tauri.conf.json rust/packaging/ClipTool.iss
+Assert-Ok "git add"
 git commit -m "Release v$Version"
 Assert-Ok "git commit"
 git tag "v$Version"

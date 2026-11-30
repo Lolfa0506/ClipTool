@@ -1,7 +1,8 @@
 // ClipTool UI. Talks to the Rust side through Tauri commands and events.
 const T = window.__TAURI__;
 const invoke = T.core.invoke;
-const fileUrl = (p) => T.core.convertFileSrc(p);
+// (Also used in CSS url('…'): an apostrophe in a file name must not end it.)
+const fileUrl = (p) => T.core.convertFileSrc(p).replace(/'/g, "%27");
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 
@@ -684,7 +685,7 @@ async function loadClips() {
   [...state.checked].forEach((p) => exists.has(p) || state.checked.delete(p));
   const games = {};
   state.clips.forEach((c) => (games[c.game] = (games[c.game] || 0) + 1));
-  const gf = $("#game-filter"), chosen = gf.value;
+  const gf = $("#game-filter"), chosen = gf.options.length ? gf.value : "*"; // (empty at first, and "" is a group)
   // "*" = all games; "" is the "other" group (clips not named Game_date_time).
   gf.innerHTML = `<option value="*">${esc(t("all_games"))}</option>` +
     Object.keys(games).sort((a, b) => gameName(a).localeCompare(gameName(b)))
@@ -732,7 +733,7 @@ $("#sel-delete").onclick = async () => {
   const paths = [...state.checked];
   if (!(await modal({ title: t("p_delete"), body: t("delete_many", { n: paths.length }), ok: t("delete_ok") }))) return;
   stopHover();
-  for (const path of paths) await invoke("clip_action", { action: "delete", path }).catch(() => {});
+  await invoke("delete_clips", { paths }).catch((e) => toast(String(e)));
   state.checked.clear();
   loadClips();
 };
@@ -1530,13 +1531,14 @@ function buildSettings() {
       row(t("s_remote"), t("h_remote"), sw("remote_enabled")),
       row(t("s_remote_qr"), t("h_remote_qr"), `<button id="remote-qr" class="ghost">${esc(t("remote_show"))}</button>`, "remote-qr-row"),
       row(t("s_away"), t("h_away"), sw("away_enabled"), "away-row"),
+      row(t("s_away_control"), t("h_away_control"), sw("away_control"), "away-control-row"),
       row(t("s_relay"), t("h_relay"), `<input id="relay_code" type="password" class="path key" autocomplete="off" spellcheck="false" placeholder="https://…#…">`, "relay-row"),
     ]) +
     group(t("g_voice"), [
       row(t("s_voice"), t("h_voice"), sw("voice_command"), "voice-row"),
     ]) +
     group(t("g_share"), [
-      row(t("s_webhook"), t("h_webhook"), `<input id="discord_webhook" class="path" placeholder="https://discord.com/api/webhooks/…" spellcheck="false">`),
+      row(t("s_webhook"), t("h_webhook"), `<input id="discord_webhook" type="password" class="path key" autocomplete="off" placeholder="https://discord.com/api/webhooks/…" spellcheck="false">`),
       row(t("s_share_host"), t("h_share_host"), sel("share_host", [["litterbox", t("host_litterbox")], ["catbox", t("host_catbox")]])),
     ]) +
     group(t("g_watermark"), [
@@ -1663,7 +1665,7 @@ function fillSettings() {
   for (const k of ["draw_mouse", "game_audio", "mic", "start_buffer_on_launch", "sound_feedback", "auto_game", "bitrate_auto",
     "overlay", "auto_clips", "capture_window", "separate_tracks", "bestof_weekly", "watermark", "hdr_tonemap", "session_auto",
     "voice_command", "overlay_chat", "overlay_alerts", "perf_data", "session_recap", "montage_beats", "archive_favorites",
-    "remote_enabled", "away_enabled"]) $(`#${k}`).checked = !!c[k];
+    "remote_enabled", "away_enabled", "away_control"]) $(`#${k}`).checked = !!c[k];
   for (const k of ["twitch_channel", "overlay_text", "overlay_chat_pos", "archive_days", "relay_code"]) $(`#${k}`).value = c[k] ?? "";
   if ($("#update_check")) $("#update_check").checked = c.update_check;
   $("#watermark_kind").value = c.watermark_image ? "image" : "text";
@@ -1738,6 +1740,7 @@ function updateLabels() {
   $("#overlay_chat_pos").disabled = !$("#overlay_chat").checked;
   $("#remote-qr").disabled = !($("#remote_enabled").checked && state.cfg && state.cfg.remote_enabled);
   for (const id of ["#away_enabled", "#relay_code"]) $(id).disabled = !$("#remote_enabled").checked;
+  $("#away_control").disabled = !($("#remote_enabled").checked && $("#away_enabled").checked);
   $("#archive_favorites").disabled = $("#archive_days").value === "0";
   $("#audio_source").disabled = !$("#game_audio").checked;
   $("#mic_denoise").disabled = !$("#mic").checked;
@@ -1814,6 +1817,7 @@ function collect() {
     archive_favorites: $("#archive_favorites").checked,
     remote_enabled: $("#remote_enabled").checked,
     away_enabled: $("#away_enabled").checked,
+    away_control: $("#away_control").checked,
     relay_code: $("#relay_code").value.replace(/\s+/g, ""),
     clip_seconds: n("clip_seconds"),
     clip_seconds_long: n("clip_seconds_long"),
@@ -2576,6 +2580,7 @@ Object.assign(STR.de, {
   remote_home: "iPhone: In Safari auf Teilen und „Zum Home-Bildschirm“ tippen – dann ist ClipTool eine App mit eigenem Symbol.",
   remote_new: "Neuen Link erstellen", remote_new_hint: "Der alte Link funktioniert dann nicht mehr.", remote_firewall: "Fragt Windows nach der Firewall, auf „Zulassen“ klicken.",
   s_away: "Unterwegs", h_away: "Handy-App überall, nicht nur im WLAN – solange der PC an ist. Läuft über den ClipTool-Server: Er speichert nichts und jeder PC hat seine eigene geheime Adresse. Der Betreiber könnte beim Durchleiten mitlesen",
+  s_away_control: "Unterwegs fernsteuern", h_away_control: "Unterwegs auch löschen, umbenennen, aufnehmen, streamen und Screenshots machen. Aus ist sicherer: Wer den Server betreibt oder knackt, könnte es sonst auch. Im WLAN geht es immer",
   s_relay: "Eigener Server", h_relay: "Nur wenn du selbst einen Weiterleitungs-Server hast: Verbindungscode einfügen. Er wird statt des ClipTool-Servers benutzt",
   away_tip: "Auch unterwegs? Schalte in den Einstellungen „Unterwegs“ ein.",
   remote_scan_away: "Richte die Kamera deines Handys auf den Code und öffne den Link. Er geht überall – im WLAN und unterwegs –, solange ClipTool am PC läuft.",
@@ -2602,6 +2607,7 @@ Object.assign(STR.en, {
   remote_home: "iPhone: tap Share and “Add to Home Screen” in Safari – then ClipTool is an app with its own icon.",
   remote_new: "Create a new link", remote_new_hint: "The old link stops working.", remote_firewall: "If Windows asks about the firewall, click “Allow”.",
   s_away: "On the go", h_away: "The phone app anywhere, not just on Wi-Fi – while the PC is on. Runs through ClipTool's server: it stores nothing, and every PC has its own secret address. Its operator could read along as data passes through",
+  s_away_control: "Remote control on the go", h_away_control: "On the go also delete, rename, record, stream and take screenshots. Off is safer: whoever runs the server, or breaks into it, could do it too. On Wi-Fi it always works",
   s_relay: "Own server", h_relay: "Only if you run a relay server yourself: paste its connection code. It is used instead of ClipTool's server",
   away_tip: "On the go too? Turn on “On the go” in the settings.",
   remote_scan_away: "Point your phone's camera at the code and open the link. It works anywhere – on Wi-Fi and on the go – while ClipTool runs on the PC.",

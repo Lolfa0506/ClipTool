@@ -18,21 +18,25 @@ on:
         type: boolean
         default: true
 
+# Nothing may write to the repository, except the job that publishes. Actions of others are pinned
+# to a commit: a tag like "v4" can be moved to other code later.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  release:
+  # Runs the code of many others (crates, build tools), so it can only read.
+  build:
     runs-on: windows-2025
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: FFmpeg (the build ClipTool ships, checked against its SHA-256)
         shell: pwsh
@@ -55,38 +59,54 @@ jobs:
       - name: Inno Setup
         shell: pwsh
         run: |
-          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --version=6.7.1 -y --no-progress }
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { throw "Inno Setup missing" }
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust/src-tauri
+      - name: Build
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          & .\rust\release.ps1 -Version $env:VERSION -BuildOnly
 
-      - name: Build and publish
+      - name: Keep the files (7 days)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ClipTool-${{ inputs.version }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            rust/dist/ClipTool-Setup-*.exe
+            rust/dist/ClipTool-*.zip
+            rust/src-tauri/target/release/cliptool.exe
+
+  # Commit, tag and release: only our own script and GitHub's tools.
+  publish:
+    needs: build
+    if: ${{ inputs.publish }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ClipTool-${{ inputs.version }}
+          path: rust
+
+      - name: Publish
         shell: powershell
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
           NOTES: ${{ inputs.notes }}
-          PUBLISH: ${{ inputs.publish }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           $notes = @($env:NOTES -split '\|' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-          if ($env:PUBLISH -eq "true") {
-            & .\rust\release.ps1 -Version $env:VERSION -Notes $notes
-          } else {
-            & .\rust\release.ps1 -Version $env:VERSION -Notes $notes -BuildOnly
-          }
-
-      - name: Keep the files (7 days)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ClipTool-${{ inputs.version }}
-          retention-days: 7
-          if-no-files-found: ignore
-          path: |
-            rust/dist/ClipTool-Setup-*.exe
-            rust/dist/ClipTool-*.zip
-            rust/src-tauri/target/release/cliptool.exe
+          & .\rust\release.ps1 -Version $env:VERSION -Notes $notes -PublishOnly

@@ -161,6 +161,9 @@ const TEXTS: &[(&str, &str, &str)] = &[
      "This link no longer works. Scan the new QR code in ClipTool."),
     ("done", "Erledigt", "Done"),
     ("busy", "Läuft schon …", "Already running …"),
+    ("busy_jobs", "Der PC ist noch beschäftigt. Warte, bis das Letzte fertig ist.", "The PC is still busy. Wait until the last one is done."),
+    ("away_locked", "Unterwegs gesperrt. Erlauben: ClipTool am PC → Einstellungen → „Unterwegs fernsteuern“.",
+     "Locked on the go. To allow it: ClipTool on the PC → Settings → “Remote control on the go”."),
     ("too_many", "Zu viele Aktionen, kurz warten", "Too many actions, wait a moment"),
     ("no_stream", "Live ist nicht eingerichtet", "Live is not set up"),
     ("tab_clips", "Clips", "Clips"),
@@ -358,6 +361,45 @@ impl Server {
 
 static SERVER: Mutex<Option<Server>> = Mutex::new(None);
 
+/// Whether a phone that comes through ClipTool's server may also delete, rename, record, stream and
+/// take screenshots. Who runs that server (or breaks into it) could do it too, so it is off by default;
+/// in the home network and with an own server it is always allowed.
+static AWAY_CONTROL: AtomicBool = AtomicBool::new(false);
+
+pub fn set_away_control(on: bool) {
+    AWAY_CONTROL.store(on, Ordering::SeqCst);
+}
+
+/// What fills the disk, through ClipTool's server: not more often than a person would.
+fn too_often_away(route: &Route) -> bool {
+    static SAVES: Mutex<VecDeque<Instant>> = Mutex::new(VecDeque::new());
+    static MADE: Mutex<VecDeque<Instant>> = Mutex::new(VecDeque::new());
+    let full = |list: &Mutex<VecDeque<Instant>>, most: usize, within: Duration| {
+        let mut l = lock(list);
+        while l.front().is_some_and(|t| t.elapsed() >= within) {
+            l.pop_front();
+        }
+        if l.len() >= most {
+            return true;
+        }
+        l.push_back(Instant::now());
+        false
+    };
+    match route {
+        Route::Action(Action::SaveClip | Action::SaveLong | Action::Replay) => full(&SAVES, 6, Duration::from_secs(60)),
+        Route::Make(Make::Cut(_) | Make::Recap | Make::Montage) => full(&MADE, 20, Duration::from_secs(600)),
+        _ => false,
+    }
+}
+
+fn locked_away(route: &Route) -> bool {
+    match route {
+        Route::Delete(_) | Route::Rename(_) => true,
+        Route::Action(a) => matches!(a, Action::Screenshot | Action::Record | Action::Session | Action::Stream),
+        _ => false,
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -477,7 +519,7 @@ fn bind_port(ip: IpAddr, prefer: Option<u16>) -> Result<TcpListener, String> {
 
 fn launch(token: String, cfg: Cfg, prefer: Option<u16>) -> Result<Server, String> {
     // CLIPTOOL_PHONE_BIND=127.0.0.1 keeps the server on this PC (tests; no firewall prompt).
-    let bind = std::env::var("CLIPTOOL_PHONE_BIND").ok().filter(|s| !s.is_empty());
+    let bind = crate::util::test_env("CLIPTOOL_PHONE_BIND");
     let (host, bind_ip): (IpAddr, IpAddr) = match &bind {
         Some(ip) => {
             let ip: IpAddr = ip.parse().map_err(|_| format!("CLIPTOOL_PHONE_BIND: {ip}"))?;
@@ -508,6 +550,7 @@ fn launch(token: String, cfg: Cfg, prefer: Option<u16>) -> Result<Server, String
 
 fn serve(listener: TcpListener, shared: Arc<Shared>) {
     let active = Arc::new(AtomicUsize::new(0));
+    let peers = Arc::new(crate::phone::Peers::default());
     while !shared.stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, peer)) => {
@@ -518,9 +561,11 @@ fn serve(listener: TcpListener, shared: Arc<Shared>) {
                 if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS || stream.set_nonblocking(false).is_err() {
                     continue;
                 }
+                let Some(place) = peers.take(peer.ip(), MAX_CONNECTIONS - 2) else { continue };
                 active.fetch_add(1, Ordering::SeqCst);
                 let (s, a) = (shared.clone(), active.clone());
                 let spawned = std::thread::Builder::new().name("remote-conn".into()).spawn(move || {
+                    let _place = place;
                     let end = stream.try_clone().ok();
                     let _ = handle(stream, &s);
                     if let Some(st) = end {
@@ -650,6 +695,8 @@ static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
 /// so a montage does not hold up watching.
 static WORKING: Mutex<()> = Mutex::new(());
 static MAKING_SMALL: Mutex<()> = Mutex::new(());
+/// Work that is not done yet, at most: the rest is refused (it all runs next to a game).
+const MAX_WAITING: usize = 8;
 
 fn set_job(id: &str, f: impl FnOnce(&mut JobInfo)) {
     if let Some(j) = lock(&JOBS).iter_mut().find(|j| j.info.id == id) {
@@ -663,10 +710,13 @@ fn job_info(id: &str) -> Option<JobInfo> {
 
 /// Starts `work` in the background (or finds it running). `result`: the clip to report when done
 /// (else the file made).
-fn start_job(key: String, work: Work, result: Option<String>) -> JobInfo {
+fn start_job(key: String, work: Work, result: Option<String>, lang: Lang) -> Result<JobInfo, String> {
     let mut jobs = lock(&JOBS);
     if let Some(j) = jobs.iter().find(|j| j.key == key && !j.info.finished()) {
-        return j.info.clone();
+        return Ok(j.info.clone());
+    }
+    if jobs.iter().filter(|j| !j.info.finished()).count() >= MAX_WAITING {
+        return Err(tr(lang, "busy_jobs").into());
     }
     jobs.retain(|j| !j.info.finished() || j.at.elapsed() < Duration::from_secs(1800));
     while jobs.len() >= 64 {
@@ -705,7 +755,7 @@ fn start_job(key: String, work: Work, result: Option<String>) -> JobInfo {
     if spawned.is_err() {
         set_job(&id, |i| i.state = "failed");
     }
-    job_info(&id).unwrap_or(info)
+    Ok(job_info(&id).unwrap_or(info))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -762,7 +812,7 @@ fn make(m: Make, query: &str, lang: Lang) -> Result<JobInfo, String> {
             if (lib.small)(&c.path).is_some() {
                 return Ok(JobInfo { id: String::new(), state: "done", clip: Some(c.id), error: None });
             }
-            Ok(start_job(format!("small:{id}"), Work::Small(c.path), Some(c.id)))
+            start_job(format!("small:{id}"), Work::Small(c.path), Some(c.id), lang)
         }
         Make::Cut(id) => {
             let c = find(&id)?;
@@ -776,9 +826,9 @@ fn make(m: Make, query: &str, lang: Lang) -> Result<JobInfo, String> {
                 return Err(tr(lang, "cut_bad").into());
             }
             let key = format!("cut:{id}:{start:.2}:{end:.2}:{upright}:{x:.2}");
-            Ok(start_job(key, Work::Cut { path: c.path, start, end, upright, x }, None))
+            start_job(key, Work::Cut { path: c.path, start, end, upright, x }, None, lang)
         }
-        Make::Recap => Ok(start_job("recap".into(), Work::Recap, None)),
+        Make::Recap => start_job("recap".into(), Work::Recap, None, lang),
         Make::Montage => {
             let ids = param(query, "ids").unwrap_or_default();
             let mut paths = Vec::new();
@@ -791,7 +841,7 @@ fn make(m: Make, query: &str, lang: Lang) -> Result<JobInfo, String> {
             if paths.len() < 2 {
                 return Err(tr(lang, "montage_none").into());
             }
-            Ok(start_job(format!("montage:{ids}"), Work::Montage(paths), None))
+            start_job(format!("montage:{ids}"), Work::Montage(paths), None, lang)
         }
     }
 }
@@ -906,7 +956,9 @@ fn send_json<T: Serialize>(stream: &mut TcpStream, status: &str, value: &T, head
 
 fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    // Through the tunnel a phone on the move may take nothing for a while.
+    let tunnel = stream.peer_addr().is_ok_and(|a| a.ip().is_loopback());
+    stream.set_write_timeout(Some(Duration::from_secs(if tunnel { 30 } else { 10 })))?;
     let Some(req) = read_request(&stream) else { return Ok(()) };
     if shared.stop.load(Ordering::SeqCst) {
         return Ok(()); // stopped meanwhile (or a new link): the old address must not answer
@@ -919,6 +971,14 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
     let not_allowed = |stream: &mut TcpStream, allow: &str| {
         send(stream, "405 Method Not Allowed", "", CSP_NONE, &[("Allow", allow.into())], b"", head)
     };
+    if req.away && locked_away(&route) && !AWAY_CONTROL.load(Ordering::SeqCst) {
+        let message = tr(shared.cfg().lang, "away_locked");
+        return send_json(&mut stream, "200 OK", &serde_json::json!({ "ok": false, "message": message }), head);
+    }
+    if req.away && req.method == "POST" && too_often_away(&route) {
+        let message = tr(shared.cfg().lang, "too_many");
+        return send_json(&mut stream, "200 OK", &serde_json::json!({ "ok": false, "message": message }), false);
+    }
     match route {
         Route::Action(action) if req.method == "POST" => {
             let (status, reply) = run_action(shared, action);
@@ -976,7 +1036,10 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
             };
             let reply = match crate::push::subscribe(sub) {
                 Ok(()) => serde_json::json!({ "ok": true }),
-                Err(e) => serde_json::json!({ "ok": false, "message": format!("{} ({e})", tr(shared.cfg().lang, "failed")) }),
+                Err(e) => {
+                    log::warn!("push subscription: {e}");
+                    serde_json::json!({ "ok": false, "message": tr(shared.cfg().lang, "failed") })
+                }
             };
             send_json(&mut stream, "200 OK", &reply, false)
         }
@@ -997,7 +1060,10 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
                 Err(e) if e == "gone" || e == "not subscribed" => {
                     serde_json::json!({ "ok": false, "gone": true, "message": tr(lang, "push_gone") })
                 }
-                Err(e) => serde_json::json!({ "ok": false, "message": format!("{} ({e})", tr(lang, "push_fail")) }),
+                Err(e) => {
+                    log::warn!("push test: {e}");
+                    serde_json::json!({ "ok": false, "message": tr(lang, "push_fail") })
+                }
             };
             send_json(&mut stream, "200 OK", &reply, false)
         }
@@ -1119,7 +1185,8 @@ self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
 self.addEventListener('push',e=>{let d={};try{d=e.data?e.data.json():{}}catch(x){d={body:e.data?e.data.text():''}}
 e.waitUntil(self.registration.showNotification(d.title||'ClipTool',{body:d.body||'',tag:d.tag||undefined,icon:'icon.png',badge:'icon.png',data:{url:d.url||'./'}}))});
 self.addEventListener('notificationclick',e=>{e.notification.close();
-const url=new URL((e.notification.data&&e.notification.data.url)||'./',self.registration.scope).href;
+const scope=self.registration.scope;let url=new URL((e.notification.data&&e.notification.data.url)||'./',scope).href;
+if(!url.startsWith(scope))url=scope;
 e.waitUntil(self.clients.matchAll({type:'window',includeUncontrolled:true}).then(ws=>{
 for(const w of ws){if(w.url.startsWith(self.registration.scope)&&'focus' in w){return w.focus().then(f=>(f||w).navigate?(f||w).navigate(url):null).catch(()=>null)}}
 return self.clients.openWindow(url)}))});
@@ -1398,6 +1465,7 @@ const q=o=>Object.entries(o).map(([k,v])=>k+'='+encodeURIComponent(v)).join('&')
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function toast(msg,bad){const t=$('toast');t.textContent=msg;t.classList.toggle('bad',!!bad);t.classList.add('show');
 clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('show'),3000)}
+const okId=s=>typeof s==='string'&&/^[0-9a-f]{32}$/.test(s);
 /* JSON from the PC; {status, json} (json null when there is none). */
 async function api(path,method){const r=await fetch(path,{method:method||'GET',cache:'no-store'});let j=null;try{j=await r.json()}catch(e){}
 if(r.status===404&&!j&&!path.startsWith('job/')){expired=true}return {status:r.status,j}}
@@ -1450,11 +1518,12 @@ function showJobs(){const l=[...running.values()].filter(x=>x);$('jobs').hidden=
 async function runJob(path,text){const n=++jobSeq;
 try{let {j,status}=await api(path,'POST');if(!j)throw new Error(status===404?T.gone:T.offline);
 if(j.ok===false)throw new Error(j.message||T.failed);
+if(j.id&&!okId(j.id))throw new Error(T.failed);
 running.set(n,text);showJobs();
 for(let tries=0;j.state==='waiting'||j.state==='running';tries++){await sleep(tries<10?700:1500);
 let r;try{r=await api('job/'+j.id)}catch(e){if(tries>400)throw new Error(T.offline);continue}
-if(!r.j)throw new Error(T.failed);j=r.j}
-if(j.state!=='done')throw new Error(j.error||T.failed);return j.clip}
+if(!r.j||!okId(r.j.id))throw new Error(T.failed);j=r.j}
+if(j.state!=='done')throw new Error(j.error||T.failed);if(j.clip!=null&&!okId(j.clip))throw new Error(T.failed);return j.clip}
 finally{running.delete(n);showJobs()}}
 /* ---- gallery */
 let clips=[],filter='*',listAt=0;
@@ -1490,7 +1559,7 @@ async function loadClips(force){
 if(!force&&Date.now()-listAt<15000)return;
 try{const r=await fetch('clips',{cache:'no-store'});if(r.status===404){expired=true;toast(T.expired,true);return}
 if(!r.ok)throw new Error(r.status);
-clips=await r.json();listAt=Date.now();renderFilters();renderGallery();openFromHash()}catch(e){toast(lan?T.offline:T.offline_away,true)}}
+clips=(await r.json()).filter(c=>okId(c.id));listAt=Date.now();renderFilters();renderGallery();openFromHash()}catch(e){toast(lan?T.offline:T.offline_away,true)}}
 function openFromHash(){const m=location.hash.match(/clip=([0-9a-f]{32})/);if(!m)return;
 history.replaceState(null,'',location.pathname);const c=clips.find(x=>x.id===m[1]);if(c){show('clips');open(c)}}
 addEventListener('hashchange',()=>loadClips(true));
@@ -1735,6 +1804,75 @@ mod tests {
     }
 
     #[test]
+    fn locked_on_the_go() {
+        let t = "0123456789abcdef0123456789abcdef";
+        let r = |p: &str| route(&format!("/{t}/{p}"), t).unwrap();
+        let id = "a".repeat(32);
+        for p in ["action/shot", "action/record", "action/session", "action/stream"] {
+            assert!(locked_away(&r(p)), "{p}");
+        }
+        assert!(locked_away(&r(&format!("delete/{id}"))) && locked_away(&r(&format!("rename/{id}"))));
+        for p in ["", "clips", "status", "action/save", "action/long", "action/marker", "action/replay", "make/recap", "push/key"] {
+            assert!(!locked_away(&r(p)), "{p}");
+        }
+        assert!(!locked_away(&r(&format!("media/{id}"))) && !locked_away(&r(&format!("favorite/{id}/on"))));
+        // Saving and making: a few times, then not for a while. Looking is never limited.
+        assert_eq!((0..50).filter(|_| !too_often_away(&r("action/save"))).count() + (0..9).filter(|_| !too_often_away(&r("action/long"))).count(), 6);
+        assert_eq!((0..50).filter(|_| !too_often_away(&r(&format!("make/cut/{id}")))).count(), 20);
+        assert!(too_often_away(&r("make/recap")) && (0..500).all(|_| !too_often_away(&r("status")) && !too_often_away(&r(&format!("make/small/{id}")))));
+    }
+
+    /// A phone that comes through ClipTool's server: deleting only if allowed, and then it works.
+    #[test]
+    fn deleting_on_the_go() {
+        let _g = setup();
+        let dir = std::env::temp_dir().join(format!("cliptool-away-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("VALORANT_2026-11-29_20-00-00_Ace.mp4");
+        std::fs::write(&clip, b"x").unwrap();
+        let file = token_file("away");
+        let nothing: StatusFn = Arc::new(Status::default);
+        let info = start(&file, "de", Arc::new(|a| Ok(a.name().into())), nothing).unwrap();
+        let c = clip.clone();
+        let entry = move || ClipEntry { id: ClipEntry::id_of(&c), title: "t".into(), game: "g".into(), date: 1, size: 1, duration: None, favorite: false,
+                                        image: false, path: c.clone() };
+        let e = entry.clone();
+        set_library(Some(Library {
+            list: Arc::new(move || if e().path.exists() { vec![e()] } else { vec![] }),
+            thumb: Arc::new(|_| None),
+            favorite: Arc::new(|_, _| {}),
+            small: Arc::new(|_| None),
+            work: Arc::new(|_| Err("no".into())),
+            delete: Arc::new(|p| std::fs::remove_file(p).map_err(|e| e.to_string())),
+            rename: Arc::new(|p, _| Ok(p.to_path_buf())),
+        }));
+        let addr = local_link().unwrap().0;
+        let path = info.url.splitn(4, '/').nth(3).unwrap().to_string();
+        let ask = |what: &str, guest: bool| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let mark = if guest { "X-ClipTool-Guest: 1\r\n" } else { "" };
+            std::io::Write::write_all(&mut s, format!("POST /{path}{what} HTTP/1.1\r\nHost: x\r\n{mark}Content-Length: 0\r\n\r\n").as_bytes()).unwrap();
+            let mut text = String::new();
+            let _ = std::io::Read::read_to_string(&mut s, &mut text);
+            text.split("\r\n\r\n").nth(1).unwrap_or("").to_string()
+        };
+        let delete = format!("delete/{}", entry().id);
+        set_away_control(false);
+        assert!(ask(&delete, true).contains("Unterwegs gesperrt") && clip.exists());
+        assert!(ask("action/record", true).contains("Unterwegs gesperrt"));
+        assert!(ask(&format!("rename/{}?name=x", entry().id), true).contains("Unterwegs gesperrt"));
+        assert!(ask("action/marker", true).contains("\"ok\":true"));
+        set_away_control(true);
+        assert!(ask("action/record", true).contains("\"ok\":true"));
+        set_away_control(false);
+        // At home it always works.
+        assert!(ask(&delete, false).contains("\"ok\":true") && !clip.exists());
+        stop();
+        set_library(None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn query_values() {
         assert_eq!(param("a=1&name=Mein%20Ace+%C3%A4&x=%zz", "name").as_deref(), Some("Mein Ace ä"));
         assert_eq!(param("x=%zz%4", "x").as_deref(), Some("%zz%4"));
@@ -1874,9 +2012,9 @@ mod tests {
         assert_eq!(key.len(), 87, "{key}");
         let phone = p256::SecretKey::from_slice(&[3u8; 32]).unwrap();
         use base64::Engine;
-        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        use p256::elliptic_curve::sec1::ToSec1Point;
         let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
-        let p256dh = b64(phone.public_key().to_encoded_point(false).as_bytes());
+        let p256dh = b64(phone.public_key().to_sec1_point(false).as_bytes());
         let endpoint = "https://web.push.apple.com/QAbcDEF";
         let q = |s: &str| s.replace(':', "%3A").replace('/', "%2F");
         assert_eq!(json("POST", &format!("push/on?endpoint={}&p256dh=AAAA&auth={}", q(endpoint), b64(&[1u8; 16])))["ok"], false);

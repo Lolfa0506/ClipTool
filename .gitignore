@@ -3,3 +3,7 @@ __pycache__/
 *.pyc
 build/
 dist/
+ClipTool-Verbindungscode.txt
+agent_key.txt
+relay-key.txt
+store.json

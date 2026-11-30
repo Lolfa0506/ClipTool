@@ -61,8 +61,8 @@ impl Beats {
 /// Decode `audio` (mp3/m4a/aac/wav/ogg/opus/flac) with ffmpeg to mono f32 (e.g. 22050 Hz) and analyse it.
 pub fn analyze(ffmpeg: &Path, audio: &Path) -> Result<Beats, String> {
     let out = hidden_command(ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-i"])
-        .arg(audio)
+        .args(["-hide_banner", "-loglevel", "error"])
+        .args(crate::util::input(audio))
         .args(["-map", "0:a:0", "-vn", "-ac", "1", "-ar", &RATE.to_string(), "-f", "f32le", "-"])
         .stderr(Stdio::piped())
         .output()

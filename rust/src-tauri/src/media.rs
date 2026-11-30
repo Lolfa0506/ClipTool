@@ -3,11 +3,11 @@
 use std::path::Path;
 use std::process::Stdio;
 
-use crate::util::hidden_command;
+use crate::util::{hidden_command, input};
 
 /// Seconds, read from `ffmpeg -i` (no ffprobe needed).
 pub fn probe_duration(ffmpeg: &Path, path: &Path) -> Option<f64> {
-    let out = hidden_command(ffmpeg).arg("-hide_banner").arg("-i").arg(path).stdout(Stdio::null()).output().ok()?;
+    let out = hidden_command(ffmpeg).arg("-hide_banner").args(input(path)).stdout(Stdio::null()).output().ok()?;
     let text = String::from_utf8_lossy(&out.stderr);
     let re = regex::Regex::new(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)").unwrap();
     let c = re.captures(&text)?;
@@ -20,8 +20,8 @@ pub fn make_thumbnail(ffmpeg: &Path, path: &Path, out: &Path) -> bool {
     }
     for seek in ["1", "0"] {
         let _ = hidden_command(ffmpeg)
-            .args(["-v", "error", "-y", "-ss", seek, "-i"])
-            .arg(path)
+            .args(["-v", "error", "-y", "-ss", seek])
+            .args(input(path))
             .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "3"])
             .arg(out)
             .output();
@@ -52,8 +52,8 @@ pub fn export_trim(ffmpeg: &Path, src: &Path, dst: &Path, start: f64, end: f64, 
     let work = crate::watermark::Work::new("Trim")?;
     let mut cmd = hidden_command(ffmpeg);
     cmd.current_dir(&work.0)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-ss", &format!("{start:.3}"), "-i"])
-        .arg(src)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-ss", &format!("{start:.3}")])
+        .args(input(src))
         .args(["-t", &format!("{:.3}", (end - start).max(0.1))]);
     match mark {
         Some(m) => {

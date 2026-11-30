@@ -5,7 +5,7 @@
 //! or after 15 minutes without a request. Range requests are supported, which phones need to
 //! play videos in the browser.
 
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -87,7 +87,7 @@ pub fn start(items: Vec<Item>) -> Result<ShareInfo, String> {
         return Err(t("phone_nothing").into());
     }
     // CLIPTOOL_PHONE_BIND=127.0.0.1 keeps the server on this PC (tests; no firewall prompt).
-    let bind = std::env::var("CLIPTOOL_PHONE_BIND").ok().filter(|s| !s.is_empty());
+    let bind = crate::util::test_env("CLIPTOOL_PHONE_BIND");
     let host: IpAddr = match &bind {
         Some(ip) => ip.parse().map_err(|_| format!("CLIPTOOL_PHONE_BIND: {ip}"))?,
         None => lan_ip().ok_or_else(|| t("phone_no_network").to_string())?,
@@ -111,6 +111,7 @@ fn serve(listener: TcpListener, token: String, items: Arc<Vec<Item>>, stop: Arc<
     }
     let last = Arc::new(Mutex::new(Instant::now()));
     let active = Arc::new(AtomicUsize::new(0));
+    let peers = Arc::new(Peers::default());
     while !stop.load(Ordering::SeqCst) {
         if last.lock().unwrap().elapsed() > IDLE {
             log::info!("phone share: idle, stopping");
@@ -118,14 +119,17 @@ fn serve(listener: TcpListener, token: String, items: Arc<Vec<Item>>, stop: Arc<
             break;
         }
         match listener.accept() {
-            Ok((stream, _)) => {
-                if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS || stream.set_nonblocking(false).is_err() {
+            Ok((stream, peer)) => {
+                if !may_ask(peer.ip()) || active.load(Ordering::SeqCst) >= MAX_CONNECTIONS
+                    || stream.set_nonblocking(false).is_err() {
                     continue; // dropped
                 }
+                let Some(place) = peers.take(peer.ip(), MAX_CONNECTIONS / 2) else { continue };
                 *last.lock().unwrap() = Instant::now();
                 active.fetch_add(1, Ordering::SeqCst);
                 let (token, items, stop, active) = (token.clone(), items.clone(), stop.clone(), active.clone());
                 std::thread::spawn(move || {
+                    let _place = place;
                     let end = stream.try_clone().ok();
                     let _ = handle(stream, &token, &items, &stop);
                     if let Some(s) = end {
@@ -146,35 +150,91 @@ pub(crate) struct Request {
     /// What follows "?" in the address (still %-encoded).
     pub(crate) query: String,
     range: Option<String>,
+    /// Through ClipTool's server, which somebody else runs (see tunnel.rs).
+    pub(crate) away: bool,
 }
 
+/// The head of a request: at most this large, and all of it within this time.
+const MAX_HEAD: usize = 16 * 1024;
+const HEAD_TIME: Duration = Duration::from_secs(5);
+
 pub(crate) fn read_request(stream: &TcpStream) -> Option<Request> {
-    let mut r = BufReader::new(stream.try_clone().ok()?);
-    let mut line = String::new();
-    r.read_line(&mut line).ok()?;
-    let mut parts = line.split_whitespace();
+    let end = Instant::now() + HEAD_TIME;
+    let mut s = stream;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    // Anyone in the home network can connect and send what they like (the token comes later).
+    // (An empty line ends it; lines may also end with a plain line feed.)
+    while !buf.windows(3).any(|w| w == b"\n\r\n") && !buf.windows(2).any(|w| w == b"\n\n") {
+        if buf.len() > MAX_HEAD {
+            return None;
+        }
+        let left = end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+        stream.set_read_timeout(Some(left)).ok()?;
+        let n = s.read(&mut chunk).ok().filter(|n| *n > 0)?;
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.lines();
+    let mut parts = lines.next()?.split_whitespace();
     let method = parts.next()?.to_string();
     let target = parts.next()?;
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target.to_string(), String::new()),
     };
-    let mut range = None;
-    let mut total = line.len();
-    loop {
-        let mut h = String::new();
-        let n = r.read_line(&mut h).ok()?;
-        total += n;
-        if n == 0 || h.trim().is_empty() || total > 16 * 1024 {
-            break;
+    let (mut range, mut away) = (None, false);
+    for (k, v) in lines.take_while(|l| !l.is_empty()).filter_map(|l| l.split_once(':')) {
+        if k.trim().eq_ignore_ascii_case("range") {
+            range = Some(v.trim().to_string());
+        } else if k.trim().eq_ignore_ascii_case("x-cliptool-guest") {
+            away = true;
         }
-        if let Some((k, v)) = h.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("range") {
-                range = Some(v.trim().to_string());
+    }
+    Some(Request { method, path, query, range, away })
+}
+
+/// Devices of the network this PC is in: private addresses, those of Tailscale and the like
+/// (100.64/10), and any if the PC itself has a public address (campus networks).
+fn may_ask(ip: IpAddr) -> bool {
+    let local = crate::remote::is_local_client;
+    let shared = |ip: IpAddr| match ip {
+        IpAddr::V4(v4) => v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64),
+    };
+    local(ip) || shared(ip) || lan_ip().is_some_and(|own| !local(own) && !shared(own))
+}
+
+/// Connections by address: one device must not take all the places.
+#[derive(Default)]
+pub(crate) struct Peers(Mutex<std::collections::HashMap<IpAddr, usize>>);
+
+impl Peers {
+    /// A place for `ip`, or None if it has enough of them. (Not counted: this PC, where the
+    /// relay tunnel and its own limit are.)
+    pub(crate) fn take(self: &Arc<Self>, ip: IpAddr, most: usize) -> Option<Place> {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(ip).or_insert(0);
+        if *n >= most && !ip.is_loopback() {
+            return None;
+        }
+        *n += 1;
+        Some(Place(self.clone(), ip))
+    }
+}
+
+pub(crate) struct Place(Arc<Peers>, IpAddr);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut m = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.1);
             }
         }
     }
-    Some(Request { method, path, query, range })
 }
 
 /// Byte range from a Range header: Ok(None) = whole file, Err = not satisfiable (416).
@@ -389,6 +449,70 @@ fn handle(mut stream: TcpStream, token: &str, items: &[Item], stop: &AtomicBool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ask(parts: Vec<Vec<u8>>, pause: Duration) -> (Option<Request>, Duration) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            for p in parts {
+                if s.write_all(&p).is_err() {
+                    return;
+                }
+                std::thread::sleep(pause);
+            }
+            let _ = s.read(&mut [0u8; 64]);
+        });
+        let t = Instant::now();
+        let r = read_request(&l.accept().unwrap().0);
+        (r, t.elapsed())
+    }
+
+    #[test]
+    fn requests_have_limits() {
+        let none = Duration::ZERO;
+        let r = ask(vec![b"GET /tok/x?a=1 HTTP/1.1\r\nHost: h\r\nRANGE: bytes=0-1\r\n\r\n".to_vec()], none).0.unwrap();
+        assert_eq!((r.method.as_str(), r.path.as_str(), r.query.as_str(), r.range.as_deref(), r.away), ("GET", "/tok/x", "a=1", Some("bytes=0-1"), false));
+        assert!(ask(vec![b"POST /t/ HTTP/1.1\r\nX-ClipTool-Guest: 1\r\n\r\n".to_vec()], none).0.unwrap().away);
+        let r = ask(vec![b"GET /tok/ HTTP/1.1\nHost: h\nRange: bytes=5-\n\nrest".to_vec()], none).0.unwrap();
+        assert_eq!((r.path.as_str(), r.range.as_deref()), ("/tok/", Some("bytes=5-")));
+        // In pieces.
+        let whole = b"GET /tok/ HTTP/1.1\r\nHost: h\r\n\r\n";
+        assert_eq!(ask(whole.chunks(7).map(|c| c.to_vec()).collect(), Duration::from_millis(5)).0.unwrap().path, "/tok/");
+        // Endless line, endless headers: refused before they fill the memory.
+        assert!(ask(vec![vec![b'A'; 1 << 20]], none).0.is_none());
+        assert!(ask(vec![b"GET / HTTP/1.1\r\n".to_vec(), b"X: y\r\n".repeat(100_000)], none).0.is_none());
+        // One byte now and then: over after the time for a request.
+        let (r, took) = ask(vec![b"G".to_vec(); 100], Duration::from_millis(150));
+        assert!(r.is_none() && took < Duration::from_secs(8), "{took:?}");
+    }
+
+    #[test]
+    fn who_may_ask() {
+        for ok in ["192.168.1.5", "10.0.0.1", "172.16.3.4", "127.0.0.1", "100.64.0.1", "100.101.102.103", "fe80::1", "fd00::1", "::ffff:100.64.1.1"] {
+            assert!(may_ask(ok.parse().unwrap()), "{ok}");
+        }
+        // (On a PC with a private address, like this one.)
+        if lan_ip().is_some_and(crate::remote::is_local_client) {
+            for bad in ["8.8.8.8", "100.63.0.1", "100.128.0.1", "2001:db8::1", "172.32.0.1"] {
+                assert!(!may_ask(bad.parse().unwrap()), "{bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_device_does_not_take_all_places() {
+        let p = Arc::new(Peers::default());
+        let (a, b): (IpAddr, IpAddr) = ("192.168.1.5".parse().unwrap(), "192.168.1.6".parse().unwrap());
+        let mut held: Vec<_> = (0..4).map(|_| p.take(a, 4).expect("a place")).collect();
+        assert!(p.take(a, 4).is_none() && p.take(b, 4).is_some());
+        held.pop();
+        assert!(p.take(a, 4).is_some());
+        drop(held);
+        assert!(p.0.lock().unwrap().is_empty());
+        let here: Vec<_> = (0..20).map(|_| p.take("127.0.0.1".parse().unwrap(), 4)).collect();
+        assert!(here.iter().all(|x| x.is_some()));
+    }
 
     #[test]
     fn ranges() {

@@ -57,7 +57,7 @@ pub fn download_model(mut progress: impl FnMut(u64, u64)) -> Result<(), String> 
         progress(done, MODEL_SIZE);
     }
     drop(file);
-    let got = format!("{:x}", hasher.finalize());
+    let got = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
     if got != MODEL_SHA256 || done != MODEL_SIZE {
         let _ = std::fs::remove_file(&part);
         log::error!("speech model: checksum {got}, {done} bytes");
@@ -83,8 +83,8 @@ pub fn transcribe(ffmpeg: &Path, src: &Path, track: u32, lang: &str) -> Result<S
     );
     let out = hidden_command(ffmpeg)
         .current_dir(model_dir())
-        .args(["-hide_banner", "-loglevel", "error", "-i"])
-        .arg(src)
+        .args(["-hide_banner", "-loglevel", "error"])
+        .args(crate::util::input(src))
         .args(["-map", &format!("0:a:{track}"), "-vn", "-af", &filter, "-f", "null", "-"])
         .output()
         .map_err(|e| e.to_string())?;

@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::util::{exe_dir, wide};
+use crate::util::exe_dir;
 
 pub const REPO: &str = "Lolfa0506/ClipTool";
 
@@ -53,12 +53,13 @@ pub(crate) fn agent() -> ureq::Agent {
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(60))
         .user_agent(concat!("ClipTool/", env!("CARGO_PKG_VERSION")))
+        .https_only(!cfg!(test)) // (the tests have a local server)
         .build()
 }
 
 /// Version of this build. CLIPTOOL_FAKE_VERSION pretends an older one (for tests of the update path).
 pub fn current_version() -> String {
-    std::env::var("CLIPTOOL_FAKE_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string())
+    crate::util::test_env("CLIPTOOL_FAKE_VERSION").unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
 }
 
 fn parse(v: &str) -> Vec<u64> {
@@ -85,7 +86,7 @@ pub fn check() -> Result<Option<UpdateInfo>, String> {
     let asset = rel
         .assets
         .into_iter()
-        .find(|a| a.name.starts_with("ClipTool-Setup-") && a.name.ends_with(".exe"))
+        .find(|a| a.name.starts_with("ClipTool-Setup-") && a.name.ends_with(".exe") && crate::util::safe_filename(&a.name) == a.name)
         .ok_or("Release ohne Installer")?;
     // Only install files whose checksum GitHub publishes.
     let sha256 = asset
@@ -105,16 +106,40 @@ pub fn check() -> Result<Option<UpdateInfo>, String> {
     }))
 }
 
-/// Download the installer to %TEMP%\ClipTool-Update and verify its SHA-256.
-pub fn download(info: &UpdateInfo, mut progress: impl FnMut(u64, u64)) -> Result<PathBuf, String> {
+/// A checked installer. While `lock` is open nobody can write, rename or delete the file: what
+/// was checked is what runs (it may ask for administrator rights).
+pub struct Setup {
+    pub path: PathBuf,
+    lock: std::fs::File,
+}
+
+/// `path` open for reading, with only reading allowed to others (FILE_SHARE_READ), and its SHA-256.
+fn lock_and_hash(path: &Path) -> Result<(std::fs::File, String), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new().read(true).share_mode(1).open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok((file, hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()))
+}
+
+/// Download the installer to a new folder in %TEMP% and verify its SHA-256.
+pub fn download(info: &UpdateInfo, mut progress: impl FnMut(u64, u64)) -> Result<Setup, String> {
     let dir = std::env::temp_dir().join("ClipTool-Update");
     let _ = std::fs::remove_dir_all(&dir);
+    let dir = dir.join(crate::phone::token()?);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(&info.name);
     let resp = agent().get(&info.url).call().map_err(|e| e.to_string())?;
-    let mut reader = resp.into_reader();
+    // Not more than announced (and a bit): a wrong answer must not fill the disk.
+    let mut reader = resp.into_reader().take(info.size.saturating_add(1 << 20));
     let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
-    let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     let mut done = 0u64;
     loop {
@@ -122,24 +147,40 @@ pub fn download(info: &UpdateInfo, mut progress: impl FnMut(u64, u64)) -> Result
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
         file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         done += n as u64;
         progress(done, info.size);
     }
     drop(file);
-    let got = format!("{:x}", hasher.finalize());
+    // Checked as it lies on the disk, and from here on locked.
+    let (lock, got) = lock_and_hash(&path)?;
     if got != info.sha256 {
+        drop(lock);
         let _ = std::fs::remove_file(&path);
         log::error!("update checksum mismatch: expected {}, got {got}", info.sha256);
         return Err(crate::i18n::t("update_hash").into());
     }
     log::info!("update {} downloaded and verified ({done} bytes)", info.version);
-    Ok(path)
+    Ok(Setup { path, lock })
 }
 
+/// How the running copy was installed, from the installer's entry in the registry (else by the
+/// folder): an update must not fall back to the other kind.
 fn installed_for_all_users() -> bool {
-    let exe = exe_dir().to_string_lossy().to_lowercase();
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let here = exe_dir();
+    let entry = |root| {
+        let key = winreg::RegKey::predef(root).open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F0C2B7E-8E4B-4D47-9A0B-6C1D3B5E2A91}_is1").ok()?;
+        let dir: String = key.get_value("InstallLocation").ok()?;
+        Some(dir.trim_end_matches('\\').eq_ignore_ascii_case(here.to_string_lossy().trim_end_matches('\\')))
+    };
+    if entry(HKEY_LOCAL_MACHINE) == Some(true) {
+        return true;
+    }
+    if entry(HKEY_CURRENT_USER) == Some(true) {
+        return false;
+    }
+    let exe = here.to_string_lossy().to_lowercase();
     ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
         .iter()
         .filter_map(|v| std::env::var(v).ok())
@@ -148,22 +189,94 @@ fn installed_for_all_users() -> bool {
 
 /// Start the downloaded installer silently. It closes ClipTool, updates it in place and
 /// starts the new version (see [Run] in packaging/ClipTool.iss).
-pub fn launch_installer(path: &Path) -> Result<(), String> {
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
+pub fn launch_installer(setup: Setup) -> Result<(), String> {
+    let Setup { path, lock } = setup;
     let scope = if installed_for_all_users() { "/ALLUSERS" } else { "/CURRENTUSER" };
-    let params = format!("/SILENT /SUPPRESSMSGBOXES /NORESTART /UPDATE=1 {scope}");
-    log::info!("starting installer {} {params}", path.display());
-    let file = wide(path.as_os_str());
-    let args = wide(&params);
-    let verb = wide("open");
-    let r = unsafe {
-        ShellExecuteW(HWND::default(), PCWSTR(verb.as_ptr()), PCWSTR(file.as_ptr()), PCWSTR(args.as_ptr()),
-                      PCWSTR::null(), SW_SHOWNORMAL)
-    };
-    // ShellExecute returns a value > 32 on success.
-    if r.0 as isize > 32 { Ok(()) } else { Err(format!("Installer konnte nicht starten ({})", r.0 as isize)) }
+    let args = ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/UPDATE=1", scope];
+    log::info!("starting installer {} {}", path.display(), args.join(" "));
+    start_locked(&path, lock, &args).map_err(|e| format!("Installer konnte nicht starten ({e})"))
+}
+
+/// Start `path` and hand it the lock: it stays locked as long as that program runs, also after
+/// ClipTool has ended. (For all users, the installer starts itself again as administrator, from
+/// the same file.)
+fn start_locked(path: &Path, lock: std::fs::File, args: &[&str]) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+    unsafe { SetHandleInformation(HANDLE(lock.as_raw_handle()), HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }.map_err(|e| e.to_string())?;
+    std::process::Command::new(path).args(args).spawn().map_err(|e| e.to_string())?;
+    std::mem::forget(lock); // and until ClipTool ends in any case
+    Ok(())
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn a_checked_installer_cannot_be_swapped() {
+        let dir = std::env::temp_dir().join(format!("cliptool-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("setup.exe");
+        std::fs::write(&p, b"abc").unwrap();
+        let (lock, hash) = lock_and_hash(&p).unwrap();
+        assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert!(std::fs::write(&p, b"evil").is_err());
+        assert!(std::fs::rename(&p, dir.join("other.exe")).is_err());
+        assert!(std::fs::remove_file(&p).is_err());
+        assert!(std::fs::rename(&dir, dir.with_extension("moved")).is_err());
+        // Others can still read it (and so run it).
+        assert_eq!(std::fs::read(&p).unwrap(), b"abc");
+        drop(lock);
+        std::fs::write(&p, b"free again").unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A real Inno Setup installer starts from the locked file and finishes.
+    /// CLIPTOOL_TEST_SETUP=<setup.exe that takes a few seconds> CLIPTOOL_TEST_DIR=<where it installs to>
+    #[test]
+    #[ignore]
+    fn inno_setup_from_the_locked_file() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        let p = PathBuf::from(std::env::var("CLIPTOOL_TEST_SETUP").unwrap());
+        let dir = PathBuf::from(std::env::var("CLIPTOOL_TEST_DIR").unwrap());
+        let (lock, _) = lock_and_hash(&p).unwrap();
+        let raw = lock.as_raw_handle();
+        let to = format!("/DIR={}", dir.display());
+        start_locked(&p, lock, &["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", &to]).unwrap();
+        drop(unsafe { std::fs::File::from_raw_handle(raw) });
+        let (begin, mut locked) = (std::time::Instant::now(), 0);
+        while !dir.join("installed.txt").exists() {
+            assert!(begin.elapsed() < Duration::from_secs(60), "not installed");
+            assert!(std::fs::rename(&p, p.with_extension("other")).is_err(), "swapped while it ran");
+            locked += 1;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        println!("installed after {:?}, {locked} tries to swap it failed", begin.elapsed());
+        assert!(locked > 5);
+    }
+
+    /// The started program keeps the lock, also when ClipTool is gone (here: closed its own).
+    #[test]
+    fn the_installer_stays_locked_while_it_runs() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        let dir = std::env::temp_dir().join(format!("cliptool-lock2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("setup.exe");
+        let system = std::env::var("SystemRoot").unwrap();
+        std::fs::copy(Path::new(&system).join("System32").join("ping.exe"), &p).unwrap();
+        let (lock, _) = lock_and_hash(&p).unwrap();
+        let raw = lock.as_raw_handle();
+        start_locked(&p, lock, &["-n", "4", "127.0.0.1"]).unwrap();
+        drop(unsafe { std::fs::File::from_raw_handle(raw) }); // as if ClipTool had ended
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(std::fs::rename(&p, dir.join("other.exe")).is_err(), "still locked by the program itself");
+        assert!(std::fs::write(&p, b"evil").is_err() && std::fs::remove_file(&p).is_err());
+        let until = std::time::Instant::now() + Duration::from_secs(15);
+        while std::fs::remove_file(&p).is_err() {
+            assert!(std::time::Instant::now() < until, "free once the program has ended");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

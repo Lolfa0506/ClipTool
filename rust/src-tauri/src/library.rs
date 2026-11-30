@@ -172,7 +172,7 @@ pub fn cleanup(cfg: &Config) -> (usize, u64) {
         if !(too_old || too_big) {
             continue;
         }
-        if util::move_to_recycle_bin(&path) {
+        if util::move_to_recycle_bin(&path, false) {
             removed(&k);
             total = total.saturating_sub(size);
             count += 1;

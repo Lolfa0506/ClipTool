@@ -279,13 +279,55 @@ pub fn stop() {
     }
 }
 
-fn read_chat(channel: &str, show_chat: bool, show_alerts: bool, de: bool, run: &AtomicBool, active: &dyn Fn() -> bool) -> Result<(), String> {
-    // Plain IRC: the chat is public and the guest login carries no secret. (TLS would not
-    // survive the short read timeouts this loop needs.)
-    let host = std::env::var("CLIPTOOL_CHAT_SERVER").unwrap_or_else(|_| "irc.chat.twitch.tv:6667".into());
+/// Longest line of the chat server (Twitch's are below 9 KB), and alerts waiting for their turn.
+const MAX_LINE: usize = 16 * 1024;
+const MAX_ALERTS: usize = 20;
+
+trait Wire: std::io::Read + Write {}
+impl<T: std::io::Read + Write> Wire for T {}
+
+/// Encrypted, so nobody on the way (open Wi-Fi) can put texts into the stream.
+fn connect() -> Result<Box<dyn Wire>, String> {
+    let test = crate::util::test_env("CLIPTOOL_CHAT_SERVER");
+    let host = test.clone().unwrap_or_else(|| format!("{SERVER}:6697"));
     let addr = std::net::ToSocketAddrs::to_socket_addrs(&host).map_err(|e| e.to_string())?.next().ok_or("no address")?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| e.to_string())?;
-    stream.set_read_timeout(Some(Duration::from_millis(500))).map_err(|e| e.to_string())?;
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| e.to_string())?;
+    let short = Some(Duration::from_millis(500));
+    if test.is_some() {
+        tcp.set_read_timeout(short).map_err(|e| e.to_string())?;
+        return Ok(Box::new(tcp));
+    }
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+    let tls = native_tls::TlsConnector::new().map_err(|e| e.to_string())?.connect(SERVER, tcp).map_err(|e| e.to_string())?;
+    // On the stream that is read: on Windows a timeout set on a clone changes nothing.
+    tls.get_ref().set_read_timeout(short).map_err(|e| e.to_string())?;
+    Ok(Box::new(tls))
+}
+
+const SERVER: &str = "irc.chat.twitch.tv";
+
+/// Adds what is there of a line; Some(true): the line is complete. None: the connection is closed.
+fn read_part(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<Option<bool>> {
+    let buf = reader.fill_buf()?;
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    let (n, end) = match buf.iter().position(|b| *b == b'\n') {
+        Some(i) => (i + 1, true),
+        None => (buf.len(), false),
+    };
+    line.extend_from_slice(&buf[..n]);
+    reader.consume(n);
+    Ok(Some(end))
+}
+
+/// One line, not too long, without control characters (and without emoji the font does not have).
+fn clean_alert(a: &str) -> String {
+    a.chars().filter(|c| !c.is_control() && (*c as u32) < 0x2000).take(120).collect()
+}
+
+fn read_chat(channel: &str, show_chat: bool, show_alerts: bool, de: bool, run: &AtomicBool, active: &dyn Fn() -> bool) -> Result<(), String> {
+    let mut stream = connect()?;
     // Anonymous, read only ("justinfan" + a number is Twitch's guest login).
     let mut n = [0u8; 4];
     let _ = getrandom::getrandom(&mut n);
@@ -297,17 +339,23 @@ fn read_chat(channel: &str, show_chat: bool, show_alerts: bool, de: bool, run: &
     let mut chat = ChatBox::default();
     let mut alert_until: Option<Instant> = None;
     let mut queue: Vec<String> = Vec::new();
-    let mut line = String::new();
+    let mut line: Vec<u8> = Vec::new();
     let mut last_data = Instant::now();
     let mut shown = String::from(" ");
     let d = dir();
     while run.load(Ordering::SeqCst) && active() {
         // A timeout keeps what was read of a line; the next read completes it.
-        match reader.read_line(&mut line) {
-            Ok(0) => return Err("connection closed".into()),
-            Ok(_) => {
+        match read_part(&mut reader, &mut line) {
+            Ok(None) => return Err("connection closed".into()),
+            Ok(Some(false)) => {
                 last_data = Instant::now();
-                let ev = parse(&line);
+                if line.len() > MAX_LINE {
+                    return Err("line too long".into());
+                }
+            }
+            Ok(Some(true)) => {
+                last_data = Instant::now();
+                let ev = parse(&String::from_utf8_lossy(&line));
                 line.clear();
                 match &ev {
                     Event::Ping(p) => {
@@ -318,8 +366,8 @@ fn read_chat(channel: &str, show_chat: bool, show_alerts: bool, de: bool, run: &
                     _ => {}
                 }
                 if show_alerts {
-                    if let Some(a) = alert(&ev, de) {
-                        queue.push(a);
+                    if let Some(a) = alert(&ev, de).filter(|_| queue.len() < MAX_ALERTS) {
+                        queue.push(clean_alert(&a));
                     }
                 }
             }
@@ -334,7 +382,7 @@ fn read_chat(channel: &str, show_chat: bool, show_alerts: bool, de: bool, run: &
         let now = Instant::now();
         if alert_until.map_or(true, |t| now >= t) {
             if let Some(a) = (!queue.is_empty()).then(|| queue.remove(0)) {
-                let _ = put(&d.join("alert.txt"), &a.chars().filter(|c| (*c as u32) < 0x2000).collect::<String>());
+                let _ = put(&d.join("alert.txt"), &a);
                 alert_until = Some(now + ALERT_FOR);
             } else if alert_until.is_some() {
                 let _ = put(&d.join("alert.txt"), " ");
@@ -372,6 +420,20 @@ mod tests {
         assert_eq!(alert(&parse("@msg-id=announcement :tmi.twitch.tv USERNOTICE #luna :hi"), true), None);
         // No display name: the login.
         assert!(matches!(parse(":anon!anon@x PRIVMSG #luna :hi"), Event::Message { ref name, .. } if name == "anon"));
+    }
+
+    #[test]
+    fn lines_and_alerts_have_limits() {
+        let mut r = BufReader::with_capacity(8, &b"PING :a\r\nnext li"[..]);
+        let (mut line, mut got) = (Vec::new(), Vec::new());
+        while let Some(end) = read_part(&mut r, &mut line).unwrap() {
+            if end {
+                got.push(String::from_utf8(std::mem::take(&mut line)).unwrap());
+            }
+        }
+        assert_eq!((got, line), (vec!["PING :a\r\n".to_string()], b"next li".to_vec()));
+        assert_eq!(clean_alert("a\nb\u{7}c\u{1F600}"), "abc");
+        assert_eq!(clean_alert(&"x".repeat(5000)).len(), 120);
     }
 
     #[test]
