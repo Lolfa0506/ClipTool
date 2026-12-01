@@ -284,6 +284,11 @@ pub fn test_env(name: &str) -> Option<String> {
     }
 }
 
+/// A copy of ClipTool that automated tests drive: what it changes must not reach the real one's settings.
+pub fn is_test_copy() -> bool {
+    test_env("CLIPTOOL_DEVTOOLS_PORT").is_some()
+}
+
 /// `-i path` for ffmpeg, with what it may open. ffmpeg goes by the content of a file, not by its
 /// name: a playlist (DASH, HLS, ...) renamed to .mp4 would make it read other files of this PC or
 /// network paths (which hands the Windows login to a stranger's server). So every input names its

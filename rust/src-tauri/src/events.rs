@@ -174,14 +174,24 @@ fn settle(cur: Group) {
     }
 }
 
-/// The recording is about to end: what would have been decided later is decided now. True if there was something.
-pub fn flush() -> bool {
-    let cur = group().lock().unwrap().take();
+/// The recording is about to end: what would have been decided later is decided now. `all`: it ends for good.
+/// Otherwise (it only starts again) what would not become a clip stays, more kills may come. True if a clip may
+/// come of it.
+pub fn flush(all: bool) -> bool {
+    let cur = {
+        let mut g = group().lock().unwrap();
+        let stays = !all && g.as_ref().is_some_and(|c| !would_be_saved(c));
+        if stays { None } else { g.take() }
+    };
     let some = cur.is_some();
     if let Some(cur) = cur {
         settle(cur);
     }
     some
+}
+
+fn would_be_saved(c: &Group) -> bool {
+    DECIDE.get().is_some_and(|(_, rules)| decide(c.game, c.kills, c.knife, c.clutch, &rules(c.game.key())).is_some())
 }
 
 pub fn start(save: SaveFn, active: ActiveFn, rules: RulesFn) {
@@ -246,6 +256,9 @@ fn cs2_token() -> &'static str {
 /// Write the Game State Integration file. Returns "ok", "missing" (CS2 not found) or an error text.
 /// CS2 reads it at its next start.
 pub fn install_cs2() -> String {
+    if crate::util::is_test_copy() {
+        return "missing".into(); // the file belongs to the real ClipTool
+    }
     let dirs = cs2_cfg_dirs();
     if dirs.is_empty() {
         return "missing".into();
@@ -508,6 +521,31 @@ mod tests {
             assert!(from_game(bad, "abc").is_none(), "{bad}");
         }
         assert!(from_game(r#"{"auth":{"token":""}}"#, "").is_none());
+    }
+
+    #[test]
+    fn a_restart_takes_only_what_becomes_a_clip() {
+        let _turn = crate::util::audio_test_turn(); // (recordings of other tests decide, too)
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let s = saved.clone();
+        let _ = DECIDE.set((Arc::new(move |name, _| s.lock().unwrap().push(name)), Arc::new(|_| vec!["4k".to_string()])));
+        let wait = Duration::from_secs(60);
+        assert!(!flush(false) && !flush(true));
+        for _ in 0..2 {
+            kill(Game::Valorant, None, false, wait);
+        }
+        // The recording starts again: two are no clip yet, and they still count.
+        assert!(!flush(false));
+        for _ in 0..2 {
+            kill(Game::Valorant, None, false, wait);
+        }
+        flush(false); // (or a recording of another test that starts again right now)
+        assert!(!flush(false));
+        assert_eq!(*saved.lock().unwrap(), ["4K"]);
+        // It ends: nothing stays behind.
+        kill(Game::Valorant, None, false, wait);
+        assert!(flush(true) && !flush(true));
+        assert_eq!(saved.lock().unwrap().len(), 1);
     }
 
     #[test]

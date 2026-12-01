@@ -667,7 +667,8 @@ fn session(hwnd: isize, ffmpeg: PathBuf, me: &NameFn, window: &WindowFn, active:
             let mut other = 0;
             while !over.load(Ordering::SeqCst) {
                 std::thread::park_timeout(Duration::from_secs(1));
-                let resized = !crate::display::minimized(hwnd) && crate::display::window_size(hwnd).is_some_and(|s| s != (w, h));
+                use crate::display::{in_front, minimized, resized, window_size};
+                let resized = !minimized(hwnd) && in_front(hwnd) && window_size(hwnd).is_some_and(|s| resized(s, (w, h)));
                 other = if resized { other + 1 } else { 0 };
                 if other >= 3 || !active() || window() != Some(hwnd) {
                     let _ = child.lock().unwrap().kill();

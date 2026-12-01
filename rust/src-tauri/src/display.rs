@@ -92,6 +92,26 @@ pub fn window_size(hwnd: isize) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
+/// Another size, not just a few pixels: VALORANT is 2 pixels lower as long as another program is in front.
+pub fn resized(a: (u32, u32), b: (u32, u32)) -> bool {
+    let differs = |a: u32, b: u32| a.abs_diff(b) * 250 > a.max(b);
+    differs(a.0, b.0) || differs(a.1, b.1)
+}
+
+/// The program of this window is in front.
+pub fn in_front(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    if let Some(game) = crate::util::test_env("CLIPTOOL_TEST_GAME") {
+        return game == hwnd.to_string(); // (the window of a test never takes the keyboard)
+    }
+    let (mut mine, mut front) = (0u32, 0u32);
+    unsafe {
+        GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut mine));
+        GetWindowThreadProcessId(windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow(), Some(&mut front));
+    }
+    mine != 0 && mine == front
+}
+
 /// Screen rectangle (left, top, right, bottom) of the monitor showing `hwnd`, or of the main monitor.
 pub fn monitor_rect(hwnd: Option<isize>) -> (i32, i32, i32, i32) {
     unsafe {

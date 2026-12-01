@@ -224,6 +224,10 @@ struct CaptureWatch {
     /// Since when the window is gone, and since when it has another size: (size, since).
     gone: Option<Instant>,
     other: Option<((u32, u32), Instant)>,
+    /// Since when it is in front with the size of the recording; false until it has been for a while. Till
+    /// then every pixel counts: the recording may have started while another program was in front.
+    same: Option<Instant>,
+    settled: bool,
     /// Since when there should be a first picture.
     blind: Option<Instant>,
 }
@@ -236,22 +240,24 @@ impl CaptureWatch {
     /// So long the first picture of a window takes at most.
     const BLIND: f64 = 20.0;
     /// So long a window has its new size.
-    const SIZE: f64 = 1.5;
+    const SIZE: f64 = 2.5;
     /// The PC was asleep.
     const SLEPT: f64 = 15.0;
 
     fn new(window: Option<isize>, size: Option<(u32, u32)>) -> Self {
-        CaptureWatch { window, size, newest: None, last: None, gone: None, other: None, blind: None }
+        CaptureWatch { window, size, newest: None, last: None, gone: None, other: None, same: None, settled: false, blind: None }
     }
 
     /// Why the recording has to start again, if it has to.
     fn look(&mut self, newest: Option<u64>, now: Instant, clock: SystemTime) -> Option<&'static str> {
         let unseen = |h| display::minimized(h) || !display::visible(h) || display::capture_blocked(h);
-        let state = self.window.map(|h| (display::window_alive(h), unseen(h), display::window_size(h)));
+        // (What its size is while another program is in front says nothing: it changes back.)
+        let size = |h| display::window_size(h).filter(|_| display::in_front(h));
+        let state = self.window.map(|h| (display::window_alive(h), unseen(h), size(h)));
         self.judge(newest, now, clock, state)
     }
 
-    /// `window`: (is there, cannot be seen, size).
+    /// `window`: (is there, cannot be seen, size if it is in front).
     fn judge(&mut self, newest: Option<u64>, now: Instant, clock: SystemTime, window: Option<(bool, bool, Option<(u32, u32)>)>) -> Option<&'static str> {
         let secs = |t: Instant| now.duration_since(t).as_secs_f64();
         if let Some((t, c)) = self.last.replace((now, clock)) {
@@ -268,7 +274,7 @@ impl CaptureWatch {
                     (None, None) => self.newest = Some((u64::MAX, now)),
                     _ => {}
                 }
-                self.newest.is_some_and(|(_, t)| secs(t) > Self::STALL).then_some("the screen brings no pictures")
+                self.newest.is_some_and(|(_, t)| secs(t) > Self::STALL).then_some(NO_PICTURES)
             }
             Some((false, _, _)) => (secs(*self.gone.get_or_insert(now)) > Self::GONE).then_some(GONE_WINDOW),
             Some((true, hidden, size)) => {
@@ -279,15 +285,24 @@ impl CaptureWatch {
                 } else if secs(*self.blind.get_or_insert(now)) > Self::BLIND {
                     return Some("the window brings no pictures");
                 }
-                let changed = size.filter(|s| !hidden && self.size.is_some_and(|o| o != *s));
+                let size = size.filter(|_| !hidden);
+                let settled = self.settled;
+                let changed = size.filter(|s| self.size.is_some_and(|o| if settled { display::resized(*s, o) } else { *s != o }));
                 match (changed, self.other) {
-                    (Some(s), Some((o, t))) if s == o => (secs(t) > Self::SIZE).then_some("the window has another size"),
+                    (Some(s), Some((o, t))) if s == o => {
+                        (secs(t) > Self::SIZE).then_some(if settled { OTHER_SIZE } else { NOT_YET_THAT_SIZE })
+                    }
                     (Some(s), _) => {
-                        self.other = Some((s, now));
+                        (self.other, self.same) = (Some((s, now)), None);
                         None
                     }
                     (None, _) => {
                         self.other = None;
+                        if size.is_none() {
+                            self.same = None;
+                        } else if secs(*self.same.get_or_insert(now)) > Self::SIZE {
+                            self.settled = true;
+                        }
                         None
                     }
                 }
@@ -300,6 +315,9 @@ impl CaptureWatch {
 const SPARE: usize = 15;
 
 const GONE_WINDOW: &str = "the window is gone";
+const NO_PICTURES: &str = "the screen brings no pictures";
+const OTHER_SIZE: &str = "the window has another size";
+const NOT_YET_THAT_SIZE: &str = "the window has another size than at the start";
 
 /// Part of the name of a session's raw file, with the number of the part behind it.
 const SESSION: &str = "_session";
@@ -972,8 +990,17 @@ impl Recorder {
         }
     }
 
+    /// The buffer is about to be emptied: what was about to become a clip is saved first.
+    fn save_pending(&self) {
+        if self.running() && crate::events::flush(false) {
+            std::thread::sleep(Duration::from_millis(300));
+            self.wait_saved(Duration::from_secs(20));
+        }
+    }
+
     /// Restart (new settings, other window, stream on/off). A running session goes on in a new part.
     pub fn restart(self: &Arc<Self>) {
+        self.save_pending();
         self.restart_if(None);
     }
 
@@ -1337,12 +1364,17 @@ impl Recorder {
             let (back, lost, broken) = if rest.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) { (false, false, None) } else { (back, lost, broken) };
             // A clip that is being saved keeps its chunks.
             if (back || lost || broken.is_some()) && self.saving.load(Ordering::SeqCst) == 0 {
-                if back || self.may_restart(broken.is_some() || pace.late) {
-                    // The game is ending: what was about to become a clip needs this buffer.
-                    if broken == Some(GONE_WINDOW) && crate::events::flush() {
-                        std::thread::sleep(Duration::from_millis(300));
-                        self.wait_saved(Duration::from_secs(20));
-                    }
+                // Without any picture there is nothing to lose, and the size of the start is put right once: these
+                // are only not done in a row. The others at most now and then.
+                let few = match broken {
+                    Some(GONE_WINDOW | NO_PICTURES | NOT_YET_THAT_SIZE) => false,
+                    Some(_) => true,
+                    None => pace.late,
+                };
+                // (Nothing ever came: not every few seconds.)
+                let apart = if broken == Some(NO_PICTURES) && newest.is_none() { 60 } else { 15 };
+                if back || self.may_restart(few, apart) {
+                    self.save_pending();
                     log::info!("{}, restarting recording", if back { "the window is there again" } else { broken.unwrap_or("nothing to record for a while") });
                     self.heal(gen);
                     return;
@@ -1365,10 +1397,12 @@ impl Recorder {
             if exited && restored() {
                 drop(inner); // it did not survive the window's change of size
                 log::info!("the window is there again, restarting recording");
+                self.save_pending();
                 self.heal(gen);
                 return;
             }
             if exited {
+                crate::events::flush(false); // (while it counts as running: what was about to become a clip)
                 Self::cleanup(&mut inner); // (and with it, all that ffmpeg said is in its log)
                 let err = Self::last_ffmpeg_error();
                 log::error!("ffmpeg exited: {err}");
@@ -1379,7 +1413,7 @@ impl Recorder {
                 self.give_up(Some(&err));
                 (self.on_status)("error", &err);
                 // (The graphics driver started again, the screen was gone.)
-                if screen && self.may_restart(true) {
+                if screen && self.may_restart(true, 15) {
                     self.revive(stops);
                 }
                 return;
@@ -1458,12 +1492,12 @@ impl Recorder {
     /// The recording restarts itself, but not all the time: a capture that does not work at most three times
     /// in five minutes; after pauses of the window (it is behind then, every clip would show the wrong
     /// moment) as often as they come, with some time in between.
-    fn may_restart(&self, broken: bool) -> bool {
+    fn may_restart(&self, few: bool, apart: u64) -> bool {
         let mut r = self.restarts.lock().unwrap();
         r.retain(|(t, _)| t.elapsed() < Duration::from_secs(300));
-        let ok = if broken { r.iter().filter(|(_, b)| *b).count() < 3 } else { r.last().is_none_or(|(t, _)| t.elapsed() >= Duration::from_secs(15)) };
+        let ok = if few { r.iter().filter(|(_, b)| *b).count() < 3 } else { r.last().is_none_or(|(t, _)| t.elapsed() >= Duration::from_secs(apart)) };
         if ok {
-            r.push((Instant::now(), broken));
+            r.push((Instant::now(), few));
         }
         ok
     }
@@ -2011,9 +2045,12 @@ impl Recorder {
     // -------------------------------------------------------------- stream
     /// Start (Some) or stop (None) the live stream. The recording restarts for it.
     pub fn set_stream(self: &Arc<Self>, target: Option<StreamTarget>) {
+        let ends = target.is_none();
         *self.stream.lock().unwrap() = target;
         *self.stream_error.lock().unwrap() = None;
-        if self.running() {
+        if self.running() && ends {
+            self.restart_if(None); // (a stream that is stopped ends at once)
+        } else if self.running() {
             self.restart();
         }
     }
@@ -2184,17 +2221,17 @@ mod marker_tests {
     #[test]
     fn restarts_itself_only_a_few_times() {
         let r = Recorder::new(Arc::new(Mutex::new(Config::default())), Arc::new(|_: &str, _: &str| {}));
-        assert_eq!((0..5).map(|_| r.may_restart(true)).collect::<Vec<_>>(), vec![true, true, true, false, false]);
-        assert!(!r.may_restart(false), "not right after another one");
+        assert_eq!((0..5).map(|_| r.may_restart(true, 15)).collect::<Vec<_>>(), vec![true, true, true, false, false]);
+        assert!(!r.may_restart(false, 15), "not right after another one");
         // (The clock of a PC that has just started does not go back that far.)
         let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(301)) else { return };
         *r.restarts.lock().unwrap() = vec![(long_ago, true); 9];
-        assert!(r.may_restart(true));
+        assert!(r.may_restart(true, 15));
         // After pauses: as often as they come.
         for ago in [200, 150, 100, 60, 20] {
             r.restarts.lock().unwrap().push((Instant::now() - Duration::from_secs(ago), false));
         }
-        assert!(r.may_restart(false) && !r.may_restart(false) && r.may_restart(true));
+        assert!(r.may_restart(false, 15) && !r.may_restart(false, 15) && r.may_restart(true, 15));
     }
 
     #[test]
@@ -2224,7 +2261,26 @@ mod marker_tests {
         assert_eq!(said(Some(1), full, &|s| (chunk(s), Some((true, s > 20.0, if s > 20.0 { Some((160, 28)) } else { full })))), None);
         // It is gone, or has another size for good.
         assert_eq!(said(Some(1), full, &|s| (chunk(s), Some((s < 10.0, false, full)))).map(|x| x.0), Some(18.5));
-        assert_eq!(said(Some(1), full, &|s| (chunk(s), Some((true, false, if s < 10.0 { full } else { Some((1280, 720)) })))).map(|x| x.0), Some(12.0));
+        assert_eq!(said(Some(1), full, &|s| (chunk(s), Some((true, false, if s < 10.0 { full } else { Some((1280, 720)) })))).map(|x| x.0), Some(13.0));
+        // Two pixels lower as long as another program is in front (VALORANT), from then on, or now and then.
+        for low in [1078, 1079, 1076] {
+            assert_eq!(said(Some(1), full, &|s| (chunk(s), Some((true, false, Some((1920, if s < 10.0 { 1080 } else { low })))))), None);
+            assert_eq!(said(Some(1), full, &|s| (chunk(s), Some((true, false, Some((1920, if s % 20.0 < 10.0 { 1080 } else { low })))))), None);
+            // But it starts again if the recording itself started while it was lower: once it is in front for a while.
+            let start = |s: f64| if s < 30.0 { None } else { full };
+            assert_eq!(said(Some(1), Some((1920, low)), &|s| (chunk(s), Some((true, false, start(s))))), Some((33.0, NOT_YET_THAT_SIZE)));
+        }
+        // In front for a moment only, hidden meanwhile, then for good with the size of the start: fine, from then on as above.
+        let moment = |s: f64| if (4.0..6.0).contains(&s) { Some((1920, 1078)) } else if (6.0..9.0).contains(&s) { None } else if s < 40.0 { full } else { Some((1920, 1078)) };
+        assert_eq!(said(Some(1), full, &|s| (chunk(s), Some((true, false, if s < 4.0 { None } else { moment(s) })))), None);
+        assert_eq!(said(Some(1), full, &|s| (chunk(s), Some((true, s < 20.0, Some((1920, 1078)))))), Some((23.0, NOT_YET_THAT_SIZE)));
+        // 1366 x 768 and 1360 x 768 are two sizes.
+        assert!(display::resized((1366, 768), (1360, 768)) && !display::resized((2560, 1440), (2560, 1438)) && !display::resized((1280, 720), (1280, 718)));
+        // Another size behind another program: only once it is in front with it.
+        let behind = |s: f64| if s < 10.0 { full } else if s < 30.0 { None } else { Some((1280, 720)) };
+        assert_eq!(said(Some(1), full, &|s| (chunk(s), Some((true, false, behind(s))))).map(|x| x.0), Some(33.0));
+        let back = |s: f64| if !(10.0..30.0).contains(&s) { full } else { None };
+        assert_eq!(said(Some(1), full, &|s| (chunk(s), Some((true, false, back(s))))), None);
         // Being dragged: not yet. (Every half second another size.)
         assert_eq!(said(Some(1), full, &|s| (chunk(s), Some((true, false, Some((800 + (s * 2.0) as u32, 600)))))), None);
         // For a moment only.

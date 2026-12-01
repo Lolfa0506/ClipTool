@@ -9,6 +9,13 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.16.1
+
+- **Kein Neustart der Aufnahme beim Raustabben** (`display::resized`, `in_front`): VALORANT ist 2 Pixel niedriger, solange ein anderes Programm vorn ist. 2.16 hielt das für eine neue Auflösung und fing die Aufnahme neu an, der Puffer war leer. Jetzt zählt nur eine echte Änderung (mehr als 0,4 %), und nur während das Spiel vorn ist. Begann die Aufnahme, während ein anderes Programm vorn war, wird ihre Größe einmal richtiggestellt.
+- Muss die Aufnahme doch neu anfangen, wird ein fälliger Auto-Clip vorher gespeichert (`save_pending`). Kills, die noch kein Clip sind, zählen weiter.
+- Ein totes Bild (Monitor umgeschaltet, Fenster weg) wird immer wieder neu gestartet, nicht nur dreimal in fünf Minuten.
+- Nach einem anderen Vollbildprogramm ist das Spiel sofort wieder dran (vorher nach 12 Sekunden).
+
 ## Neu in 2.16
 
 Weniger Arbeitsspeicher, weniger Platz auf der Platte, weniger Last neben dem Spiel, und eine Durchsicht der ganzen App auf Fehler.

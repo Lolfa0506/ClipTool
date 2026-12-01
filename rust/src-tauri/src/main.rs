@@ -661,10 +661,25 @@ fn stays(recorded: isize, new: isize) -> bool {
     display::window_alive(recorded) && display::visible(recorded) && !display::minimized(recorded) && area(recorded) >= area(new)
 }
 
+/// How many threads look after the end of a game (see game_watch): whether the recording ends with the next
+/// game is not settled yet.
+static ENDING: AtomicU32 = AtomicU32::new(0);
+
+/// Takes that back, whatever happens.
+struct Ended;
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        ENDING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Every 2 s: look for a game in the foreground. A new game starts the recording on its
 /// monitor; when the game process ends, a recording started this way stops again.
 /// If the user stops the recording while a game runs, it is not restarted for that game.
 fn game_watch(app: AppHandle) {
+    // The game that another one has taken over from while it still runs.
+    let mut before = None::<u32>;
     // Another program in front while the game still runs: (its process, how often in a row).
     let mut other = (0u32, 0u32);
     // Starts that failed for this game, and when the last one did.
@@ -687,9 +702,12 @@ fn game_watch(app: AppHandle) {
         match (&found, &known) {
             (Some(g), Some(k)) if g.pid != k.pid => {
                 other = if other.0 == g.pid { (g.pid, other.1 + 1) } else { (g.pid, 1) };
-                // (One that ended: first its end, the new game with the next look.)
-                if other.1 < 6 || !games::process_alive(k.pid) {
+                // (One that ended: first its end, the new game with the next look. Back to the one from before:
+                // at once.)
+                if (other.1 < 6 && before != Some(g.pid)) || !games::process_alive(k.pid) {
                     found = None;
+                } else {
+                    before = if before == Some(g.pid) { None } else { before.filter(|p| games::process_alive(*p)).or(Some(k.pid)) };
                 }
             }
             _ => other = (0, 0),
@@ -730,7 +748,7 @@ fn game_watch(app: AppHandle) {
                 // How it went since the last look.
                 if running {
                     (failed_at, known_error) = (None, false);
-                    by_hand |= !st.auto_started.load(Ordering::SeqCst);
+                    by_hand |= !st.auto_started.load(Ordering::SeqCst) && ENDING.load(Ordering::SeqCst) == 0;
                     if ok_since.get_or_insert_with(std::time::Instant::now).elapsed() > std::time::Duration::from_secs(60) {
                         failed = 0;
                     }
@@ -786,7 +804,7 @@ fn game_watch(app: AppHandle) {
                 }
                 log::info!("game closed: {}", prev.name);
                 // What was about to become a clip: before the recording ends.
-                events::flush();
+                events::flush(true);
                 if let Some((name, since)) = st.game_since.lock().unwrap().take() {
                     *st.last_session.lock().unwrap() = Some((name.clone(), since));
                     if cfg.session_recap {
@@ -801,9 +819,12 @@ fn game_watch(app: AppHandle) {
                 *st.recorder.window_override.lock().unwrap() = None;
                 *st.suppress_pid.lock().unwrap() = None;
                 let session = st.session_auto.swap(false, Ordering::SeqCst);
+                before = None;
+                ENDING.fetch_add(1, Ordering::SeqCst);
                 let auto = st.auto_started.swap(false, Ordering::SeqCst);
                 let h = app.clone();
                 std::thread::spawn(move || {
+                    let _ended = Ended;
                     let st = state(&h);
                     // A clip that is being saved needs the buffer, and the name of the game.
                     std::thread::sleep(std::time::Duration::from_millis(300));
@@ -901,7 +922,7 @@ fn update_flow(app: AppHandle) {
                 notify(&app, t("update_title"), &tf("updating", &[("v", &info.version)]));
                 let recording = st.recorder.running();
                 st.hotkeys.lock().unwrap().clear();
-                events::flush();
+                events::flush(true);
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 st.recorder.wait_saved(std::time::Duration::from_secs(20));
                 st.recorder.stop();
@@ -2823,6 +2844,9 @@ fn autostart_enabled() -> bool {
 }
 
 fn set_autostart(on: bool) -> std::io::Result<()> {
+    if util::is_test_copy() {
+        return Ok(()); // the entry is the one of the real ClipTool
+    }
     if util::is_packaged() {
         return Ok(()); // Store version: Windows' autostart settings (startup task in the package)
     }
@@ -3288,7 +3312,7 @@ fn quit(app: &AppHandle) {
         let keys = std::mem::take(&mut *st.hotkeys.lock().unwrap());
         drop(keys);
         // A clip that was about to be made, and one that is being saved.
-        events::flush();
+        events::flush(true);
         std::thread::sleep(std::time::Duration::from_millis(100));
         st.recorder.wait_saved(std::time::Duration::from_secs(20));
         chat::stop();
