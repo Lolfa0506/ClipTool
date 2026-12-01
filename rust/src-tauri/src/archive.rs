@@ -1,15 +1,20 @@
 //! Saving space: clips older than a few days are encoded again with AV1 (or HEVC on graphics
 //! cards without AV1), which keeps the picture and takes far less space. Sound tracks, their
 //! names and the file date stay. The new file replaces the old one only after it was checked
-//! (same length, same streams). Runs only while no game runs; a game stops it right away.
+//! (same length, same number of pictures, same streams, no error). Runs only while no game runs; a
+//! game stops it right away.
 
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use crate::util::hidden_command;
+use serde::{Deserialize, Serialize};
+
+use crate::util::background_command;
 
 /// Encoder for the archive: (ffmpeg encoder, its options for `quality` = the CQ of the settings).
 fn encoder_args(enc: &str, quality: u32) -> Vec<String> {
@@ -34,7 +39,7 @@ pub fn pick_encoder(ffmpeg: &Path) -> String {
         return e;
     }
     let works = |enc: &str| {
-        hidden_command(ffmpeg)
+        background_command(ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=0.5", "-c:v", enc, "-f", "null", "-"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -52,52 +57,140 @@ pub fn pick_encoder(ffmpeg: &Path) -> String {
     enc
 }
 
-/// Video codec, duration and number of audio streams of a file.
-fn info(ffmpeg: &Path, p: &Path) -> Option<(String, f64, usize)> {
-    let out = hidden_command(ffmpeg).arg("-hide_banner").args(crate::util::input(p)).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stderr);
-    let codec = text.lines().find_map(|l| l.split(": Video: ").nth(1)).map(|v| v.split([' ', ',']).next().unwrap_or("").to_string())?;
-    let dur = text.lines().find_map(|l| l.trim().strip_prefix("Duration: ")).and_then(|d| {
+/// What ffmpeg says about a file.
+#[derive(Clone, Debug, PartialEq)]
+struct Info {
+    codec: String,
+    secs: f64,
+    audio: usize,
+    width: f64,
+    height: f64,
+    fps: f64,
+}
+
+impl Info {
+    /// Bits per pixel of a file of `size` bytes.
+    fn density(&self, size: u64) -> f64 {
+        size as f64 * 8.0 / (self.secs * self.width * self.height * self.fps).max(1.0)
+    }
+}
+
+fn parse_info(text: &str) -> Option<Info> {
+    let video = text.lines().find_map(|l| l.split(": Video: ").nth(1))?;
+    let codec = video.split([' ', ',']).next().unwrap_or("").to_string();
+    let secs = text.lines().find_map(|l| l.trim().strip_prefix("Duration: ")).and_then(|d| {
         let t = d.split(',').next()?;
         let mut parts = t.split(':');
         let (h, m, s) = (parts.next()?.parse::<f64>().ok()?, parts.next()?.parse::<f64>().ok()?, parts.next()?.parse::<f64>().ok()?);
         Some(h * 3600.0 + m * 60.0 + s)
     })?;
-    Some((codec, dur, text.matches(": Audio: ").count()))
+    // "..., 1920x1080 [SAR 1:1 DAR 16:9], 60000 kb/s, 60 fps, ..."
+    let parts: Vec<&str> = video.split(", ").collect();
+    let size = parts.iter().find_map(|p| {
+        let (w, h) = p.split_whitespace().next()?.split_once('x')?;
+        Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?))
+    });
+    let fps = parts.iter().find_map(|p| p.trim().strip_suffix(" fps")?.parse::<f64>().ok());
+    let (width, height) = size.unwrap_or((1920.0, 1080.0));
+    Some(Info { codec, secs, audio: text.matches(": Audio: ").count(), width, height, fps: fps.unwrap_or(60.0) })
 }
 
-/// Clips that are due: videos older than `days` (by their date), not yet AV1/HEVC, not a
+fn info(ffmpeg: &Path, p: &Path) -> Option<Info> {
+    let out = crate::util::run(background_command(ffmpeg).arg("-hide_banner").args(crate::util::input(p))).ok()?;
+    parse_info(&String::from_utf8_lossy(&out.stderr))
+}
+
+/// Number of pictures in a file (read, not decoded).
+fn pictures(ffmpeg: &Path, p: &Path) -> Option<u64> {
+    let out = crate::util::run(background_command(ffmpeg).args(["-hide_banner", "-nostdin", "-loglevel", "error", "-stats"]).args(crate::util::input(p))
+        .args(["-map", "0:v:0", "-c", "copy", "-f", "null", "-"])).ok()?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    let last = text.rsplit("frame=").next().filter(|_| text.contains("frame="))?;
+    last.split_whitespace().next()?.parse().ok()
+}
+
+/// Worth it? AV1 is as small as it gets; HEVC only if it was recorded with much more than it needs (or
+/// cannot be made AV1 here).
+fn worth(i: &Info, size: u64, enc: &str) -> bool {
+    match i.codec.as_str() {
+        "av1" => false,
+        "hevc" => i.density(size) > if enc.starts_with("hevc") { 0.12 } else { 0.06 },
+        _ => true,
+    }
+}
+
+/// Clips that were looked at: (size, date) they had then. Not again while they stay like that.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Seen {
+    clips: HashMap<String, (u64, u64)>,
+}
+
+static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+
+fn seen_file() -> PathBuf {
+    crate::config::local_dir().join("archive.json")
+}
+
+fn stamp(p: &Path) -> Option<(u64, u64)> {
+    let m = p.metadata().ok()?;
+    let t = m.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
+    Some((m.len(), t))
+}
+
+fn with_seen<T>(f: impl FnOnce(&mut Seen) -> T) -> T {
+    let mut s = SEEN.lock().unwrap();
+    let seen = s.get_or_insert_with(|| match crate::util::load_json(&seen_file()) {
+        crate::util::Loaded::Good(v) => v,
+        _ => Seen::default(),
+    });
+    f(seen)
+}
+
+fn remember(p: &Path) {
+    let Some(st) = stamp(p) else { return };
+    with_seen(|s| {
+        s.clips.insert(p.to_string_lossy().into_owned(), st);
+        let _ = std::fs::create_dir_all(crate::config::local_dir());
+        let _ = crate::util::write_atomic(&seen_file(), serde_json::to_string(s).unwrap_or_default().as_bytes());
+    });
+}
+
+/// Clips that are due: videos older than `age` (by their date) that were not looked at yet, not a
 /// favorite unless `favorites`.
-pub fn due(root: &Path, days: u32, favorites: bool, is_favorite: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
-    if days == 0 {
-        return Vec::new();
-    }
-    let limit = SystemTime::now() - Duration::from_secs(days as u64 * 86_400);
-    let mut out = Vec::new();
-    let mut dirs = vec![root.to_path_buf()];
-    while let Some(d) = dirs.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            if p.is_dir() {
-                if d == root && !name.eq_ignore_ascii_case("Screenshots") {
-                    dirs.push(p);
-                }
-                continue;
-            }
-            let old = e.metadata().and_then(|m| m.modified()).map(|t| t < limit).unwrap_or(false);
-            let video = p.extension().map(|x| x.eq_ignore_ascii_case("mp4")).unwrap_or(false);
-            if video && old && (favorites || !is_favorite(&p)) {
-                out.push(p);
-            }
-        }
-    }
+pub fn due(root: &Path, age: Duration, favorites: bool, is_favorite: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let now = SystemTime::now();
+    let mut out: Vec<PathBuf> = crate::library::files(root).into_iter().map(|f| f.0)
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")))
+        .filter(|p| {
+            let old = p.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|a| a > age);
+            let st = stamp(p);
+            old && (favorites || !is_favorite(p)) && with_seen(|s| s.clips.get(&*p.to_string_lossy()).copied() != st)
+        })
+        .collect();
+    // (Entries of clips that are gone.)
+    with_seen(|s| s.clips.retain(|p, _| Path::new(p).parent() != Some(root) || Path::new(p).exists()));
     out.sort();
     out
+}
+
+/// What a run that was cut off left behind: an original that was moved aside comes back.
+pub fn clean(root: &Path) {
+    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(inner) = name.strip_prefix('.') else { continue };
+        if let Some(clip) = inner.strip_suffix(".archive-old") {
+            let back = root.join(clip);
+            if back.exists() {
+                let _ = std::fs::remove_file(e.path());
+            } else {
+                log::warn!("archive: {clip} is back");
+                let _ = std::fs::rename(e.path(), back);
+            }
+        } else if inner.ends_with(".archive.mp4") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// Result of one clip.
@@ -111,50 +204,40 @@ pub enum Done {
 
 /// Encode `src` again and replace it. `stop`: a game started; the half-done file is removed.
 pub fn convert(ffmpeg: &Path, enc: &str, quality: u32, src: &Path, stop: &AtomicBool) -> Result<Done, String> {
-    let (codec, dur, audio) = info(ffmpeg, src).ok_or("not a video")?;
-    if matches!(codec.as_str(), "av1" | "hevc") {
-        return Ok(Done::Skipped);
-    }
+    let before = info(ffmpeg, src).ok_or("not a video")?;
     let meta = std::fs::metadata(src).map_err(|e| e.to_string())?;
     let (size, mtime) = (meta.len(), meta.modified().ok());
+    if !worth(&before, size, enc) {
+        return Ok(Done::Skipped);
+    }
     let name = src.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let tmp = src.with_file_name(format!(".{name}.archive.mp4"));
-    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y"].map(String::from).to_vec();
-    args.extend(crate::util::input(src));
-    // All streams with their names (game, microphone, voice chat); sound is copied as it is.
-    args.extend(["-map", "0", "-map_metadata", "0", "-c:a", "copy", "-c:s", "copy"].map(String::from));
-    args.extend(encoder_args(enc, quality));
-    args.extend(["-movflags", "+faststart"].map(String::from));
-    args.push(tmp.to_string_lossy().into_owned());
-    let mut child = hidden_command(ffmpeg).args(&args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-    crate::util::kill_with_app(&child);
-    lower_priority(&child);
-    loop {
-        if stop.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(&tmp);
-            return Err("stopped".into());
+    // On the graphics card from beginning to end where that works (a 240 FPS clip keeps the processor
+    // busy otherwise), else the usual way.
+    let mut made = Err(String::new());
+    for card in [true, false] {
+        if card && !enc.ends_with("_nvenc") {
+            continue;
         }
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
-            Err(e) => return Err(e.to_string()),
+        made = encode(ffmpeg, enc, quality, src, &tmp, card, stop);
+        match &made {
+            Ok(()) => break,
+            Err(e) if e == "stopped" => break,
+            Err(e) => log::info!("archive {name} ({}): {e}", if card { "on the graphics card" } else { "usual way" }),
         }
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
+    // Checked before anything is replaced: as long as the original, as many pictures, the same sound tracks.
+    let made = made.and_then(|_| {
+        let after = info(ffmpeg, &tmp).ok_or("check failed")?;
+        let (a, b) = (pictures(ffmpeg, src), pictures(ffmpeg, &tmp));
+        let same = (after.secs - before.secs).abs() < 0.5 && after.audio == before.audio && a.is_some() && a == b;
+        if same { Ok(()) } else { Err(format!("check failed: {} s and {a:?} pictures, {} s and {b:?}", before.secs, after.secs)) }
+    });
+    if let Err(e) = made {
         let _ = std::fs::remove_file(&tmp);
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("ffmpeg").to_string());
+        return Err(e);
     }
-    // Checked before anything is replaced: as long as the original, the same sound tracks.
-    let ok = info(ffmpeg, &tmp).map(|(_, d, a)| (d - dur).abs() < 0.5 && a == audio).unwrap_or(false);
     let new_size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(u64::MAX);
-    if !ok {
-        let _ = std::fs::remove_file(&tmp);
-        return Err("check failed".into());
-    }
     if new_size >= size * 95 / 100 {
         let _ = std::fs::remove_file(&tmp);
         return Ok(Done::Skipped);
@@ -162,6 +245,12 @@ pub fn convert(ffmpeg: &Path, enc: &str, quality: u32, src: &Path, stop: &Atomic
     // Keep the date: the clip list sorts and names by it.
     if let (Some(t), Ok(f)) = (mtime, std::fs::File::options().write(true).open(&tmp)) {
         let _ = f.set_modified(t);
+        // On the disk for good before the original goes (a power cut a moment later).
+        if let Err(e) = f.sync_all() {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
     }
     // The original is moved aside first, so it can come back if the swap fails (file in use).
     let old = src.with_file_name(format!(".{name}.archive-old"));
@@ -179,13 +268,55 @@ pub fn convert(ffmpeg: &Path, enc: &str, quality: u32, src: &Path, stop: &Atomic
     Ok(Done::Saved(size - new_size))
 }
 
-/// Below normal priority: the game and the recording come first.
-fn lower_priority(child: &std::process::Child) {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::Threading::{SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS};
-    unsafe {
-        let _ = SetPriorityClass(HANDLE(child.as_raw_handle()), BELOW_NORMAL_PRIORITY_CLASS);
+/// Encode `src` to `tmp`. `card`: decode on the graphics card as well.
+fn encode(ffmpeg: &Path, enc: &str, quality: u32, src: &Path, tmp: &Path, card: bool, stop: &AtomicBool) -> Result<(), String> {
+    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y"].map(String::from).to_vec();
+    if card {
+        args.extend(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"].map(String::from));
+    }
+    args.extend(crate::util::input(src));
+    // All streams with their names (game, microphone, voice chat); sound is copied as it is. Every picture
+    // once, and not one that cannot be read (ffmpeg would let two thirds of them go).
+    args.extend(["-map", "0", "-map_metadata", "0", "-c:a", "copy", "-c:s", "copy", "-fps_mode", "passthrough", "-max_error_rate", "0"].map(String::from));
+    args.extend(encoder_args(enc, quality));
+    args.extend(["-movflags", "+faststart"].map(String::from));
+    args.push(tmp.to_string_lossy().into_owned());
+    let mut child = background_command(ffmpeg).args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    crate::util::kill_with_app(&child);
+    // (Read all the time: ffmpeg would wait for that.)
+    let err = child.stderr.take();
+    let said = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        if let Some(e) = err {
+            let mut e = e.take(64 * 1024);
+            let _ = e.read_to_end(&mut v);
+            let _ = std::io::copy(&mut e.into_inner(), &mut std::io::sink());
+        }
+        String::from_utf8_lossy(&v).into_owned()
+    });
+    let status = loop {
+        if stop.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("stopped".into());
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        }
+    };
+    let said = said.join().unwrap_or_default();
+    let last = said.lines().rev().find(|l| !l.trim().is_empty());
+    // Any error counts, also one ffmpeg went on after.
+    match last {
+        Some(l) => Err(l.to_string()),
+        None if !status.success() => Err("ffmpeg".into()),
+        None => Ok(()),
     }
 }
 
@@ -211,11 +342,13 @@ pub fn run(ffmpeg: &Path, quality: u32, list: Vec<PathBuf>, stop: &AtomicBool, p
         progress(i, list.len(), saved);
         match convert(ffmpeg, &enc, quality, p, stop) {
             Ok(Done::Saved(b)) => {
+                remember(p);
                 n += 1;
                 saved += b;
             }
-            Ok(Done::Skipped) => {}
+            Ok(Done::Skipped) => remember(p),
             Err(e) if e == "stopped" => break,
+            Err(e) if e.starts_with("in use") => log::info!("archive {}: {e}", p.display()), // later
             Err(e) => {
                 log::warn!("archive {}: {e}", p.display());
                 FAILED.lock().unwrap().push(p.clone());
@@ -230,6 +363,57 @@ pub fn run(ffmpeg: &Path, quality: u32, list: Vec<PathBuf>, stop: &AtomicBool, p
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::hidden_command;
+
+    #[test]
+    fn what_is_worth_it() {
+        let text = "Input #0, mov,mp4,m4a, from 'x.mp4':\n  Duration: 00:00:45.02, start: 0.000000, bitrate: 120000 kb/s\n  Stream #0:0[0x1](und): Video: hevc (Main) (hvc1 / 0x31637668), yuv420p(tv, bt709), 1920x1080 [SAR 1:1 DAR 16:9], 119000 kb/s, 239.97 fps, 240 tbr (default)\n  Stream #0:1: Audio: aac\n  Stream #0:2: Audio: aac\n";
+        let i = parse_info(text).unwrap();
+        assert_eq!((i.codec.as_str(), i.secs, i.audio, i.width, i.height, i.fps), ("hevc", 45.02, 2, 1920.0, 1080.0, 239.97));
+        let mb = |n: u64| n * 1_000_000;
+        // 120 Mbit/s at 1080p240: yes; a small HEVC file: no; AV1 never; H.264 always.
+        assert!(worth(&i, mb(675), "av1_nvenc") && worth(&i, mb(675), "hevc_nvenc"));
+        assert!(!worth(&i, mb(100), "av1_nvenc") && !worth(&i, mb(300), "hevc_nvenc"));
+        assert!(!worth(&Info { codec: "av1".into(), ..i.clone() }, mb(675), "av1_nvenc"));
+        assert!(worth(&Info { codec: "h264".into(), ..i }, mb(20), "av1_nvenc"));
+        assert!(parse_info("nothing").is_none());
+    }
+
+    #[test]
+    fn an_interrupted_run_is_put_right() {
+        let dir = std::env::temp_dir().join(format!("cliptool-archive-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (n, d) in [(".a.mp4.archive-old", "a-old"), (".b.mp4.archive-old", "b-old"), ("b.mp4", "b-new"), (".b.mp4.archive.mp4", "half"), ("c.mp4", "c"), (".c.txt", "c")] {
+            std::fs::write(dir.join(n), d).unwrap();
+        }
+        clean(&dir);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, [".c.txt", "a.mp4", "b.mp4", "c.mp4"]);
+        assert_eq!((std::fs::read(dir.join("a.mp4")).unwrap(), std::fs::read(dir.join("b.mp4")).unwrap()), (b"a-old".to_vec(), b"b-new".to_vec()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A clip with a hole in the middle is not replaced by what could be read of it.
+    #[test]
+    fn a_damaged_clip_stays() {
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        let dir = std::env::temp_dir().join(format!("cliptool-archive-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("Game_2026-11-01_20-00-00.mp4");
+        assert!(hidden_command(&ff)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=6", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "8M", "-g", "30"])
+            .arg(&clip).status().unwrap().success());
+        let mut data = std::fs::read(&clip).unwrap();
+        let (a, b) = (data.len() * 2 / 5, data.len() * 3 / 5);
+        data[a..b].iter_mut().enumerate().for_each(|(i, x)| *x = (i * 37 % 251) as u8);
+        std::fs::write(&clip, &data).unwrap();
+        let r = convert(&ff, "libsvtav1", 23, &clip, &AtomicBool::new(false));
+        assert!(r.is_err(), "{r:?}");
+        assert!(std::fs::read(&clip).unwrap() == data, "untouched");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no leftovers");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A real conversion: smaller, same length and sound tracks with their names, same date,
     /// skipped the second time. Skipped without ffmpeg.
@@ -254,11 +438,15 @@ mod tests {
         std::fs::File::options().write(true).open(&clip).unwrap().set_modified(old).unwrap();
         std::fs::write(dir.join("Screenshots").join("shot.png"), b"x").unwrap();
         // Due after 30 days, not after 60; favorites only when asked.
-        assert_eq!(due(&dir, 30, false, &|_| false), vec![clip.clone()]);
-        assert!(due(&dir, 60, false, &|_| false).is_empty());
-        assert!(due(&dir, 30, false, &|_| true).is_empty());
-        assert_eq!(due(&dir, 30, true, &|_| true).len(), 1);
-        assert!(due(&dir, 0, true, &|_| false).is_empty());
+        let days = |n: u64| Duration::from_secs(n * 86_400);
+        assert_eq!(due(&dir, days(30), false, &|_| false), vec![clip.clone()]);
+        assert!(due(&dir, days(60), false, &|_| false).is_empty());
+        assert!(due(&dir, days(30), false, &|_| true).is_empty());
+        assert_eq!(due(&dir, days(30), true, &|_| true).len(), 1);
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        std::fs::copy(&clip, dir.join("other").join("not ours.mp4")).unwrap();
+        assert_eq!(due(&dir, days(0), true, &|_| false).len(), 1, "only what the app shows");
+        std::fs::remove_dir_all(dir.join("other")).unwrap();
 
         let before = std::fs::metadata(&clip).unwrap().len();
         let names = |p: &Path| {
@@ -270,8 +458,9 @@ mod tests {
         let stop = AtomicBool::new(false);
         let r = convert(&ff, &enc, 20, &clip, &stop).unwrap();
         let after = std::fs::metadata(&clip).unwrap();
-        let (codec, dur, audio) = info(&ff, &clip).unwrap();
+        let Info { codec, secs: dur, audio, .. } = info(&ff, &clip).unwrap();
         println!("{enc}: {before} -> {} bytes ({codec})", after.len());
+        assert_eq!(pictures(&ff, &clip), Some(240));
         assert!(matches!(r, Done::Saved(b) if b == before - after.len()));
         assert!(after.len() < before / 2, "much smaller");
         assert!(codec == "av1" || codec == "hevc", "{codec}");

@@ -38,6 +38,11 @@ pub const PUBLIC: &str = "https://d33mg1rdb0.apps.bot-hosting.cloud";
 const MAX_ACTIVE: usize = 32;
 /// The relay pings the control connection every 20 s: this long without anything means it is gone.
 const CONTROL_SILENCE: Duration = Duration::from_secs(70);
+/// A connection that held this long counts as a working one. Two PCs with the same connection code
+/// push each other out: without this they would do it once a second, for ever.
+const STEADY: Duration = Duration::from_secs(60);
+/// Longest wait before the next try (seconds).
+const MAX_WAIT: u64 = 30;
 /// Largest message taken from the relay (a request: path and range), and requests taken in a second.
 const MAX_MESSAGE: usize = 64 * 1024;
 const MAX_RATE: usize = 60;
@@ -107,15 +112,18 @@ impl Relay {
 
     /// This PC as a guest of the server at `base`, with the key in `file` (made if there is none).
     pub fn guest(base: &str, file: &Path) -> Result<Relay, String> {
-        let saved = std::fs::read_to_string(file).unwrap_or_default();
-        let mut key = saved.trim().to_string();
-        if !valid_guest_key(&key) {
-            key = new_guest_key()?;
-            if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let saved = crate::phone::read_key(file, |s| valid_guest_key(s).then(|| s.to_string()))?;
+        let key = match saved {
+            Some(key) => key,
+            None => {
+                let key = new_guest_key()?;
+                if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                }
+                crate::util::write_atomic(file, key.as_bytes()).map_err(|e| format!("{}: {e}", file.display()))?;
+                key
             }
-            std::fs::write(file, &key).map_err(|e| format!("{}: {e}", file.display()))?;
-        }
+        };
         Ok(Relay { base: base.to_string(), key, guest: true })
     }
 
@@ -174,16 +182,39 @@ const OFF: Status = Status { state: "off", error: None };
 struct Tunnel {
     relay: Relay,
     token: String,
-    stop: Arc<AtomicBool>,
-    /// The control connection's socket, to end a blocking read at once.
-    control: Arc<Mutex<Option<TcpStream>>>,
+    run: Arc<Run>,
 }
 
-impl Tunnel {
-    fn end(self) {
+/// What ends a running tunnel.
+#[derive(Default)]
+struct Run {
+    stop: AtomicBool,
+    /// The control connection's socket, to end a blocking read at once.
+    control: Mutex<Option<TcpStream>>,
+    stopped: Condvar,
+}
+
+impl Run {
+    fn end(&self) {
+        let mut control = lock(&self.control);
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(s) = lock(&self.control).take() {
+        self.stopped.notify_all();
+        if let Some(s) = control.take() {
             let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn ended(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Waits before the next try, but ends at once when the tunnel does.
+    fn pause(&self, time: Duration) {
+        let end = Instant::now() + time;
+        let mut control = lock(&self.control);
+        while !self.ended() {
+            let Some(left) = end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else { return };
+            control = self.stopped.wait_timeout(control, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 }
@@ -213,23 +244,22 @@ pub fn start(relay: Relay, token: &str, local: LocalFn) {
     }
     let token_hash: String = Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     if let Some(old) = guard.take() {
-        old.end();
+        old.run.end();
     }
     let gen = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     *lock(&STATUS) = (gen, Status { state: "connecting", error: None });
-    let stop = Arc::new(AtomicBool::new(false));
-    let control = Arc::new(Mutex::new(None));
-    let (s, c, r) = (stop.clone(), control.clone(), relay.clone());
-    let spawned = std::thread::Builder::new().name("relay-tunnel".into()).spawn(move || run(gen, r, token_hash, local, s, c));
+    let ctl = Arc::new(Run::default());
+    let (c, r) = (ctl.clone(), relay.clone());
+    let spawned = std::thread::Builder::new().name("relay-tunnel".into()).spawn(move || run(gen, r, token_hash, local, c));
     if let Err(e) = spawned {
         set_status(gen, "error", Some(e.to_string()));
     }
-    *guard = Some(Tunnel { relay, token: token.to_string(), stop, control });
+    *guard = Some(Tunnel { relay, token: token.to_string(), run: ctl });
 }
 
 pub fn stop() {
     if let Some(t) = lock(&TUNNEL).take() {
-        t.end();
+        t.run.end();
         log::info!("relay: stopped");
     }
     let gen = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
@@ -248,20 +278,23 @@ pub fn online_base() -> Option<String> {
     (status().state == "online").then(|| t.relay.link_base())
 }
 
-fn run(gen: u64, relay: Relay, token_hash: String, local: LocalFn, stop: Arc<AtomicBool>, control: Arc<Mutex<Option<TcpStream>>>) {
+fn run(gen: u64, relay: Relay, token_hash: String, local: LocalFn, ctl: Arc<Run>) {
     let active = Arc::new(AtomicUsize::new(0));
     let mut wait = 1u64;
     let mut last_error = String::new();
-    while !stop.load(Ordering::SeqCst) {
+    let mut short = 0u32; // connections in a row that did not hold
+    while !ctl.ended() {
         match connect(&relay, relay.control_path(), CONTROL_SILENCE, &token_hash) {
             Ok((mut ws, raw)) => {
-                *lock(&control) = Some(raw);
-                if stop.load(Ordering::SeqCst) {
+                *lock(&ctl.control) = Some(raw);
+                if ctl.ended() {
                     break; // stopped while connecting: `end` found no socket to close
                 }
-                log::info!("relay: connected to {}", relay.base);
+                if short < 2 {
+                    log::info!("relay: connected to {}", relay.base);
+                }
                 set_status(gen, "online", None);
-                (wait, last_error) = (1, String::new());
+                let since = Instant::now();
                 let (mut second, mut taken) = (Instant::now(), 0);
                 let why = loop {
                     match ws.read() {
@@ -282,13 +315,22 @@ fn run(gen: u64, relay: Relay, token_hash: String, local: LocalFn, stop: Arc<Ato
                         Err(e) => break e.to_string(),
                     }
                 };
-                if let Some(s) = lock(&control).take() {
+                if let Some(s) = lock(&ctl.control).take() {
                     let _ = s.shutdown(Shutdown::Both);
                 }
-                if stop.load(Ordering::SeqCst) {
+                if ctl.ended() {
                     break;
                 }
-                log::info!("relay: connection lost ({why})");
+                if since.elapsed() >= STEADY {
+                    (wait, short, last_error) = (1, 0, String::new());
+                } else {
+                    short += 1;
+                }
+                match short {
+                    0 | 1 => log::info!("relay: connection lost ({why})"),
+                    2 => log::warn!("relay: connection lost again ({why}), trying less often. Does another PC use the same connection code?"),
+                    _ => {} // (said already)
+                }
                 set_status(gen, "connecting", None);
             }
             Err(e) => {
@@ -299,14 +341,8 @@ fn run(gen: u64, relay: Relay, token_hash: String, local: LocalFn, stop: Arc<Ato
                 set_status(gen, "error", Some(e));
             }
         }
-        // Wait before the next try, but stop at once when asked to.
-        for _ in 0..wait * 10 {
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        wait = (wait * 2).min(30);
+        ctl.pause(Duration::from_secs(wait));
+        wait = (wait * 2).min(MAX_WAIT);
     }
 }
 
@@ -584,6 +620,13 @@ mod tests {
         // A broken file gets a new key.
         std::fs::write(&b, "oops").unwrap();
         assert!(valid_guest_key(&Relay::guest("https://example.com", &b).unwrap().key));
+        // One that is open in another program is not broken: the PC keeps its address. (4: others may
+        // not read it, but could replace it.)
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new().read(true).share_mode(4).open(&a).unwrap();
+        assert!(Relay::guest("https://example.com", &a).is_err());
+        drop(held);
+        assert_eq!(Relay::guest("https://example.com", &a).unwrap(), one);
         std::fs::remove_dir_all(&dir).unwrap();
         // What the app uses.
         assert!(PUBLIC.starts_with("https://") && !PUBLIC.ends_with('/'));
@@ -799,6 +842,37 @@ mod tests {
         let t = Instant::now();
         assert!(ws.read().is_err());
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    }
+
+    /// Two PCs with one connection code: the server ends each connection as soon as it is there. The
+    /// first tries come quickly, then less and less often. Stopping does not wait for the next one.
+    #[test]
+    fn pushed_out_again_and_again() {
+        let relay = TcpListener::bind("127.0.0.77:0").unwrap();
+        let addr = relay.local_addr().unwrap();
+        let came: Arc<Mutex<Vec<Instant>>> = Arc::default();
+        let c = came.clone();
+        std::thread::spawn(move || {
+            while let Ok((s, _)) = relay.accept() {
+                lock(&c).push(Instant::now());
+                if let Ok(mut ws) = tungstenite::accept(s) {
+                    let _ = ws.close(None);
+                    let _ = ws.read();
+                }
+            }
+        });
+        let r = Relay { base: format!("http://{addr}"), key: "x".repeat(40), guest: false };
+        let ctl = Arc::new(Run::default());
+        let c = ctl.clone();
+        // (No tunnel's generation: the status of the others stays as it is.)
+        let t = std::thread::spawn(move || run(u64::MAX, r, String::new(), Arc::new(|| None), c));
+        std::thread::sleep(Duration::from_millis(5500));
+        let n = lock(&came).len();
+        assert!((2..=3).contains(&n), "tries after 0, 1 and 3 s, not every second: {n}");
+        let asked = Instant::now();
+        ctl.end();
+        t.join().unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(1), "{:?}", asked.elapsed());
     }
 
     #[test]

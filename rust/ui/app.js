@@ -1,6 +1,5 @@
 // ClipTool UI. Talks to the Rust side through Tauri commands and events.
 const T = window.__TAURI__;
-const invoke = T.core.invoke;
 // (Also used in CSS url('…'): an apostrophe in a file name must not end it.)
 const fileUrl = (p) => T.core.convertFileSrc(p).replace(/'/g, "%27");
 const $ = (s) => document.querySelector(s);
@@ -8,6 +7,43 @@ const $$ = (s) => [...document.querySelectorAll(s)];
 
 const state = { info: null, cfg: null, clips: [], view: "clips", current: null, selected: null, saving: false, lang: "de",
   checked: new Set(), favOnly: false, sort: "new" };
+
+// ------------------------------------------------- what the page is needed for
+// While the window is closed the page may be thrown away, which gives its memory back (it is made again when the window
+// opens). Here it says when that must not happen: something runs whose result it shows, or only it knows something.
+/** Commands whose result the page still needs. */
+const LONG = new Set(["make_montage", "upload_prepare", "export_clip", "share_discord", "render_edit", "trim_clip", "share_link",
+  "make_recap", "make_bestof", "archive_now", "cleanup_now", "delete_clips", "rename_clip", "clip_action", "check_update",
+  "preview_monitor", "store_music", "store_watermark", "store_sticker", "store_sound", "find_highlights", "download_subtitle_model",
+  "auto_subtitles", "apply_settings", "save_montage_options", "set_favorite", "set_tags", "phone_share"]);
+const busy = { jobs: 0, told: false, timer: 0 };
+const unsavedFx = () => fx.list.length > 0 || !!fx.audio;
+const unsavedSettings = () => !$("#apply").disabled;
+const pageBusy = () => busy.jobs > 0 || unsavedFx() || unsavedSettings() || crop.on || waiting.length > 0 || (!!closeModal && !closeModal.passive);
+const tellBusy = oneAtATime(async () => {
+  const is = pageBusy();
+  if (is === busy.told) return;
+  busy.told = is;
+  if (!is && document.hidden) savePage();
+  await T.core.invoke("page_busy", { busy: is }).catch(() => {});
+});
+/** Something that counts has changed. (The end is not told at once: often the next step follows right away.) */
+function noteBusy() {
+  clearTimeout(busy.timer);
+  if (pageBusy()) { if (!busy.told) tellBusy(); }
+  else if (busy.told) busy.timer = setTimeout(tellBusy, 300);
+}
+/** The page is needed until `work` is done. */
+async function holdPage(work) {
+  busy.jobs++;
+  noteBusy();
+  try { return await work(); }
+  finally { busy.jobs--; noteBusy(); }
+}
+async function invoke(cmd, args, options) {
+  const call = () => T.core.invoke(cmd, args, options);
+  return LONG.has(cmd) ? holdPage(call) : call();
+}
 
 // ---------------------------------------------------------------- language
 // Texts of the interface. The Rust side (tray, notifications, errors) has its own table in i18n.rs.
@@ -348,14 +384,24 @@ const fmtKey = (p) => NUMPAD_NAMES[p] || (/^num\d$/.test(p) ? `Num ${p.slice(3)}
 const fmtHotkey = (hk) => hk.split("+").map(fmtKey).join("\u00a0+\u00a0");
 const fmtSize = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${Math.round(b / 1e6)} MB` : `${Math.round(b / 1e3)} KB`);
 const locale = () => (state.lang === "en" ? "en-GB" : "de-DE");
+/** Formatters take long to make: one of each kind and language is enough. */
+const FORMATS = {
+  time: (l) => new Intl.DateTimeFormat(l, { hour: "2-digit", minute: "2-digit" }),
+  day: (l) => new Intl.DateTimeFormat(l, { day: "numeric", month: "short", year: "numeric" }),
+  month: (l) => new Intl.DateTimeFormat(l, { month: "long", year: "numeric" }),
+  number: (l) => new Intl.NumberFormat(l),
+  names: () => new Intl.Collator(),
+};
+const formats = {};
+const format = (kind) => (formats[kind + locale()] ??= FORMATS[kind](locale()));
 function niceDate(unix) {
   const d = new Date(unix * 1000), now = new Date();
-  const hm = d.toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" });
+  const hm = format("time").format(d);
   const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const diff = (day(now) - day(d)) / 86400000;
   if (diff === 0) return t("today", { t: hm });
   if (diff === 1) return t("yesterday", { t: hm });
-  return `${d.toLocaleDateString(locale(), { day: "numeric", month: "short", year: "numeric" })}, ${hm}`;
+  return `${format("day").format(d)}, ${hm}`;
 }
 /** Write only what differs: every write makes the browser lay out and paint that part again. */
 const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
@@ -384,82 +430,148 @@ function autoBitrate(fps, w, h) {
   return Math.min(200, Math.max(10, Math.round(mbit / 5) * 5));
 }
 
-let toastTimer;
-/** Short message at the bottom. `sticky`: something is under way, it stays until the next one. */
-function toast(text, sticky = false, error = false) {
-  const el = $("#toast");
-  setText(el, text);
-  el.classList.toggle("working", sticky);
-  el.classList.toggle("error", error);
-  el.classList.remove("hidden");
+let toastTimer = 0;
+const underWay = []; // texts of what is under way (see `working`), the newest last
+/** Short message at the bottom, `action`: [label, function] of a button in it. */
+function toast(text, { error = false, action = null } = {}) {
+  showToast(text, error ? "error" : "", action);
   clearTimeout(toastTimer);
-  if (!sticky) toastTimer = setTimeout(() => el.classList.add("hidden"), error ? 5000 : 2600);
+  toastTimer = setTimeout(() => { toastTimer = 0; showWorking(); }, action ? 8000 : error ? 5000 : 2600);
+}
+/** Something is under way: `text` is there until `end()`, also again after a short message in between. */
+function working(text) {
+  const job = { text };
+  underWay.push(job);
+  clearTimeout(toastTimer);
+  toastTimer = 0;
+  showWorking();
+  return {
+    set(s) { job.text = s; showWorking(); },
+    end() { if (underWay.includes(job)) underWay.splice(underWay.indexOf(job), 1); showWorking(); },
+  };
+}
+function showWorking() {
+  if (toastTimer) return; // a short message has its time first
+  const job = underWay.at(-1);
+  if (job) showToast(job.text, "working"); else $("#toast").classList.add("hidden");
+}
+function showToast(text, kind, action = null) {
+  const el = $("#toast");
+  if (action || el.firstElementChild) el.replaceChildren(text); else setText(el, text);
+  if (action) {
+    const b = document.createElement("button");
+    b.textContent = action[0];
+    b.onclick = () => {
+      if (closeModal) return; // the dialog first
+      clearTimeout(toastTimer);
+      toastTimer = 0;
+      showWorking();
+      action[1]();
+    };
+    el.append(b);
+  }
+  el.classList.toggle("working", kind === "working");
+  el.classList.toggle("error", kind === "error");
+  el.classList.remove("hidden");
 }
 
+/** Closes the open dialog (null: none is open). `closeModal.passive`: the page may be thrown away while it is open. */
 let closeModal = null;
-function modal({ title, body = "", input = null, ok = t("ok"), cancel = t("cancel") }) {
-  if (closeModal) closeModal(null); // only one at a time
+const waiting = []; // dialogs that wait for the open one to end: the user may be typing in it
+/** A dialog. `calm`: it opens by itself, for so many ms keys do nothing (they were meant for something else). */
+function modal(options) {
   return new Promise((resolve) => {
-    $("#modal-title").textContent = title;
-    const b = $("#modal-body");
-    b.innerHTML = "";
-    if (typeof body === "string") b.textContent = body; else b.append(body);
-    let field = null;
-    if (input !== null) {
-      field = document.createElement("input");
-      field.value = input;
-      b.append(field);
-    }
-    const okBtn = $("#modal-ok"), cancelBtn = $("#modal-cancel");
-    okBtn.textContent = ok || "";
-    okBtn.classList.toggle("hidden", ok === null); // dialogs that act on a click inside (sticker picker)
-    cancelBtn.textContent = cancel || "";
-    cancelBtn.classList.toggle("hidden", cancel === null);
-    $("#modal").classList.remove("hidden");
-    (field || (ok === null ? cancelBtn : okBtn)).focus();
-    if (field) field.select();
-    const done = (v) => {
-      $("#modal").classList.add("hidden");
-      okBtn.onclick = cancelBtn.onclick = null;
-      closeModal = null;
-      document.removeEventListener("keydown", key, true);
-      resolve(v);
-    };
-    const key = (e) => {
-      if (e.key === "Escape") { e.stopPropagation(); done(null); }
-      // In a text box Enter makes a new line; Ctrl+Enter confirms.
-      if (e.key === "Enter" && (e.target.tagName !== "TEXTAREA" || e.ctrlKey)) { e.stopPropagation(); e.preventDefault(); done(field ? field.value : true); }
-    };
-    document.addEventListener("keydown", key, true);
-    closeModal = done;
-    okBtn.onclick = () => done(field ? field.value : true);
-    cancelBtn.onclick = () => done(null);
+    if (closeModal) waiting.push([options, resolve]); else openModal(options, resolve);
+    noteBusy();
   });
 }
+function openModal({ title, body = "", input = null, ok = t("ok"), cancel = t("cancel"), focus = null, calm = 0, passive = false }, resolve) {
+  $("#modal-title").textContent = title;
+  const b = $("#modal-body");
+  b.innerHTML = "";
+  if (typeof body === "string") b.textContent = body; else b.append(body);
+  let field = null;
+  if (input !== null) {
+    field = document.createElement("input");
+    field.value = input;
+    b.append(field);
+  }
+  const okBtn = $("#modal-ok"), cancelBtn = $("#modal-cancel"), opened = performance.now();
+  okBtn.textContent = ok || "";
+  okBtn.classList.toggle("hidden", ok === null); // dialogs that act on a click inside (sticker picker)
+  cancelBtn.textContent = cancel || "";
+  cancelBtn.classList.toggle("hidden", cancel === null);
+  $("#modal").classList.remove("hidden");
+  (field || (ok === null || focus === "cancel" ? cancelBtn : okBtn)).focus();
+  if (field) field.select();
+  const done = (v) => {
+    $("#modal").classList.add("hidden");
+    okBtn.onclick = cancelBtn.onclick = null;
+    closeModal = null;
+    document.removeEventListener("keydown", key, true);
+    resolve(v);
+    const next = waiting.shift();
+    if (next) openModal({ ...next[0], calm: 800 }, next[1]);
+    else setTimeout(() => closeModal || [$("#modal-title"), b].forEach((el) => el.replaceChildren()), 300); // (it fades out with its content)
+    noteBusy();
+  };
+  const key = (e) => {
+    if (performance.now() - opened < calm) { e.stopImmediatePropagation(); return e.preventDefault(); }
+    if (e.key === "Escape") { e.stopPropagation(); done(null); }
+    if (e.key !== "Enter" || e.target.closest("#modal button")) return; // (a button with the focus does what it says)
+    // In a text box Enter makes a new line; Ctrl+Enter confirms.
+    if (e.target.tagName !== "TEXTAREA" || e.ctrlKey) { e.stopPropagation(); e.preventDefault(); done(field ? field.value : true); }
+  };
+  document.addEventListener("keydown", key, true);
+  closeModal = Object.assign(done, { passive });
+  okBtn.onclick = () => done(field ? field.value : true);
+  cancelBtn.onclick = () => done(null);
+}
 
-async function run(cmd, args) {
+/** Errors become a dialog. `job`: what is shown as under way (see `working`) and is over then. */
+async function run(cmd, args, job = null) {
   try { return await invoke(cmd, args); }
-  catch (e) { await modal({ title: t("error"), body: String(e), cancel: null }); throw e; }
+  catch (e) {
+    if (job) job.end();
+    await modal({ title: t("error"), body: String(e), cancel: null });
+    throw e;
+  }
 }
 
 // -------------------------------------------------------------- navigation
 function go(view) {
+  cancelCapture();
+  if (state.view === "clips" && view !== "clips") grid.at = grid.back || gridAnchor();
   if (view !== "player") { releaseVideo(); exitCrop(); resetFx(); }
   // A field of the page being left keeps the keyboard otherwise (player shortcuts would not work).
   if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
   stopHover();
+  $("#menu").classList.add("hidden"); // (its entries are meant for what was there)
   state.view = view;
   if (view !== "player") $("#view-player").classList.remove("fly");
   $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${view}`));
   $$(".nav").forEach((n) => n.classList.toggle("active", n.dataset.view === (view === "player" ? "clips" : view)));
-  if (view === "clips") loadClips();
+  if (view === "clips") { showGridBack(); loadClips(); }
   if (view === "stats") loadStats();
+  if (view === "settings") refreshSettings();
 }
+/** Effects that are not saved yet may be lost (asks if there are any). */
+const mayDropFx = async () => !unsavedFx() || !!(await modal({ title: t("fx_discard_title"), body: t("fx_discard_body"), ok: t("fx_discard_ok") }));
 /** Leave the player, but ask first if there are effects that are not saved yet. */
 async function leavePlayerTo(view) {
-  if (state.view === "player" && (fx.list.length || fx.audio) &&
-      !(await modal({ title: t("fx_discard_title"), body: t("fx_discard_body"), ok: t("fx_discard_ok") }))) return;
+  if (state.view === "player" && !(await mayDropFx())) return;
   go(view);
+}
+/** Where the user is (see `showResult`). */
+const place = () => (state.view === "player" ? `player|${state.current}` : state.view);
+/** A job that began at `from` has made the clip `path`. It opens if the user is still there and loses nothing, otherwise
+ *  the message offers it. `saved`: the effects in the editor are the ones that were saved. */
+async function showResult(path, from, text, saved = () => false) {
+  await loadClips();
+  const edited = (unsavedFx() && !saved()) || (state.view === "settings" && unsavedSettings());
+  const free = place() === from && !edited && !crop.on && !closeModal && !capture;
+  toast(text, free ? {} : { action: [t("view"), async () => { if (await mayDropFx()) openClip(path); }] });
+  if (free) openClip(path);
 }
 $$(".nav").forEach((n) => (n.onclick = () => leavePlayerTo(n.dataset.view)));
 
@@ -490,6 +602,8 @@ function renderStatus() {
   $("#buffer").classList.toggle("hidden", !running);
   setWidth($("#buffer-fill"), `${(100 * i.buffered) / Math.max(1, i.buffer_total)}%`);
   setText($("#hotkey-chip"), fmtHotkey(i.hotkey));
+  setText($("#hotkey-error"), i.hotkey_error || "");
+  setTitle($("#hotkey-error"), i.hotkey_error || "");
   setTitle($("#hotkey-chip"), `${fmtHotkey(i.hotkey)} · ${t("chip_secs", { s: i.clip_seconds })}`);
   setTitle($("#buffer"), i.buffer_ram ? t("buffer_ram_tip", { mb: fmtInt(i.buffer_mb) }) : "");
   renderEmpty();
@@ -526,8 +640,8 @@ function releaseLines(notes) {
   return out.slice(0, 8);
 }
 
-/** Ask before installing. Nothing is installed without this OK. */
-async function confirmUpdate() {
+/** Ask before installing. Nothing is installed without this OK. `calm`: see `modal`. */
+async function confirmUpdate(calm = 0) {
   const u = state.info && state.info.update;
   if (!u || state.info.updating || state.updatePct != null) return;
   const body = document.createElement("div");
@@ -549,8 +663,12 @@ async function confirmUpdate() {
     warn.textContent = t("upd_recording_warn");
     body.append(warn);
   }
-  const ok = await modal({ title: t("upd_confirm_title", { v: u.version }), body, ok: t("upd_now"), cancel: t("upd_later") });
-  if (!ok) return;
+  const ok = await modal({ title: t("upd_confirm_title", { v: u.version }), body, ok: t("upd_now"), cancel: t("upd_later"), focus: "cancel", calm, passive: true });
+  if (!ok) {
+    state.promptedFor = u.version;
+    try { localStorage.setItem("update-later", u.version); } catch {} // the page of the next opening does not ask again
+    return;
+  }
   state.updatePct = 0;
   renderUpdate();
   invoke("install_update");
@@ -560,9 +678,10 @@ async function confirmUpdate() {
 function maybePromptUpdate() {
   const u = state.info && state.info.update;
   if (!u || state.promptedFor === u.version || document.hidden) return;
-  if (!$("#modal").classList.contains("hidden")) return; // another dialog is open; try again later
+  // Not while the user is in the middle of something (or the page is not complete yet): try again later.
+  if (!state.ready || closeModal || capture || state.view === "player" || unsavedSettings()) return;
   state.promptedFor = u.version;
-  confirmUpdate();
+  confirmUpdate(800);
 }
 
 const refreshInfo = oneAtATime(async () => {
@@ -602,18 +721,28 @@ function watchFrames() {
 }
 
 // While the window is minimized or in the notification area nobody sees the page: it rests (see page_active in main.rs).
-const restIfHidden = () => { if (document.hidden) { stopHover(); video.pause(); } };
+const restIfHidden = () => {
+  if (!document.hidden) return;
+  savePage();
+  stopHover();
+  parkVideo();
+  tellBusy();
+};
 document.addEventListener("visibilitychange", () => {
+  cancelCapture();
   Object.assign(frames, { asked: 0, late: 0 });
   if (performance.now() - frames.woken < 1500) return pumpMeta(), wake(); // only the page being woken: a clip plays on
   if (document.hidden) restIfHidden();
   else {
+    unparkVideo();
     refreshInfo();
-    if (state.view === "clips") loadClips();
+    if (state.view === "clips" || state.view === "player") loadClips();
     pumpMeta();
     wake();
+    noteBusy();
   }
 });
+addEventListener("pagehide", () => savePage());
 // Another window (a game, say) is in front: no previews, no animations.
 const markFocus = () => {
   const away = !document.hasFocus();
@@ -623,6 +752,7 @@ const markFocus = () => {
 };
 addEventListener("focus", markFocus);
 addEventListener("blur", markFocus);
+addEventListener("blur", () => cancelCapture());
 
 $("#main-btn").onclick = () => {
   if (state.info && state.info.state === "running") invoke("save_clip");
@@ -636,31 +766,33 @@ T.event.listen("toast", (e) => toast(e.payload));
 T.event.listen("saving", () => { state.saving = true; renderStatus(); });
 T.event.listen("update", refreshInfo);
 T.event.listen("update-progress", (e) => { state.updatePct = e.payload; renderUpdate(); });
-T.event.listen("update-failed", (e) => { state.updatePct = null; renderUpdate(); toast(t("upd_failed", { e: e.payload }), false, true); });
+T.event.listen("update-failed", (e) => { state.updatePct = null; renderUpdate(); toast(t("upd_failed", { e: e.payload }), { error: true }); });
 T.event.listen("update-done", () => { state.updatePct = null; renderUpdate(); toast(t("upd_ready")); });
 T.event.listen("clip-saved", (e) => {
   state.saving = false;
   renderStatus();
   if (e.payload.path) {
     state.selected = e.payload.path;
-    if (state.view === "clips") loadClips();
+    if (document.hidden) savePage(); // (the list comes as soon as the page is seen again)
+    else if (state.view === "clips") loadClips();
   }
 });
 
 // ------------------------------------------------------------------ clips
 const metaQueue = new Map(); // path -> size: clips without a thumbnail or length yet
 const metaFailed = new Map(); // "path|size" -> when: files that could not be read (yet) are not tried again at once
-let metaBusy = 0;
+const metaRunning = new Set(); // paths being read right now
 function queueMeta(clip) {
+  if (metaRunning.has(clip.path)) return;
   if (performance.now() - (metaFailed.get(`${clip.path}|${clip.size}`) ?? -1e9) < 60000) return;
   metaQueue.set(clip.path, clip.size);
   pumpMeta();
 }
 function pumpMeta() {
-  while (metaBusy < 3 && metaQueue.size && !document.hidden) { // (nobody looks, and a game may be running)
+  while (metaRunning.size < 3 && metaQueue.size && !document.hidden) { // (nobody looks, and a game may be running)
     const [path, size] = metaQueue.entries().next().value;
     metaQueue.delete(path);
-    metaBusy++;
+    metaRunning.add(path);
     invoke("clip_meta", { path })
       .then((m) => {
         const c = state.clips.find((x) => x.path === path);
@@ -675,7 +807,7 @@ function pumpMeta() {
         const c = state.clips.find((x) => x.path === path);
         if (c && cards.has(path)) clipCard(c);
       })
-      .finally(() => { metaBusy--; pumpMeta(); });
+      .finally(() => { metaRunning.delete(path); pumpMeta(); });
   }
 }
 const needsMeta = (c) => !c.thumb || (c.kind !== "image" && !c.duration);
@@ -722,6 +854,26 @@ function clipCard(c) {
 }
 
 const gridEl = $("#grid");
+/** Where the grid is scrolled to: the first tile in sight and how far it is from the top. */
+function gridAnchor() {
+  if (!grid.scrolled) return null; // (without asking for sizes: that would lay out the whole page at once)
+  const top = gridEl.getBoundingClientRect().top;
+  const el = gridEl.scrollTop > 0 && [...gridEl.querySelectorAll(".clip")].find((x) => x.getBoundingClientRect().bottom > top);
+  return el ? { path: el.dataset.path, dy: Math.round(el.getBoundingClientRect().top - top) } : null;
+}
+/** The list is shown (again): a new page still has to scroll to where the last one was. */
+function showGridBack() {
+  if (grid.later && grid.back && grid.rest.length) { grid.later = false; renderGrid(); }
+  grid.later = false;
+  restoreScroll();
+}
+/** A new page: scroll to where the last one was. (Tiles have their real height only once they were drawn: it looks again.) */
+function restoreScroll(again = 3) {
+  if (!grid.back || grid.later || state.view !== "clips") return;
+  const el = cards.get(grid.back.path);
+  if (el && el.isConnected) gridEl.scrollTop += el.getBoundingClientRect().top - gridEl.getBoundingClientRect().top - grid.back.dy;
+  if (el && again) requestAnimationFrame(() => restoreScroll(again - 1)); else grid.back = null;
+}
 gridEl.addEventListener("click", (e) => {
   const el = e.target.closest(".clip");
   if (!el) return;
@@ -759,7 +911,7 @@ gridEl.addEventListener("pointerover", (e) => {
     const v = document.createElement("video");
     v.muted = true; v.loop = true; v.playsInline = true; v.disablePictureInPicture = true;
     v.onplaying = () => v.classList.add("in"); // the picture stays until the first frame is there
-    v.src = fileUrl(el.dataset.path);
+    v.src = clipUrl(el.dataset.path);
     el.querySelector(".thumb").append(v);
     v.play().catch(() => {});
   }, 300);
@@ -773,6 +925,8 @@ function stopHover() {
   gridEl.querySelectorAll(".thumb video").forEach((v) => { v.pause(); v.removeAttribute("src"); v.load(); v.remove(); });
 }
 
+/** Address of a clip's file. (A file that was replaced keeps its name: the size makes sure nothing old is shown.) */
+const clipUrl = (path) => `${fileUrl(path)}?v=${findClip(path).size || 0}`;
 const findClip = (path) => state.clips.find((c) => c.path === path) || { path, favorite: false, tags: [], kind: "video" };
 
 async function toggleFavorite(c) {
@@ -781,6 +935,7 @@ async function toggleFavorite(c) {
   if (state.view === "player" && state.current === c.path) markFavButton();
   if (state.favOnly) renderGrid();
   await invoke("set_favorite", { path: c.path, on: c.favorite });
+  state.clipsSeen = null; // (the list as it was read no longer says what is shown: the next one counts)
 }
 
 function toggleCheck(c) {
@@ -808,12 +963,19 @@ function viewImage(c) {
   const img = document.createElement("img");
   img.src = fileUrl(c.path);
   box.append(img);
-  modal({ title: clipTitle(c), body: box, ok: t("close"), cancel: null });
+  modal({ title: clipTitle(c), body: box, ok: t("close"), cancel: null, passive: true });
 }
 
 function select(path) {
   state.selected = path;
-  for (const [p, el] of cards) el.classList.toggle("selected", p === path);
+  markTiles();
+}
+/** Which tiles are selected and checked. */
+function markTiles() {
+  for (const [p, el] of cards) {
+    el.classList.toggle("selected", p === state.selected);
+    el.classList.toggle("checked", state.checked.has(p));
+  }
 }
 
 const loadClips = oneAtATime(async () => {
@@ -828,10 +990,10 @@ const loadClips = oneAtATime(async () => {
     for (const p of [...cards.keys()]) if (!exists.has(p)) cards.delete(p);
     const games = {};
     list.forEach((c) => (games[c.game] = (games[c.game] || 0) + 1));
-    const gf = $("#game-filter"), chosen = gf.options.length ? gf.value : "*"; // (empty at first, and "" is a group)
+    const gf = $("#game-filter"), chosen = gf.options.length ? gf.value : state.wantGame ?? "*"; // (empty at first, and "" is a group)
     // "*" = all games; "" is the "other" group (clips not named Game_date_time).
     setHtml(gf, `<option value="*">${esc(t("all_games"))}</option>` +
-      Object.keys(games).sort((a, b) => gameName(a).localeCompare(gameName(b)))
+      Object.keys(games).sort((a, b) => format("names").compare(gameName(a), gameName(b)))
         .map((g) => `<option value="${esc(g)}">${esc(gameName(g))} (${games[g]})</option>`).join(""));
     gf.value = chosen in games ? chosen : "*";
     setHtml($("#sort"), ["new", "old", "size", "length", "game"].map((k) => `<option value="${k}">${esc(t("sort_" + k))}</option>`).join(""));
@@ -841,10 +1003,11 @@ const loadClips = oneAtATime(async () => {
     state.loaded = true;
   }
   setTitle($("#clips-count"), state.info ? state.info.output_dir : "");
-  renderGrid();
+  if (same) { markTiles(); renderEmpty(); } else renderGrid();
+  restoreScroll();
   renderSelectBar();
   state.clips.filter(needsMeta).forEach(queueMeta);
-  if (state.view === "player") drawClipInfo();
+  if (state.view === "player") { drawClipInfo(); followFile(); }
 });
 
 /** Heading over a group of tiles: the last week or the month, or the game. */
@@ -853,7 +1016,7 @@ function groupOf(c) {
   const d = new Date(c.date * 1000), now = new Date();
   const days = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()) - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000);
   if (days < 7) return t("day_week");
-  return d.toLocaleDateString(locale(), { month: "long", year: "numeric" });
+  return format("month").format(d);
 }
 
 /** Put exactly `want` into `box`, moving as little as possible. */
@@ -868,28 +1031,19 @@ function arrange(box, want) {
 }
 
 const dayHeads = new Map();
-function renderGrid() {
-  const q = $("#search").value.trim().toLowerCase();
-  const sorters = {
-    new: (a, b) => b.date - a.date,
-    old: (a, b) => a.date - b.date,
-    size: (a, b) => b.size - a.size,
-    length: (a, b) => (b.duration || 0) - (a.duration || 0),
-    game: (a, b) => gameName(a.game).localeCompare(gameName(b.game)) || b.date - a.date,
-  };
-  const gameVal = $("#game-filter").options.length ? $("#game-filter").value : "*";
-  const shown = state.clips
-    .filter((c) => (!q || `${clipTitle(c)} ${c.file} ${(c.tags || []).join(" ")}`.toLowerCase().includes(q))
-      && (gameVal === "*" || c.game === gameVal) && (!state.favOnly || c.favorite))
-    .sort(sorters[state.sort] || sorters.new);
-  // Headings only where they help: several groups, and more tiles than fit on a screen or so.
-  const want = [];
-  const heads = ["new", "old", "game"].includes(state.sort) && shown.length > 12;
-  let last = null;
-  for (const c of shown) {
-    const label = heads ? groupOf(c) : null;
-    if (label !== last) {
-      last = label;
+/** The grid: `rest` are the clips whose tiles still come (in idle time), `heads` with headings (`label`: the last one),
+ *  `at` where it was scrolled to when the user left it, `back` where a new page scrolls to (`later`: something else is
+ *  shown first), `scrolled` whether it ever was. */
+const grid = { rest: [], idle: 0, heads: false, label: null, at: null, back: null, later: false, scrolled: false };
+/** Tiles made at once: more than a window shows. */
+const firstTiles = () => Math.max(60, Math.ceil((innerWidth * innerHeight) / (250 * 200)));
+/** The tiles of `list`, with their headings. */
+function tiles(list) {
+  const out = [];
+  for (const c of list) {
+    const label = grid.heads ? groupOf(c) : null;
+    if (label !== grid.label) {
+      grid.label = label;
       let h = dayHeads.get(label);
       if (!h) {
         h = document.createElement("div");
@@ -897,12 +1051,42 @@ function renderGrid() {
         h.textContent = label;
         dayHeads.set(label, h);
       }
-      want.push(h);
+      out.push(h);
     }
-    want.push(clipCard(c));
+    out.push(clipCard(c));
   }
+  return out;
+}
+function fillGrid(idle) {
+  do gridEl.append(...tiles(grid.rest.splice(0, 20))); while (grid.rest.length && idle.timeRemaining() > 4);
+  grid.idle = grid.rest.length ? requestIdleCallback(fillGrid) : 0;
+}
+function renderGrid() {
+  const q = $("#search").value.trim().toLowerCase();
+  const sorters = {
+    new: (a, b) => b.date - a.date,
+    old: (a, b) => a.date - b.date,
+    size: (a, b) => b.size - a.size,
+    length: (a, b) => (b.duration || 0) - (a.duration || 0),
+    game: (a, b) => format("names").compare(gameName(a.game), gameName(b.game)) || b.date - a.date,
+  };
+  const gameVal = $("#game-filter").options.length ? $("#game-filter").value : "*";
+  const shown = state.clips
+    .filter((c) => (!q || `${clipTitle(c)} ${c.file} ${(c.tags || []).join(" ")}`.toLowerCase().includes(q))
+      && (gameVal === "*" || c.game === gameVal) && (!state.favOnly || c.favorite))
+    .sort(sorters[state.sort] || sorters.new);
+  // Headings only where they help: several groups, and more tiles than fit on a screen or so.
+  grid.heads = ["new", "old", "game"].includes(state.sort) && shown.length > 12;
+  grid.label = null;
+  // At once only as many tiles as a window shows, as many as are there already or as far as it was scrolled.
+  const far = grid.back && !grid.later ? shown.findIndex((c) => c.path === grid.back.path) : -1;
+  const first = Math.max(far + 1 + firstTiles(), gridEl.childElementCount);
+  const want = tiles(shown.slice(0, first));
   if (hover.el && !want.includes(hover.el)) stopHover();
   arrange(gridEl, want);
+  cancelIdleCallback(grid.idle);
+  grid.rest = shown.slice(first);
+  grid.idle = grid.rest.length ? requestIdleCallback(fillGrid) : 0;
   $("#fav-filter").classList.toggle("on", state.favOnly);
   setText($("#fav-filter i"), state.favOnly ? "\uE735" : "\uE734");
   state.shown = shown.length;
@@ -941,24 +1125,24 @@ $("#sel-delete").onclick = async () => {
   const paths = [...state.checked];
   if (!(await modal({ title: t("p_delete"), body: t("delete_many", { n: paths.length }), ok: t("delete_ok") }))) return;
   stopHover();
-  await invoke("delete_clips", { paths }).catch((e) => toast(String(e), false, true));
-  state.checked.clear();
+  await invoke("delete_clips", { paths }).catch((e) => toast(String(e), { error: true }));
+  paths.forEach((p) => state.checked.delete(p)); // (others may have been chosen meanwhile)
+  markTiles();
+  renderSelectBar();
   loadClips();
 };
 $("#sel-montage").onclick = async () => {
-  const paths = state.clips.filter((c) => state.checked.has(c.path) && c.kind !== "image")
+  const chosen = [...state.checked], paths = state.clips.filter((c) => state.checked.has(c.path) && c.kind !== "image")
     .sort((a, b) => a.date - b.date).map((c) => c.path); // oldest first = story order
   if (!(await montageDialog(paths.length))) return;
-  toast(t("montage_busy"), true);
+  const job = working(t("montage_busy")), from = place();
   $("#select-bar").classList.add("busy");
-  try {
-    const out = await run("make_montage", { paths });
-    state.checked.clear();
-    toast(t("montage_done"));
-    await loadClips();
-    openClip(out);
-  } catch { $("#toast").classList.add("hidden"); }
+  const out = await run("make_montage", { paths }, job).catch(() => null);
+  job.end();
   $("#select-bar").classList.remove("busy");
+  if (!out) return;
+  chosen.forEach((p) => state.checked.delete(p));
+  await showResult(out, from, t("montage_done"));
 };
 $("#open-folder").onclick = () => invoke("clip_action", { action: "folder", path: "" });
 $("#sel-phone").onclick = () => {
@@ -966,8 +1150,14 @@ $("#sel-phone").onclick = () => {
   if (paths.length) phoneShare(paths);
 };
 
+let phoneOpen = false;
 /** Share files with a phone in the home network: QR code dialog, sharing ends when it closes. */
 async function phoneShare(paths) {
+  if (phoneOpen) return; // a second one would end the first
+  phoneOpen = true;
+  try { await phoneDialog(paths); } finally { phoneOpen = false; }
+}
+async function phoneDialog(paths) {
   stopHover();
   let info;
   try { info = await run("phone_share", { paths }); } catch { return; }
@@ -985,11 +1175,11 @@ async function phoneShare(paths) {
 /** Ready a clip for YouTube / Shorts / TikTok, open the upload page and explain the last steps. */
 async function upload(path, target, x = 0.5) {
   const [start, end] = exportRange(path);
-  toast(t("up_preparing"), true);
+  const job = working(t("up_preparing"));
   let out;
-  try { out = await run("upload_prepare", { path, target, start, end, x }); }
-  catch { $("#toast").classList.add("hidden"); return; }
-  $("#toast").classList.add("hidden");
+  try { out = await run("upload_prepare", { path, target, start, end, x }, job); }
+  catch { return; }
+  finally { job.end(); }
   if (out !== path) loadClips();
   const site = target === "tiktok" ? "TikTok" : target === "shorts" ? "YouTube Shorts" : "YouTube";
   const box = document.createElement("div");
@@ -1033,7 +1223,7 @@ function clipMenu(x, y, path, items = null) {
   };
 }
 document.addEventListener("click", (e) => { if (!e.target.closest("#menu")) $("#menu").classList.add("hidden"); });
-gridEl.addEventListener("scroll", () => $("#menu").classList.add("hidden"), { passive: true });
+gridEl.addEventListener("scroll", () => { grid.scrolled = true; $("#menu").classList.add("hidden"); }, { passive: true });
 addEventListener("keydown", (e) => {
   const k = (e.key || "").toLowerCase(), ctrl = e.ctrlKey || e.metaKey;
   // The browser's own keys have no place here: reload, print, find bar, caret browsing.
@@ -1067,7 +1257,8 @@ async function clipAction(act, path) {
     if (v === null) return;
     c.tags = v.split(",").map((x) => x.trim()).filter(Boolean);
     renderGrid();
-    return invoke("set_tags", { path, tags: c.tags });
+    await invoke("set_tags", { path, tags: c.tags });
+    return loadClips(); // (the tags as they were stored)
   }
   if (act === "discord" || act === "vertical" || act === "gif") return exportClip(path, act);
   if (act === "send") return shareDiscord(path);
@@ -1077,28 +1268,25 @@ async function clipAction(act, path) {
     const stem = name.replace(/\.(mp4|png)$/i, "");
     const v = await modal({ title: t("p_rename"), body: t("rename_body"), input: stem, ok: t("p_rename") });
     if (!v || v === stem) return;
-    if (inPlayer) releaseVideo();
-    try {
-      const np = await run("rename_clip", { path, name: v });
-      if (inPlayer) openClip(np); else { state.selected = np; loadClips(); }
-    } catch { if (inPlayer) openClip(path); }
+    const from = place(), keep = inPlayer && keepEdit();
+    if (keep) releaseVideo(); // (it keeps the file open, which blocks the change)
+    const np = await run("rename_clip", { path, name: v }).catch(() => null);
+    if (keep && place() === from) openClip(np || path, null, keep);
+    else if (np) { state.selected = np; loadClips(); }
     return;
   }
   if (act === "delete") {
     const ok = await modal({ title: t("p_delete"), body: t("delete_body", { f: name }), ok: t("delete_ok") });
     if (!ok) return;
-    if (inPlayer) releaseVideo();
+    const keep = inPlayer && keepEdit();
+    if (keep) releaseVideo();
     try { await run("clip_action", { action: "delete", path }); } catch {
       // Back to the clip (the player has let go of it), with the effects that were not saved yet.
-      if (inPlayer && state.view === "player" && state.current === path) {
-        const { list, audio, on } = fx;
-        openClip(path);
-        Object.assign(fx, { list, audio });
-        if (on) openFx(); else drawFx();
-      }
+      if (keep && state.view === "player" && state.current === path) openClip(path, null, keep);
       return;
     }
-    if (inPlayer) go("clips"); else loadClips();
+    // (It may have taken a while: the user can be in another clip by now.)
+    if (inPlayer && state.view === "player" && state.current === path) go("clips"); else loadClips();
     return;
   }
   await run("clip_action", { action: act, path });
@@ -1111,34 +1299,26 @@ function exportRange(path) {
 }
 
 async function exportClip(path, kind, x = 0.5) {
-  const [start, end] = exportRange(path);
-  toast(t("exporting"), true);
+  const [start, end] = exportRange(path), job = working(t("exporting")), from = place();
+  let out, copied = null;
   try {
-    const out = await run("export_clip", { path, kind, start, end, x });
-    const file = out.split("\\").pop();
-    if (kind === "discord") {
-      await invoke("clip_action", { action: "copy", path: out });
-      toast(t("discord_ready"));
-    } else if (kind === "gif") {
-      invoke("clip_action", { action: "reveal", path: out });
-      toast(t("exported", { f: file }));
-    } else {
-      toast(t("exported", { f: file }));
-      await loadClips();
-      openClip(out);
-      return;
-    }
-    loadClips();
-  } catch { $("#toast").classList.add("hidden"); }
+    out = await run("export_clip", { path, kind, start, end, x }, job);
+    if (kind === "discord") copied = await invoke("clip_action", { action: "copy", path: out }).then(() => true, () => false);
+  } catch { return; }
+  finally { job.end(); }
+  const file = out.split("\\").pop();
+  if (kind === "vertical") return showResult(out, from, t("exported", { f: file }));
+  if (kind === "gif") invoke("clip_action", { action: "reveal", path: out }).catch(() => {});
+  if (copied === false) toast(t("discord_nocopy", { f: file }), { error: true });
+  else toast(copied ? t("discord_ready") : t("exported", { f: file }));
+  loadClips();
 }
 
 async function shareDiscord(path) {
-  const [start, end] = exportRange(path);
-  toast(t("sending"), true);
-  try {
-    await run("share_discord", { path, start, end });
-    toast(t("sent"));
-  } catch { $("#toast").classList.add("hidden"); }
+  const [start, end] = exportRange(path), job = working(t("sending"));
+  const ok = await run("share_discord", { path, start, end }, job).then(() => true, () => false);
+  job.end();
+  if (ok) toast(t("sent"));
 }
 
 // ------------------------------------------------------------------ 2.14
@@ -1159,11 +1339,11 @@ Object.assign(STR.en, {
 
 // ----------------------------------------------------------------- player
 const video = $("#video");
-const tl = { a: 0, b: 0, dur: 0, drag: null, w: 0, playing: false };
+const tl = { a: 0, b: 0, dur: 0, drag: null, w: 0, playing: false, resume: null, size: null, retried: false };
 const MIN_RANGE = 0.5;
 
-/** Open a clip in the player; `from` is its tile, which grows into the player. */
-function openClip(path, from = null) {
+/** Open a clip in the player; `from` is its tile, which grows into the player. `keep`: where it goes on (see `keepEdit`). */
+function openClip(path, from = null, keep = null) {
   exitCrop();
   resetFx();
   const start = from && from.isConnected ? from.querySelector(".thumb").getBoundingClientRect() : null;
@@ -1171,7 +1351,7 @@ function openClip(path, from = null) {
   state.selected = path;
   hl.list = [];
   fx.tracks = 0;
-  Object.assign(tl, { a: 0, b: 0, dur: 0, drag: null });
+  Object.assign(tl, { a: 0, b: 0, dur: 0, drag: null, size: null, retried: false });
   invoke("audio_tracks", { path }).then((n) => { if (state.current === path) { fx.tracks = n; drawFx(); } }).catch(() => {});
   seek.keys = [];
   invoke("clip_keyframes", { path }).then((k) => { if (state.current === path) seek.keys = k; }).catch(() => {});
@@ -1182,14 +1362,75 @@ function openClip(path, from = null) {
   if (c.thumb) video.poster = fileUrl(c.thumb); else video.removeAttribute("poster");
   clearTimeout(seek.rest);
   Object.assign(seek, { want: null, fast: false });
-  video.src = fileUrl(path);
-  video.volume = volume.level;
+  tl.size = c.size ?? null;
+  // (A montage can get ready while the window is closed or another one is in front: nothing plays then.)
+  loadVideo({ pos: 0, a: 0, b: 0, ...keep, path, play: (!keep || keep.play) && document.hasFocus() });
   drawClipInfo();
   drawTimeline();
   drawMarks();
-  if (!document.hidden) video.play().catch(() => {}); // (a montage can get ready while the window is closed)
+  if (keep && keep.list) {
+    Object.assign(fx, { list: keep.list, audio: keep.audio });
+    if (keep.on) openFx(); else drawFx();
+  }
   if (start) flyIn(start);
   if (!state.clips.some((x) => x.path === path)) loadClips(); // just made (trim, export): fills in title and star
+}
+
+/** The video that is not loaded while nobody sees the page: { path, pos, a, b, play }. */
+let parked = null;
+/** Load the clip `at.path` and go on at `at.pos` with the selection `at.a` to `at.b`. */
+function loadVideo(at) {
+  if (document.hidden) { parked = { ...at, play: false }; return; }
+  tl.resume = at;
+  video.src = clipUrl(at.path) + (tl.retried ? "r" : "");
+  video.volume = volume.level;
+  if (at.play) video.play().catch(() => {});
+  drawPlay();
+}
+/** Let go of the video. The rest of the player stays as it is. */
+function unloadVideo() {
+  clearTimeout(seek.rest);
+  Object.assign(seek, { want: null, fast: false });
+  Object.assign(tl, { drag: null, playing: false, resume: null });
+  video.pause();
+  video.removeAttribute("src");
+  video.load();
+}
+/** What the player shows right now, for `loadVideo`. */
+function videoAt() {
+  if (parked) return parked;
+  if (tl.resume) return tl.resume; // not loaded yet
+  return { path: state.current, pos: now(), a: trimmed() ? tl.a : 0, b: trimmed() ? tl.b : 0, play: !video.paused };
+}
+/** The same with the effects that are not saved yet, for `openClip`. */
+const keepEdit = () => ({ ...videoAt(), list: fx.list, audio: fx.audio, on: fx.on });
+/** Nobody sees the page: the video is let go of and comes back, paused, as soon as the page is seen again. */
+function parkVideo() {
+  if (state.view !== "player" || parked || !video.getAttribute("src")) return;
+  parked = { ...videoAt(), play: false };
+  unloadVideo();
+}
+function unparkVideo() {
+  const at = parked;
+  parked = null;
+  if (at && state.view === "player") loadVideo(at);
+}
+/** Load the file again and go on at the same place. */
+function reloadVideo() {
+  if (parked || !video.getAttribute("src")) return;
+  const at = videoAt();
+  unloadVideo();
+  loadVideo(at);
+}
+/** The clip in the player was replaced on the disk (made smaller, say): show the new file. */
+function followFile() {
+  const c = state.clips.find((x) => x.path === state.current);
+  if (!c) return;
+  const replaced = tl.size !== null && tl.size !== c.size;
+  tl.size = c.size;
+  if (!replaced) return;
+  tl.retried = false;
+  reloadVideo();
 }
 
 /** The player's picture starts at the tile `r` and grows to its place. */
@@ -1274,7 +1515,7 @@ function popMenu(x, y, items, pick) {
     if (a) pick(a);
   };
 }
-const fmtNum = (n) => Number(n).toLocaleString(locale());
+const fmtNum = (n) => format("number").format(Number(n));
 
 /** Where the picture sits inside the video element (object-fit: contain). */
 function contentRect() {
@@ -1302,10 +1543,12 @@ function enterCrop(mode = "vertical", range = null) {
   $("#crop-bar").classList.remove("hidden");
   wake();
   layoutCrop();
+  noteBusy();
 }
 function exitCrop() {
   crop.on = false;
   wake();
+  noteBusy();
   $("#crop-box").classList.add("hidden");
   $("#crop-bar").classList.add("hidden");
 }
@@ -1385,8 +1628,7 @@ function resetFx() {
 }
 $("#edit-btn").onclick = () => (fx.on ? $("#fx-close").onclick() : openFx());
 $("#fx-close").onclick = async () => {
-  if ((fx.list.length || fx.audio) && !(await modal({ title: t("fx_discard_title"), body: t("fx_discard_body"), ok: t("fx_discard_ok") }))) return;
-  resetFx();
+  if (await mayDropFx()) resetFx();
 };
 
 /** Range for a new effect: the selection, or 3 s from the playhead. */
@@ -1448,6 +1690,7 @@ function drawFx() {
   audioBtn.classList.toggle("on", !!fx.audio);
   $("#export").classList.toggle("hidden", fx.on); // the handles pick effect ranges while editing
   wake();
+  noteBusy();
 }
 function fxItemMenu(x, y, i) {
   const e = fx.list[i];
@@ -1520,12 +1763,17 @@ function parseSrt(src) {
   }
   return out;
 }
+/** Text of a file: UTF-8, or else what older Windows programs write. */
+function decodeText(data) {
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(data); }
+  catch { return new TextDecoder("windows-1252").decode(data); }
+}
 $("#fx-srt").onclick = () => $("#fx-srt-file").click();
 $("#fx-srt-file").onchange = async (e) => {
   const file = e.target.files[0];
   e.target.value = "";
   if (!file) return;
-  const subs = parseSrt(await file.text()).filter((s) => s.start < tl.dur)
+  const subs = parseSrt(decodeText(await file.arrayBuffer())).filter((s) => s.start < tl.dur)
     .map((s) => ({ ...s, end: Math.min(s.end, tl.dur) }));
   if (!subs.length) return toast(t("fx_srt_none"));
   fx.list.push(...subs);
@@ -1540,17 +1788,13 @@ $("#fx-save").onclick = async () => {
   btn.disabled = true;
   label.textContent = t("exporting");
   video.pause();
-  toast(t("exporting"), true);
-  try {
-    const out = await run("render_edit", { path: state.current, effects: fx.list, mix: fx.audio });
-    resetFx();
-    toast(t("exported", { f: out.split("\\").pop() }));
-    await loadClips();
-    openClip(out);
-  } catch { $("#toast").classList.add("hidden"); }
+  const job = working(t("exporting")), from = place(), edits = () => JSON.stringify([fx.list, fx.audio]), saved = edits();
+  const out = await run("render_edit", { path: state.current, effects: fx.list, mix: fx.audio }, job).catch(() => null);
+  job.end();
   btn.dataset.busy = "0";
   label.textContent = t("fx_save");
   drawFx();
+  if (out) await showResult(out, from, t("exported", { f: out.split("\\").pop() }), () => edits() === saved);
 };
 
 /** Live preview: speed, zoom (same easing as the export) and texts at the current time. */
@@ -1623,15 +1867,26 @@ function wake() {
 
 video.preservesPitch = false; // slow motion sounds deeper, like the export (fxPreview switches it for faster)
 function releaseVideo() {
-  clearTimeout(seek.rest);
-  Object.assign(seek, { want: null, fast: false });
-  Object.assign(tl, { drag: null, playing: false, dur: 0 });
-  video.pause();
-  video.removeAttribute("src");
+  parked = null;
+  tl.dur = 0;
   video.removeAttribute("poster");
-  video.load();
+  unloadVideo();
 }
-video.onloadedmetadata = () => { tl.dur = video.duration; tl.a = 0; tl.b = tl.dur; drawTimeline(); drawFx(); drawMarks(); drawPerf(); };
+video.onloadedmetadata = () => {
+  const { pos = 0, a = 0, b = 0 } = tl.resume || {};
+  tl.resume = null;
+  tl.dur = video.duration;
+  const whole = Math.min(b, tl.dur) - a < MIN_RANGE;
+  Object.assign(tl, { a: whole ? 0 : a, b: whole ? tl.dur : Math.min(b, tl.dur) });
+  if (pos > 0) seekTo(pos);
+  drawTimeline(); drawFx(); drawMarks(); drawPerf(); layoutCrop();
+};
+// A file that cannot be read (just being replaced, say) is tried once more.
+video.onerror = () => {
+  if (tl.retried || !video.getAttribute("src")) return;
+  tl.retried = true;
+  setTimeout(() => video.error && reloadVideo(), 500);
+};
 video.ontimeupdate = wake;
 video.onloadeddata = wake;
 video.onplay = video.onpause = () => {
@@ -1688,7 +1943,7 @@ function nextSeek() {
 }
 video.onseeked = () => { nextSeek(); wake(); };
 /** Where the player is, or where it is about to jump to. */
-const now = () => seek.want ?? (video.currentTime || 0);
+const now = () => seek.want ?? (parked || tl.resume || { pos: video.currentTime || 0 }).pos;
 
 const trimmed = () => tl.dur > 0 && (tl.a > 0.01 || tl.b < tl.dur - 0.01);
 function togglePlay() {
@@ -1778,18 +2033,17 @@ $("#export").onclick = async () => {
   btn.dataset.busy = "1";
   btn.disabled = true;
   label.textContent = t("exporting");
-  try {
-    const np = await run("trim_clip", { path: state.current, start: tl.a, end: tl.b });
-    toast(t("exported", { f: np.split("\\").pop() }));
-    openClip(np);
-  } catch {}
+  const from = place(), np = await run("trim_clip", { path: state.current, start: tl.a, end: tl.b }).catch(() => null);
   btn.dataset.busy = "0";
   label.textContent = t("export");
   drawTimeline();
+  if (np) await showResult(np, from, t("exported", { f: np.split("\\").pop() }));
 };
 
+/** Keys go into this field. (A slider takes none: the player's keys work after using it.) */
+const takesKeys = (el) => el.tagName === "INPUT" && el.type !== "range";
 document.addEventListener("keydown", (e) => {
-  if (state.view !== "player" || e.target.tagName === "INPUT" || !$("#modal").classList.contains("hidden")) return;
+  if (state.view !== "player" || takesKeys(e.target) || !$("#modal").classList.contains("hidden")) return;
   const k = e.key.toLowerCase();
   const actions = { " ": togglePlay, arrowleft: () => step(-5), arrowright: () => step(5), ",": () => step(-1 / 30),
     ".": () => step(1 / 30), i: () => setRange(now(), tl.b), o: () => setRange(tl.a, now()),
@@ -1817,12 +2071,14 @@ function fillStreamQuality(values) {
   }
 }
 const paintRange = (el) => el.style.setProperty("--p", `${((el.value - el.min) / (el.max - el.min)) * 100}%`);
-let autostartSaved = false;
+let autostartSaved = null; // (null: not known yet)
 const hotkeys = { hotkey: "", hotkey_long: "", hotkey_screenshot: "", hotkey_marker: "", hotkey_replay: "", hotkey_session: "", hotkey_stream: "" };
 let musicName = "";
 let themeValue = "dark";
-let devices = [[], []];
+let devices = null; // [outputs, inputs]
 let monitors = [];
+/** A watermark picture that was picked but not applied yet: { file, url }. */
+let pickedMark = null;
 
 function row(label, hint, ctl, id = "") {
   return `<div class="srow"${id ? ` id="${id}"` : ""}><div class="label">${esc(label)}${hint ? `<div class="hint"${id ? ` id="${id}-hint"` : ""}>${esc(hint)}</div>` : ""}</div><div class="ctl">${ctl}</div></div>`;
@@ -1838,16 +2094,54 @@ const SECTIONS = [["general", "&#xE713;"], ["capture", "&#xE714;"], ["auto", "&#
 const section = (id, html) => `<div class="set-sec" data-sec="${id}">${html}</div>`;
 const group = (title, rows) => `<section class="sgroup"><div class="group-title">${esc(title)}</div><div class="group">${rows.join("")}</div></section>`;
 
-async function loadSettings() {
-  const [cfg, devs, autostart, mons] = await Promise.all([
-    invoke("get_config"), invoke("list_devices"), invoke("get_autostart"), invoke("list_monitors")]);
-  state.cfg = cfg;
-  devices = devs;
-  monitors = mons;
-  autostartSaved = autostart;
-  buildSettings();
-  fillSettings();
+/** The form of the settings is built on the first visit. False: not possible, the settings could not be read. */
+async function needSettings() {
+  if (!state.cfg) state.cfg = await invoke("get_config").catch(() => null);
+  if (!state.cfg) return false;
+  if (!$("#language")) { buildSettings(); fillSettings(); }
+  return true;
 }
+/** Devices, monitors and the rest may have changed since the last visit. What fails or takes long leaves the form as it is. */
+const refreshSettings = oneAtATime(async () => {
+  if (!(await needSettings())) return toast(t("settings_failed"), { error: true });
+  if (unsavedSettings()) return;
+  const shown = state.cfg, ask = (cmd) => invoke(cmd).catch(() => null);
+  const [cfg, devs, autostart, mons] = await Promise.all(["get_config", "list_devices", "get_autostart", "list_monitors"].map(ask));
+  devices = devs || devices;
+  monitors = mons || monitors;
+  fillDevices();
+  updateLabels();
+  const late = unsavedSettings() || state.cfg !== shown; // edited or applied in the meantime
+  if (autostart !== null && (!late || autostartSaved === null)) { autostartSaved = autostart; showAutostart(); }
+  if (late || !cfg || JSON.stringify(cfg) === JSON.stringify(shown)) return;
+  state.cfg = cfg;
+  fillSettings();
+});
+/** (Until it is known, the switch cannot be used: "Apply" would turn it off.) */
+function showAutostart() {
+  if ($("#autostart")) Object.assign($("#autostart"), { checked: !!autostartSaved, disabled: autostartSaved === null });
+}
+/** The choices that depend on what is plugged in. What is chosen stays, also if it is not there any more. */
+function fillDevices() {
+  const fill = (id, options) => {
+    const el = $(`#${id}`), chosen = el.value;
+    setHtml(el, options(chosen).map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join(""));
+    el.value = chosen;
+  };
+  fill("game_audio_device", (chosen) => deviceOptions(0, chosen));
+  fill("mic_device", (chosen) => deviceOptions(1, chosen));
+  fill("monitor", (chosen) => monitorOptions(chosen));
+}
+const deviceOptions = (i, chosen) => [["", t("dev_default")], ...(devices ? devices[i] : []).map((d) => [d, d]),
+  ...(chosen && !(devices && devices[i].includes(chosen)) ? [[chosen, devices ? t("dev_missing", { d: chosen }) : chosen]] : [])];
+function monitorOptions(chosen) {
+  const opts = [["auto", t("mon_auto")], ...monitors.map((m) =>
+    [String(m.index), t("mon_label", { n: m.index + 1, w: m.width, h: m.height }) + (m.primary ? t("mon_primary") : "")])];
+  if (!opts.some(([v]) => v === String(chosen))) opts.push([String(chosen), `Monitor ${+chosen + 1}`]);
+  return opts;
+}
+/** The usual values of a setting and the one that is set (by hand in config.json, say). */
+const withValue = (usual, set) => [...new Set([...usual, ...(Number.isFinite(set) ? [set] : [])])].sort((a, b) => a - b);
 
 function themePicker() {
   const opts = [["system", t("theme_system")], ["dark", t("theme_dark")], ["light", t("theme_light")], ["oled", t("theme_oled")], ["nord", t("theme_nord")]];
@@ -1861,17 +2155,13 @@ function themePicker() {
 
 /** (Re)build the settings form in the current language. */
 function buildSettings() {
-  const cfg = state.cfg, [outs, ins] = devices;
+  cancelCapture();
+  const cfg = state.cfg;
   const packaged = !!(state.info && state.info.packaged);
-  const dev = (list, cur) => [["", t("dev_default")], ...list.map((d) => [d, d]),
-    ...(cur && !list.includes(cur) ? [[cur, t("dev_missing", { d: cur })]] : [])];
-  const secs = [15, 20, 30, 45, 60, 90, 120, 180, 300];
-  if (!secs.includes(cfg.clip_seconds)) secs.push(cfg.clip_seconds);
-  const longSecs = [60, 90, 120, 180, 300, 600];
-  if (!longSecs.includes(cfg.clip_seconds_long)) longSecs.push(cfg.clip_seconds_long);
-  const monOpts = [["auto", t("mon_auto")], ...monitors.map((m) =>
-    [String(m.index), t("mon_label", { n: m.index + 1, w: m.width, h: m.height }) + (m.primary ? t("mon_primary") : "")])];
-  if (!monitors.some((m) => m.index === cfg.monitor)) monOpts.push([String(cfg.monitor), `Monitor ${cfg.monitor + 1}`]);
+  const secs = withValue([15, 20, 30, 45, 60, 90, 120, 180, 300], cfg.clip_seconds);
+  const longSecs = withValue([60, 90, 120, 180, 300, 600], cfg.clip_seconds_long);
+  const days = (set) => withValue([0, 7, 14, 30, 60, 90], set).map((n) => [n, n ? t("after_days", { n }) : t("never")]);
+  const [never, ...later] = days(cfg.archive_days);
   const cs2 = state.info ? state.info.cs2 : "";
   const cs2Text = cs2 === "ok" ? t("cs2_ok") : cs2 === "missing" ? t("cs2_missing") : cs2 ? t("cs2_error", { e: cs2 }) : "";
   const hkBtn = (id) => `<button id="${id}" class="hotkey-btn"></button>`;
@@ -1899,20 +2189,20 @@ function buildSettings() {
       row("cliptool.log", "", `<button id="logs" class="ghost">${esc(t("logs"))}</button>`),
     ])) +
     section("capture", group(t("g_capture"), [
-      row(t("s_hotkey"), t("h_hotkey"), hkBtn("hotkey")),
-      row(t("s_clip_len"), "", sel("clip_seconds", secs.sort((a, b) => a - b).map((s) => [s, `${s} s`]), "narrow")),
-      row(t("s_hotkey_long"), t("h_hotkey_long"), hkBtn("hotkey_long")),
-      row(t("s_long_len"), "", sel("clip_seconds_long", longSecs.sort((a, b) => a - b).map((s) => [s, s >= 120 ? `${s / 60} min` : `${s} s`]), "narrow")),
-      row(t("s_hotkey_shot"), t("h_hotkey_shot"), hkBtn("hotkey_screenshot")),
-      row(t("s_hotkey_marker"), t("h_hotkey_marker"), hkBtn("hotkey_marker")),
-      row(t("s_hotkey_replay"), t("h_hotkey_replay"), hkBtn("hotkey_replay")),
+      row(t("s_hotkey"), t("h_hotkey"), hkBtn("hotkey"), "hotkey-row"),
+      row(t("s_clip_len"), "", sel("clip_seconds", secs.map((s) => [s, `${s} s`]), "narrow")),
+      row(t("s_hotkey_long"), t("h_hotkey_long"), hkBtn("hotkey_long"), "hotkey_long-row"),
+      row(t("s_long_len"), "", sel("clip_seconds_long", longSecs.map((s) => [s, s >= 120 ? `${s / 60} min` : `${s} s`]), "narrow")),
+      row(t("s_hotkey_shot"), t("h_hotkey_shot"), hkBtn("hotkey_screenshot"), "hotkey_screenshot-row"),
+      row(t("s_hotkey_marker"), t("h_hotkey_marker"), hkBtn("hotkey_marker"), "hotkey_marker-row"),
+      row(t("s_hotkey_replay"), t("h_hotkey_replay"), hkBtn("hotkey_replay"), "hotkey_replay-row"),
       row(t("s_replay_len"), "", sel("replay_seconds", [5, 10, 15, 20, 30].map((s) => [s, `${s} s`]), "narrow")),
       row(t("s_buffer"), t("h_buffer"), `<input id="buffer_seconds" type="number" min="30" max="1800" step="30" class="narrow"><span class="unit">s</span>`),
       row(t("s_buffer_mode"), "", sel("buffer_mode", [["auto", t("bm_auto")], ["ram", t("bm_ram")], ["disk", t("bm_disk")]]), "buffer-mode-row"),
       row(t("s_folder"), "", `<input id="output_dir" class="path">`),
     ]) +
     group(t("g_session"), [
-      row(t("s_hotkey_session"), t("h_hotkey_session"), hkBtn("hotkey_session")),
+      row(t("s_hotkey_session"), t("h_hotkey_session"), hkBtn("hotkey_session"), "hotkey_session-row"),
       row(t("s_session_auto"), t("h_session_auto"), sw("session_auto")),
       row(t("s_recap"), t("h_recap"), sw("session_recap")),
       row(t("s_recap_now"), t("h_recap_now"), `<span class="muted" id="recap-result"></span><button id="recap-now" class="ghost">${esc(t("bestof_now"))}</button>`),
@@ -1928,13 +2218,14 @@ function buildSettings() {
       row(t("s_voice"), t("h_voice"), sw("voice_command"), "voice-row"),
     ])) +
     section("video", group(t("g_video"), [
-      row(t("s_monitor"), "", `${sel("monitor", monOpts)}<button id="preview" class="ghost">${esc(t("preview"))}</button>`),
+      row(t("s_monitor"), "", `${sel("monitor", monitorOptions(cfg.monitor))}<button id="preview" class="ghost">${esc(t("preview"))}</button>`),
       row(t("s_window"), t("h_window"), sw("capture_window")),
-      row(t("s_fps"), "", sel("fps", [30, 60, 120, 144, 165, 240].map((f) => [f, `${f} FPS`]), "narrow")),
+      row(t("s_fps"), "", sel("fps", withValue([30, 60, 120, 144, 165, 240], cfg.fps).map((f) => [f, `${f} FPS`]), "narrow")),
       row(t("s_format"), "", sel("codec", [["h264", t("codec_h264")], ["hevc", t("codec_hevc")], ["av1", t("codec_av1")]])),
       row(t("s_encoder"), "", sel("encoder", [["auto", t("enc_auto")], ["nvenc", "NVIDIA NVENC"], ["amf", "AMD AMF"], ["qsv", "Intel Quick Sync"], ["cpu", t("enc_cpu")]])),
       row(t("s_quality"), "", `<span class="muted" id="quality-label"></span><input type="range" id="quality" min="14" max="34" style="direction: rtl">`),
       row(t("s_bitrate"), t("h_bitrate_auto"), `<label class="muted" style="display:flex;gap:8px;align-items:center">${esc(t("bitrate_auto"))}${sw("bitrate_auto")}</label><input id="max_bitrate_mbps" type="number" min="5" max="${MAX_MBPS}" step="5" class="narrow"><span class="unit">Mbit/s</span>`, "bitrate-row"),
+      row(t("s_cost"), "", `<button id="save-space" class="ghost">${esc(t("save_space"))}</button>`, "cost-row"),
       row(t("s_mouse"), "", sw("draw_mouse")),
       row(t("s_perf_data"), t("h_perf_data"), sw("perf_data")),
       row(t("s_perf"), t("h_perf"), sel("perf_profile", [["performance", t("perf_performance")], ["balanced", t("perf_balanced")], ["quality", t("perf_quality")]])),
@@ -1943,10 +2234,10 @@ function buildSettings() {
     section("audio", group(t("g_audio"), [
       row(t("s_game"), t("h_game"), sw("game_audio")),
       row(t("s_audio_source"), t("h_audio_source"), sel("audio_source", [["apps", t("as_apps")], ["system", t("as_system")]]), "audio-source-row"),
-      row(t("s_out"), "", sel("game_audio_device", dev(outs, cfg.game_audio_device)), "out-device-row"),
+      row(t("s_out"), "", sel("game_audio_device", deviceOptions(0, cfg.game_audio_device)), "out-device-row"),
       row(t("s_vol"), "", `<span class="muted" id="game_volume-label"></span><input type="range" id="game_volume" min="0" max="200">`),
       row(t("s_mic"), "", sw("mic")),
-      row(t("s_mic_dev"), "", sel("mic_device", dev(ins, cfg.mic_device))),
+      row(t("s_mic_dev"), "", sel("mic_device", deviceOptions(1, cfg.mic_device))),
       row(t("s_vol"), "", `<span class="muted" id="mic_volume-label"></span><input type="range" id="mic_volume" min="0" max="200">`),
       row(t("s_denoise"), t("h_denoise"), sel("mic_denoise", [["off", t("dn_off")], ["normal", t("dn_normal")], ["strong", t("dn_strong")]], "narrow")),
       row(t("s_tracks"), t("h_tracks3"), sw("separate_tracks")),
@@ -1956,7 +2247,7 @@ function buildSettings() {
       row(t("s_stream_server"), t("h_stream_server"), `<input id="stream_server" class="path" placeholder="rtmp://…" spellcheck="false">`, "stream-server-row"),
       row(t("s_stream_key"), t("h_stream_key"), `<input id="stream_key" type="password" class="path key" autocomplete="off" spellcheck="false"><button id="stream-key-show" class="icon-btn" title="${esc(t("stream_key_show"))}"><i>&#xE7B3;</i></button>`),
       row(t("s_stream_quality"), t("h_stream_quality"), sel("stream_height", [], "tiny") + sel("stream_fps", [], "tiny") + sel("stream_bitrate_kbps", [], "tiny"), "stream-quality-row"),
-      row(t("s_hotkey_stream"), t("h_hotkey_stream"), hkBtn("hotkey_stream")),
+      row(t("s_hotkey_stream"), t("h_hotkey_stream"), hkBtn("hotkey_stream"), "hotkey_stream-row"),
       row(t("s_twitch_channel"), t("h_twitch_channel"), `<input id="twitch_channel" class="narrow" style="width:200px" spellcheck="false" placeholder="${esc(t("twitch_channel_ph"))}">`, "twitch-row"),
       row(t("s_overlay_chat"), t("h_overlay_chat"), sel("overlay_chat_pos", [["bl", t("pos_bl")], ["br", t("pos_br")], ["tl", t("pos_tl")], ["tr", t("pos_tr")]], "mid") + sw("overlay_chat"), "overlay-chat-row"),
       row(t("s_overlay_alerts"), t("h_overlay_alerts"), sw("overlay_alerts"), "overlay-alerts-row"),
@@ -1981,9 +2272,9 @@ function buildSettings() {
       row(t("s_wm_pos"), "", sel("watermark_pos", [["tl", t("pos_tl")], ["tr", t("pos_tr")], ["bl", t("pos_bl")], ["br", t("pos_br")]], "narrow")),
     ])) +
     section("storage", group(t("g_storage"), [
-      row(t("s_cleanup_days"), "", sel("cleanup_days", [[0, t("never")], ...[7, 14, 30, 60, 90].map((n) => [n, t("after_days", { n })])], "narrow")),
-      row(t("s_cleanup_gb"), t("h_cleanup"), sel("cleanup_max_gb", [[0, t("unlimited")], ...[10, 25, 50, 100, 250].map((n) => [n, `${n} GB`])], "narrow")),
-      row(t("s_archive"), t("h_archive"), sel("archive_days", [[0, t("never")], ...[7, 14, 30, 60, 90].map((n) => [n, t("after_days", { n })])], "narrow")),
+      row(t("s_cleanup_days"), "", sel("cleanup_days", days(cfg.cleanup_days), "narrow")),
+      row(t("s_cleanup_gb"), t("h_cleanup"), sel("cleanup_max_gb", withValue([0, 10, 25, 50, 100, 250], cfg.cleanup_max_gb).map((n) => [n, n ? `${n} GB` : t("unlimited")]), "narrow")),
+      row(t("s_archive"), t("h_archive"), sel("archive_days", [never, ["game", t("after_game")], ...later], "mid"), "archive-row"),
       row(t("s_archive_favs"), "", sw("archive_favorites")),
       row(t("s_archive_now"), t("h_archive_now"), `<span class="muted" id="archive-result"></span><button id="archive-now" class="ghost">${esc(t("archive_now"))}</button>`),
       row("", "", `<span class="muted" id="cleanup-result"></span><button id="cleanup-now" class="ghost">${esc(t("cleanup_now"))}</button>`),
@@ -2005,12 +2296,14 @@ function buildSettings() {
     const f = e.target.files[0];
     e.target.value = "";
     if (!f) return;
-    const p = await uploadFile("store_watermark", f);
-    if (p == null) return;
-    if (state.info) state.info.watermark_file = p;
+    // It is stored with "Apply": until then "Discard" goes back to the picture before.
+    const url = await new Promise((res) => { const r = new FileReader(); r.onload = r.onerror = () => res(r.result); r.readAsDataURL(f); });
+    if (!url) return;
+    pickedMark = { file: f, url };
     showWatermarkPreview();
     setDirty(true);
   };
+  $("#save-space").onclick = saveSpace;
   $("#preview").onclick = previewMonitor;
   $("#sound-test").onclick = () => invoke("test_sound", { volume: +$("#sound_volume").value });
   $("#stream-key-show").onclick = () => {
@@ -2021,14 +2314,13 @@ function buildSettings() {
   for (const id of Object.keys(hotkeys)) $(`#${id}`).onclick = () => captureHotkey(id);
   $$("#settings-groups .chip-opt").forEach((b) => (b.onclick = () => { b.classList.toggle("on"); setDirty(true); }));
   $("#recap-now").onclick = async () => {
-    const btn = $("#recap-now"), out = $("#recap-result");
+    const btn = $("#recap-now"), out = $("#recap-result"), from = place();
     btn.disabled = true;
     out.textContent = t("bestof_making");
     try {
       const p = await invoke("make_recap");
       out.textContent = "";
-      await loadClips();
-      openClip(p);
+      await showResult(p, from, t("exported", { f: p.split("\\").pop() }));
     } catch (e) { out.textContent = String(e); }
     btn.disabled = false;
   };
@@ -2045,14 +2337,13 @@ function buildSettings() {
   };
   $("#remote-qr").onclick = () => showRemote();
   $("#bestof-now").onclick = async () => {
-    const btn = $("#bestof-now"), out = $("#bestof-result");
+    const btn = $("#bestof-now"), out = $("#bestof-result"), from = place();
     btn.disabled = true;
     out.textContent = t("bestof_making");
     try {
       const p = await invoke("make_bestof");
       out.textContent = "";
-      await loadClips();
-      openClip(p);
+      await showResult(p, from, t("exported", { f: p.split("\\").pop() }));
     } catch (e) { out.textContent = String(e); }
     btn.disabled = false;
   };
@@ -2071,6 +2362,7 @@ function buildSettings() {
 }
 /** Show one page of the settings (and end a search in them). */
 function showSection(id) {
+  cancelCapture();
   state.section = id;
   $("#set-search").value = "";
   findSettings();
@@ -2107,11 +2399,21 @@ function markTheme() {
   $$(".theme-opt").forEach((b) => b.classList.toggle("active", b.dataset.themeValue === themeValue));
 }
 
+/** Choose `value` in a list, also if it is none of the usual ones: an empty list would be saved as 0 or nothing. */
+function choose(el, value) {
+  el.value = value;
+  if (el.value !== String(value)) {
+    el.add(new Option(String(value), value));
+    el.value = value;
+  }
+}
 function fillSettings() {
+  cancelCapture();
   const c = state.cfg;
+  const set = (k) => { const el = $(`#${k}`); if (el.tagName === "SELECT") choose(el, c[k] ?? ""); else el.value = c[k] ?? ""; };
   for (const k of ["language", "clip_seconds", "clip_seconds_long", "buffer_seconds", "output_dir", "fps", "codec", "encoder",
     "quality", "max_bitrate_mbps", "game_audio_device", "mic_device", "discord_webhook", "cleanup_days", "cleanup_max_gb",
-    "buffer_mode", "perf_profile", "audio_source", "mic_denoise", "stream_service", "stream_server", "stream_key", "share_host"]) $(`#${k}`).value = c[k] ?? "";
+    "buffer_mode", "perf_profile", "audio_source", "mic_denoise", "stream_service", "stream_server", "stream_key", "share_host"]) set(k);
   // A value set by hand in config.json that is not in the list: the nearest one.
   $("#replay_seconds").value = [5, 10, 15, 20, 30].reduce((best, x) => (Math.abs(x - c.replay_seconds) < Math.abs(best - c.replay_seconds) ? x : best), 5);
   fillStreamQuality(c);
@@ -2120,23 +2422,22 @@ function fillSettings() {
     "overlay", "windows_notices", "auto_clips", "capture_window", "separate_tracks", "bestof_weekly", "watermark", "hdr_tonemap", "session_auto",
     "voice_command", "overlay_chat", "overlay_alerts", "perf_data", "session_recap", "montage_beats", "archive_favorites",
     "remote_enabled", "away_enabled", "away_control"]) $(`#${k}`).checked = !!c[k];
-  for (const k of ["twitch_channel", "overlay_text", "overlay_chat_pos", "archive_days", "relay_code"]) $(`#${k}`).value = c[k] ?? "";
+  for (const k of ["twitch_channel", "overlay_text", "overlay_chat_pos", "archive_days", "relay_code"]) set(k);
+  if (c.archive_days && c.archive_after_game) $("#archive_days").value = "game";
   if ($("#update_check")) $("#update_check").checked = c.update_check;
   $("#watermark_kind").value = c.watermark_image ? "image" : "text";
   $("#watermark_text").value = c.watermark_text || "";
-  $("#watermark_pos").value = c.watermark_pos || "br";
-  $("#montage_transition").value = c.montage_transition || "fade";
-  $("#montage_music_volume").value = Math.round((c.montage_music_volume ?? 0.5) * 100);
-  $("#montage_game_volume").value = Math.round((c.montage_game_volume ?? 0.8) * 100);
-  musicName = c.montage_music || "";
-  showMusic("set", musicName);
+  choose($("#watermark_pos"), c.watermark_pos || "br");
+  fillMontage();
+  pickedMark = null;
   showWatermarkPreview();
-  $("#monitor").value = c.monitor_auto ? "auto" : String(c.monitor);
+  choose($("#monitor"), c.monitor_auto ? "auto" : c.monitor);
+  fillDevices();
   $("#riot_name").value = c.riot_name || "";
   for (const [game, list] of [["cs2", c.auto_cs2 || []], ["lol", c.auto_lol || []], ["valorant", c.auto_valorant || []]]) {
     $$(`.chips[data-game="${game}"] .chip-opt`).forEach((b) => b.classList.toggle("on", list.includes(b.dataset.cat)));
   }
-  if ($("#autostart")) $("#autostart").checked = autostartSaved;
+  showAutostart();
   $("#game_volume").value = Math.round(c.game_volume * 100);
   $("#sound_volume").value = c.sound_volume ?? 60;
   $("#mic_volume").value = Math.round(c.mic_volume * 100);
@@ -2154,6 +2455,16 @@ function fillSettings() {
   markTheme();
   updateLabels();
   setDirty(false);
+}
+
+/** Transition, music and levels of montages (the dialog before a montage changes them too). */
+function fillMontage() {
+  const c = state.cfg;
+  choose($("#montage_transition"), c.montage_transition || "fade");
+  $("#montage_music_volume").value = Math.round((c.montage_music_volume ?? 0.5) * 100);
+  $("#montage_game_volume").value = Math.round((c.montage_game_volume ?? 0.8) * 100);
+  musicName = c.montage_music || "";
+  showMusic("set", musicName);
 }
 
 /** Size of the monitor the bitrate is computed for (auto = main monitor until a game runs). */
@@ -2184,13 +2495,16 @@ function updateLabels() {
   br.disabled = auto;
   if (auto) { const m = bitrateMonitor(); br.value = autoBitrate(+$("#fps").value, m.width, m.height); }
   $("#bitrate-row-hint").textContent = auto ? t("h_bitrate_auto") : t("h_bitrate");
-  // Memory the buffer needs (same estimate as buffer::estimate_bytes in Rust).
-  const secs = Math.max(30, parseInt($("#buffer_seconds").value, 10) || 0), mbps = Math.max(5, +br.value || 0);
-  const need = (mbps * 1e6 / 8 + 40000) * secs * 1.15;
-  const mode = $("#buffer_mode").value;
+  // Memory the buffer needs (same estimate as buffer::estimate_bytes in Rust; it holds at least one clip, see fix_buffer).
+  const clip = +$("#clip_seconds").value || 0, long = +$("#clip_seconds_long").value || 0;
+  const secs = Math.max(30, parseInt($("#buffer_seconds").value, 10) || 0, clip, long), mbps = Math.min(MAX_MBPS, Math.max(5, +br.value || 0));
+  const perSecond = mbps * 1e6 / 8 + 40000, need = perSecond * secs * 1.15;
+  const mode = $("#buffer_mode").value, ram = bufferInRam(mode, need);
   const hint = mode === "disk" ? t("h_bm_disk") : mode === "ram" ? t("h_bm_ram", { mb: fmtInt(Math.round(need / 1e6)) })
-    : need <= 2e9 ? t("h_bm_auto", { mb: fmtInt(Math.round(need / 1e6)) }) : t("h_bm_auto_big", { mb: fmtInt(Math.round(need / 1e6)) });
+    : ram !== false ? t("h_bm_auto", { mb: fmtInt(Math.round(need / 1e6)) }) : t("h_bm_auto_big", { mb: fmtInt(Math.round(need / 1e6)) });
   setHint("buffer-mode-row", hint);
+  setHint("cost-row", t("cost", { mb: fmtInt(Math.round((perSecond * clip) / 1e6)), s: clip, gb: fmtNum(Math.max(0.1, Math.round(need / 1e8) / 10)) }) +
+    (ram === null ? "" : ` ${t(ram ? "cost_ram" : "cost_disk")}`));
   const ownServer = $("#stream_service").value === "custom";
   $("#stream-server-row").classList.toggle("hidden", !ownServer);
   fillStreamQuality();
@@ -2201,10 +2515,46 @@ function updateLabels() {
   $("#remote-qr").disabled = !($("#remote_enabled").checked && state.cfg && state.cfg.remote_enabled);
   for (const id of ["#away_enabled", "#relay_code"]) $(id).disabled = !$("#remote_enabled").checked;
   $("#away_control").disabled = !($("#remote_enabled").checked && $("#away_enabled").checked);
-  $("#archive_favorites").disabled = $("#archive_days").value === "0";
+  const archive = $("#archive_days").value;
+  $("#archive_favorites").disabled = archive === "0";
+  setHint("archive-row", t(archive === "game" ? "h_archive_game" : "h_archive"));
   $("#audio_source").disabled = !$("#game_audio").checked;
   $("#mic_denoise").disabled = !$("#mic").checked;
   voiceHint();
+  hotkeyHints();
+}
+/** Is the buffer kept in memory? Same rule as buffer::use_ram in Rust; null: depends on how much this PC has. */
+function bufferInRam(mode, need) {
+  if (mode === "disk") return false;
+  if (mode === "auto" && need > 4e8) return false;
+  const mb = state.info ? state.info.ram_mb : undefined;
+  if (mb === undefined) return mode === "ram" ? true : null;
+  return !mb || need <= (mb * 1e6) / (mode === "ram" ? 2 : 16);
+}
+/** Fill in what takes less space. Nothing is saved: the user sees the changes and applies (or discards) them. */
+function saveSpace() {
+  const m = bitrateMonitor(), auto = autoBitrate(+$("#fps").value, m.width, m.height);
+  if ($("#codec").value !== "av1") $("#codec").value = "hevc";
+  $("#quality").value = 26;
+  // Up to 1080p60 at most 40 Mbit/s, above that 60 % of the automatic value (and never more than that one).
+  $("#bitrate_auto").checked = false;
+  $("#max_bitrate_mbps").value = Math.min(auto, Math.max(40, Math.round((auto * 0.6) / 5) * 5));
+  // (Not the archive: that makes the clips there are already smaller, for good. Who wants it, sets it.)
+  updateLabels();
+  setDirty(true);
+  toast(t("save_space_done"));
+}
+/** Hotkeys another program has taken, in red (the message names them as they are in the settings). */
+function hotkeyHints() {
+  if (!state.cfg || !$("#hotkey-row")) return;
+  const err = (state.info && state.info.hotkey_error) || "", ids = Object.keys(hotkeys);
+  const taken = ids.filter((id) => state.cfg[id] && hotkeys[id] === state.cfg[id] && (err.includes(`„${state.cfg[id]}“`) || err.includes(`“${state.cfg[id]}”`)));
+  const known = ids.some((id) => state.cfg[id] && err.includes(state.cfg[id]));
+  for (const id of ids) {
+    const bad = taken.includes(id) ? t("hotkey_taken") : !known && id === "hotkey" ? err : "";
+    setHint(`${id}-row`, bad || t(id === "hotkey_screenshot" ? "h_hotkey_shot" : `h_${id}`));
+    $(`#${id}-row-hint`).classList.toggle("error", !!bad);
+  }
 }
 /** Voice command row: whether it listens, or what went wrong. */
 function voiceHint() {
@@ -2234,6 +2584,7 @@ function setDirty(d) {
   $("#apply-bar").classList.toggle("hidden", !d); // only there when there is something to apply
   $("#revert").classList.toggle("hidden", !d);
   $("#dirty").textContent = d ? t("unsaved") : t("saved_all");
+  noteBusy();
 }
 
 function collect() {
@@ -2274,7 +2625,9 @@ function collect() {
     perf_data: $("#perf_data").checked,
     session_recap: $("#session_recap").checked,
     montage_beats: $("#montage_beats").checked,
-    archive_days: n("archive_days"),
+    // ("Right after the game" is the shortest time; a longer one set by hand stays.)
+    archive_days: $("#archive_days").value !== "game" ? n("archive_days") : (state.cfg.archive_after_game && state.cfg.archive_days) || 1,
+    archive_after_game: $("#archive_days").value === "game",
     archive_favorites: $("#archive_favorites").checked,
     remote_enabled: $("#remote_enabled").checked,
     away_enabled: $("#away_enabled").checked,
@@ -2292,7 +2645,8 @@ function collect() {
     encoder: $("#encoder").value,
     quality: n("quality"),
     bitrate_auto: $("#bitrate_auto").checked,
-    max_bitrate_mbps: Math.min(MAX_MBPS, Math.max(5, n("max_bitrate_mbps"))),
+    // (Automatic: the field shows the computed value, the own one stays for later.)
+    max_bitrate_mbps: $("#bitrate_auto").checked ? state.cfg.max_bitrate_mbps : Math.min(MAX_MBPS, Math.max(5, n("max_bitrate_mbps"))),
     draw_mouse: $("#draw_mouse").checked,
     game_audio: $("#game_audio").checked,
     game_audio_device: $("#game_audio_device").value,
@@ -2335,7 +2689,7 @@ async function checkUpdateNow() {
     const v = await invoke("check_update");
     out.textContent = v ? t("upd_found", { v }) : t("upd_none");
     await refreshInfo();
-    if (v) confirmUpdate();
+    if (v && !closeModal && state.view === "settings") confirmUpdate(800); // (elsewhere the box in the sidebar says it)
   } catch (e) {
     out.textContent = t("upd_failed", { e });
   }
@@ -2343,8 +2697,17 @@ async function checkUpdateNow() {
 }
 
 $("#apply").onclick = async () => {
-  const cfg = collect(), autostart = $("#autostart") ? $("#autostart").checked : autostartSaved;
-  try { await run("apply_settings", { cfg, autostart }); } catch { return; }
+  const cfg = collect();
+  let autostart = $("#autostart") && autostartSaved !== null ? $("#autostart").checked : autostartSaved;
+  try {
+    if (autostart === null) autostart = await run("get_autostart");
+    if (pickedMark) {
+      const p = await uploadFile("store_watermark", pickedMark.file);
+      if (p == null) return;
+      if (state.info) state.info.watermark_file = p;
+    }
+    await run("apply_settings", { cfg, autostart });
+  } catch { return; }
   state.cfg = await invoke("get_config");
   autostartSaved = autostart;
   await refreshInfo();           // picks up language and theme
@@ -2354,21 +2717,40 @@ $("#apply").onclick = async () => {
   if (search) { $("#set-search").value = search; findSettings(); }
   $(".settings-scroll").scrollTop = scroll;
   loadClips();                   // dates and "other" group in the new language
-  toast(t("settings_saved"));
+  // Applying has registered the hotkeys: whether that worked counts more than that the settings are saved.
+  if (state.info.hotkey_error) toast(state.info.hotkey_error, { error: true }); else toast(t("settings_saved"));
 };
 $("#revert").onclick = fillSettings;
 
-async function captureHotkey(id) {
+/** The hotkey field that waits for a key: { id, onKey }. Meanwhile no hotkey works. */
+let capture = null;
+let captureCalls = Promise.resolve();
+/** (One call after the other: the last one decides whether the hotkeys work.) */
+const hotkeysOff = (active) => (captureCalls = captureCalls.then(() => invoke("hotkey_capture", { active })).catch(() => {}));
+const showHotkey = (id) => { const btn = $(`#${id}`); btn.classList.remove("capturing"); btn.textContent = hotkeys[id] ? fmtHotkey(hotkeys[id]) : "–"; };
+/** No key any more: the field shows what is set and the hotkeys work again. */
+function cancelCapture() {
+  if (!capture) return;
+  const { id, onKey } = capture;
+  capture = null;
+  document.removeEventListener("keydown", onKey, true);
+  if ($(`#${id}`)) showHotkey(id);
+  hotkeysOff(false);
+}
+document.addEventListener("pointerdown", (e) => capture && !e.target.closest(`#${capture.id}`) && cancelCapture(), true);
+
+function captureHotkey(id) {
+  cancelCapture();
   const btn = $(`#${id}`);
   btn.classList.add("capturing");
   btn.textContent = t("hotkey_press");
-  await invoke("hotkey_capture", { active: true });
+  hotkeysOff(true);
   const named = { " ": "space", pageup: "pageup", pagedown: "pagedown", home: "home", end: "end", insert: "insert",
     delete: "delete", printscreen: "print", pause: "pause", scrolllock: "scrolllock", arrowleft: "left",
     arrowright: "right", arrowup: "up", arrowdown: "down" };
   const numpadCodes = { NumpadAdd: "numadd", NumpadSubtract: "numsub", NumpadMultiply: "nummul",
     NumpadDivide: "numdiv", NumpadDecimal: "numdec", NumpadComma: "numdec", NumpadEnter: "numenter" };
-  const onKey = async (e) => {
+  const onKey = (e) => {
     e.preventDefault();
     e.stopPropagation();
     const k = e.key.toLowerCase();
@@ -2384,16 +2766,15 @@ async function captureHotkey(id) {
     else if (/^Digit\d$/.test(e.code)) name = e.code.slice(5);
     else if (named[k]) name = named[k];
     if (name === null) return;
-    document.removeEventListener("keydown", onKey, true);
     if (name) {
       const mods = [e.ctrlKey && "ctrl", e.altKey && "alt", e.shiftKey && "shift", e.metaKey && "win"].filter(Boolean);
       const combo = name === "-" ? "" : [...mods, name].join("+");
       if (combo !== hotkeys[id]) { hotkeys[id] = combo; setDirty(true); }
     }
-    btn.classList.remove("capturing");
-    btn.textContent = hotkeys[id] ? fmtHotkey(hotkeys[id]) : "–";
-    await invoke("hotkey_capture", { active: false });
+    cancelCapture();
+    hotkeyHints();
   };
+  capture = { id, onKey };
   document.addEventListener("keydown", onKey, true);
 }
 
@@ -2414,7 +2795,7 @@ async function previewMonitor() {
 // ------------------------------------------------------------------- 2.7
 const TRANSITIONS = ["fade", "fadewhite", "zoomin", "slideleft", "circleopen", "mix", "cut"];
 const transitionSelect = (id) => sel(id, TRANSITIONS.map((v) => [v, t("tr_" + v)]));
-const fmtInt = (n) => Number(n).toLocaleString(locale());
+const fmtInt = (n) => format("number").format(Number(n));
 
 /** File picker for the montage music; settings ("set") and montage dialog ("mt") have their own. */
 function musicPicker(p) {
@@ -2451,31 +2832,35 @@ function wireMusic(p, get, set, onError = null) {
  *  Errors go to `onError(text)` if given, else into a dialog. */
 async function uploadFile(cmd, file, onError = null) {
   if (onError) onError("");
-  toast(t("upload_busy"), true);
+  const job = working(t("upload_busy"));
   try {
-    const data = new Uint8Array(await file.arrayBuffer());
-    const r = await invoke(cmd, data, { headers: { "x-name": encodeURIComponent(file.name) } });
-    $("#toast").classList.add("hidden");
-    return r;
+    return await holdPage(async () => {
+      const data = new Uint8Array(await file.arrayBuffer());
+      return invoke(cmd, data, { headers: { "x-name": encodeURIComponent(file.name) } });
+    });
   } catch (e) {
-    $("#toast").classList.add("hidden");
+    job.end();
     if (onError) onError(String(e));
     else await modal({ title: t("error"), body: String(e), cancel: null });
     return null;
-  }
+  } finally { job.end(); }
 }
 
 function showWatermarkPreview() {
   const img = $("#wm-preview"), file = state.info && state.info.watermark_file;
   if (!img) return;
-  img.classList.toggle("hidden", !file);
-  $("#wm-none").classList.toggle("hidden", !!file);
-  if (file) img.src = `${fileUrl(file)}?t=${Date.now()}`;
+  img.classList.toggle("hidden", !file && !pickedMark);
+  $("#wm-none").classList.toggle("hidden", !!file || !!pickedMark);
+  if (pickedMark) img.src = pickedMark.url;
+  else if (file) img.src = `${fileUrl(file)}?t=${Date.now()}`;
 }
 
 /** Transition and music before a montage; the choice is saved for the next one and the best-of. */
 async function montageDialog(n) {
+  if (closeModal) return false;
+  if (!state.cfg) state.cfg = await run("get_config").catch(() => null);
   const c = state.cfg;
+  if (!c || closeModal) return false; // (another dialog may have come meanwhile)
   let chosen = c.montage_music || "";
   const box = document.createElement("div");
   box.className = "fx-form montage-form";
@@ -2487,9 +2872,9 @@ async function montageDialog(n) {
     <div class="form-error hidden" id="mt-error"></div>
     <div class="hint">${esc(t("h_music"))}</div>`;
   const shown = modal({ title: t("montage_title"), body: box, ok: t("montage_ok") });
-  const showError = (text) => { const el = $("#mt-error"); el.textContent = text; el.classList.toggle("hidden", !text); };
-  $("#mt-transition").value = c.montage_transition || "fade";
-  const mv = $("#mt-mvol"), gv = $("#mt-gvol");
+  const showError = (text) => { const el = box.querySelector("#mt-error"); el.textContent = text; el.classList.toggle("hidden", !text); };
+  choose(box.querySelector("#mt-transition"), c.montage_transition || "fade");
+  const mv = box.querySelector("#mt-mvol"), gv = box.querySelector("#mt-gvol");
   mv.value = Math.round((c.montage_music_volume ?? 0.5) * 100);
   gv.value = Math.round((c.montage_game_volume ?? 0.8) * 100);
   const upd = () => {
@@ -2502,9 +2887,10 @@ async function montageDialog(n) {
   if (!(await shown)) return false;
   try {
     state.cfg = await run("save_montage_options", {
-      transition: $("#mt-transition").value, music: chosen, musicVolume: mv.value / 100, gameVolume: gv.value / 100 });
+      transition: box.querySelector("#mt-transition").value, music: chosen, musicVolume: mv.value / 100, gameVolume: gv.value / 100 });
   } catch { return false; }
-  if ($("#apply").disabled && $("#language")) fillSettings(); // the settings show the new choice, unless they have unsaved edits
+  // The settings show the new choice (otherwise the next "Apply" would take it back); unsaved edits stay.
+  if ($("#language")) { fillMontage(); updateLabels(); }
   return true;
 }
 
@@ -2560,11 +2946,11 @@ $("#hl-btn").onclick = async (ev) => {
   if (hl.path === path && hl.list.length) { ev.stopPropagation(); return highlightMenu(); }
   const btn = $("#hl-btn");
   btn.disabled = true;
-  toast(t("hl_busy"), true);
-  let list = null;
-  try { list = await run("find_highlights", { path }); } catch {}
+  const job = working(t("hl_busy"));
+  const list = await run("find_highlights", { path }, job).catch(() => null);
+  job.end();
   btn.disabled = false;
-  if (list === null || state.current !== path) return $("#toast").classList.add("hidden");
+  if (list === null || place() !== `player|${path}`) return;
   hl.list = list;
   hl.path = path;
   drawMarks();
@@ -2613,20 +2999,20 @@ async function autoSubtitles(lang) {
   if (!(await invoke("subtitle_model_ready"))) {
     if (!(await modal({ title: t("as_model_title"), body: t("as_model_body"), ok: t("as_model_ok") }))) return;
     btn.disabled = true;
-    toast(t("as_loading", { p: 0 }), true);
-    const stop = await T.event.listen("model-progress", (e) => toast(t("as_loading", { p: e.payload }), true));
-    let ok = true;
-    try { await run("download_subtitle_model"); } catch { ok = false; }
+    const load = working(t("as_loading", { p: 0 }));
+    const stop = await T.event.listen("model-progress", (e) => load.set(t("as_loading", { p: e.payload })));
+    const ok = await run("download_subtitle_model", {}, load).then(() => true, () => false);
+    load.end();
     stop();
     btn.disabled = false;
-    if (!ok) return $("#toast").classList.add("hidden");
+    if (!ok) return;
   }
   btn.disabled = true;
-  toast(t("as_working"), true);
-  let srt = null;
-  try { srt = await run("auto_subtitles", { path, lang }); } catch {}
+  const job = working(t("as_working"));
+  const srt = await run("auto_subtitles", { path, lang }, job).catch(() => null);
+  job.end();
   btn.disabled = false;
-  if (srt === null || state.current !== path) return $("#toast").classList.add("hidden");
+  if (srt === null || place() !== `player|${path}`) return;
   const subs = parseSrt(srt).filter((s) => s.start < tl.dur).map((s) => ({ ...s, end: Math.min(s.end, tl.dur) }));
   if (!subs.length) return toast(t("as_none"));
   fx.list.push(...subs);
@@ -2649,7 +3035,7 @@ async function loadStats() {
   let s;
   try { s = await invoke("get_stats"); } catch (e) { setHtml(body, esc(e)); return; }
   if (state.view !== "stats") return;
-  $("#stats-sub").textContent = t("st_updated", { t: new Date().toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" }) });
+  $("#stats-sub").textContent = t("st_updated", { t: format("time").format(new Date()) });
   if (!s.clips && !s.screenshots) {
     setHtml(body, `<div class="stats-empty"><div class="empty-icon"><i>&#xE9D2;</i></div><p>${esc(t("st_empty"))}</p></div>`);
     return;
@@ -2818,15 +3204,16 @@ function renderQuick() {
   const replay = $("#replay-btn");
   replay.disabled = i.state !== "running";
   setTitle(replay, t("q_replay_tip") + (i.hotkey_replay ? ` (${fmtHotkey(i.hotkey_replay)})` : ""));
-  if (state.view === "settings") voiceHint();
+  if (state.view === "settings") { voiceHint(); hotkeyHints(); }
 }
 $("#session-btn").onclick = () => invoke("session_toggle").then(() => setTimeout(refreshInfo, 300));
 $("#stream-btn").onclick = async () => {
   if (state.info && !state.info.streaming && state.cfg && !state.cfg.stream_key && state.cfg.stream_service !== "custom") {
     // No key yet: straight to the stream settings.
     await leavePlayerTo("settings");
-    const k = $("#stream_key");
     state.section = "stream";
+    await needSettings();
+    const k = $("#stream_key");
     if (k) {
       showSection("stream"); k.scrollIntoView({ block: "center" }); k.focus(); }
   }
@@ -2899,8 +3286,8 @@ $("#fx-sound-file").onchange = async (e) => {
   const f = e.target.files[0];
   e.target.value = "";
   if (!f) return;
-  const sound = await uploadFile("store_sound", f);
-  if (sound) addSound(sound, fx.soundAt ?? now());
+  const from = place(), sound = await uploadFile("store_sound", f);
+  if (sound && place() === from) addSound(sound, fx.soundAt ?? now());
 };
 
 $("#fx-reverse").onclick = () => {
@@ -2954,13 +3341,15 @@ $("#fx-sticker").onclick = async () => {
     finish();
   };
   await shown;
+  $("#fx-sticker-file").onchange = null;
   if (!picked) return;
-  const size = +box.querySelector(".st-size").value;
-  let name = picked.name;
-  if (picked.emoji) name = await emojiSticker(picked.emoji);
-  if (picked.file) name = await uploadFile("store_sticker", picked.file);
-  if (!name) return;
-  await refreshStickers();
+  const size = +box.querySelector(".st-size").value, from = place();
+  const name = await holdPage(async () => {
+    const n = picked.emoji ? await emojiSticker(picked.emoji) : picked.file ? await uploadFile("store_sticker", picked.file) : picked.name;
+    if (n) await refreshStickers();
+    return n;
+  });
+  if (!name || place() !== from) return;
   addFx({ kind: "sticker", start: range[0], end: range[1], image: name, x: 0.5, y: 0.4, size, ...(picked.emoji ? { emoji: picked.emoji } : {}) });
   if (now() < range[0] || now() >= range[1]) seekTo(range[0]);
 };
@@ -3015,22 +3404,24 @@ async function shareLink(path) {
   }
   stopHover();
   const [start, end] = exportRange(path);
-  toast(t("share_preparing"), true);
+  const job = working(t("share_preparing"));
   const stop = await T.event.listen("share-progress", (e) =>
-    toast(e.payload < 0 ? t("share_preparing") : t("share_uploading", { p: e.payload }), true));
-  let link = null;
-  try { link = await run("share_link", { path, start, end }); } catch {}
+    job.set(e.payload < 0 ? t("share_preparing") : t("share_uploading", { p: e.payload })));
+  const res = await run("share_link", { path, start, end }, job).catch(() => null);
   stop();
-  $("#toast").classList.add("hidden");
-  if (!link) return;
+  job.end();
+  if (!res) return;
+  // The link alone, or with whether it could be copied.
+  const { link, copied = true } = typeof res === "string" ? { link: res } : res;
   const box = document.createElement("div");
-  box.innerHTML = `<p>${esc(t("share_done_body"))}</p><p class="share-url"></p><div class="share-actions">
-    <button class="ghost sh-copy"><i>&#xE8C8;</i>${esc(t("share_copy"))}</button>
+  box.innerHTML = `<p>${esc(t(copied ? "share_done_body" : "share_nocopy_body"))}</p><p class="share-url"></p><div class="share-actions">
+    <button class="ghost sh-copy"><i>&#xE8C8;</i>${esc(t(copied ? "share_copy" : "share_copy_first"))}</button>
     <button class="ghost sh-open"><i>&#xE774;</i>${esc(t("share_open"))}</button></div>`;
   box.querySelector(".share-url").textContent = link;
-  box.querySelector(".sh-copy").onclick = () => navigator.clipboard.writeText(link).then(() => toast(t("share_copied"))).catch(() => {});
+  box.querySelector(".sh-copy").onclick = () => navigator.clipboard.writeText(link)
+    .then(() => toast(t("share_copied")), () => toast(t("share_nocopy"), { error: true }));
   box.querySelector(".sh-open").onclick = () => invoke("clip_action", { action: "url", path: link }).catch(() => {});
-  await modal({ title: t("share_done_title"), body: box, ok: t("done"), cancel: null });
+  await modal({ title: t(copied ? "share_done_title" : "share_nocopy_title"), body: box, ok: t("done"), cancel: null });
 }
 
 // ------------------------------------------------------------------- 2.9
@@ -3094,7 +3485,7 @@ T.event.listen("archive-progress", (e) => {
   const out = $("#archive-result");
   if (out && total) out.textContent = done < total ? t("archive_busy", { done, total }) : t("archive_done", { n: done, size: fmtSize(saved) });
 });
-T.event.listen("clips-changed", () => state.view === "clips" && loadClips());
+T.event.listen("clips-changed", () => !document.hidden && (state.view === "clips" || state.view === "player") && loadClips());
 
 /** QR code of the phone remote, and a new link if wanted. */
 async function showRemote() {
@@ -3116,19 +3507,20 @@ async function showRemote() {
       <p class="muted">${esc(t("remote_home"))}</p>${away ? "" : `<p class="muted">${esc(t("remote_firewall"))}</p>`}
       <p><button class="ghost remote-new">${esc(t("remote_new"))}</button></p><p class="muted">${esc(t("remote_new_hint"))}</p></div>`;
     box.querySelector(".remote-new").onclick = async () => {
-      try { const n = await invoke("remote_new_link"); if (n) fill(n); } catch (e) { toast(String(e), false, true); }
+      try { const n = await invoke("remote_new_link"); if (n) fill(n); } catch (e) { toast(String(e), { error: true }); }
     };
   };
   fill(info);
   // The connection to the relay server can come up (or drop) while the code is shown.
   const timer = setInterval(async () => {
+    if (document.hidden) return;
     try {
       const n = await invoke("remote_info");
       const key = (i) => JSON.stringify([i.away_url, i.away]);
       if (n && key(n) !== key(cur)) fill(n);
     } catch { /* shown again on the next try */ }
   }, 2000);
-  await modal({ title: t("remote_title"), body: box, ok: t("done"), cancel: null });
+  await modal({ title: t("remote_title"), body: box, ok: t("done"), cancel: null, passive: true });
   clearInterval(timer);
 }
 
@@ -3202,6 +3594,69 @@ function drawPerf() {
 $("#perf-btn").onclick = () => { perf.open = !perf.open; drawPerf(); };
 addEventListener("resize", () => perf.open && drawPerf());
 
+// ------------------------------------------------------------------- 2.16
+Object.assign(STR.de, {
+  settings_failed: "Die Einstellungen ließen sich nicht laden.",
+  hotkey_taken: "Schon von einem anderen Programm belegt – bitte eine andere Taste wählen",
+  discord_nocopy: "Gespeichert: {f}. Kopieren ging nicht, die Zwischenablage ist gerade belegt.",
+  share_nocopy_title: "Link erstellt", share_nocopy_body: "Kopieren ging nicht, die Zwischenablage ist gerade belegt. Hier ist der Link:",
+  share_copy_first: "Link kopieren", share_nocopy: "Kopieren ging nicht.",
+  after_game: "Direkt nach dem Spiel", h_archive_game: "Clips werden in AV1 umgewandelt, sobald kein Spiel mehr läuft – gleiches Bild, meist 60–80 % kleiner",
+  s_cost: "Platzbedarf", cost: "Höchstens ≈ {mb} MB pro Clip ({s} s) · Puffer höchstens ≈ {gb} GB", cost_ram: "im Arbeitsspeicher", cost_disk: "auf der Festplatte",
+  save_space: "Platzsparend einstellen", save_space_done: "Eingetragen – mit „Übernehmen“ speichern",
+});
+Object.assign(STR.en, {
+  settings_failed: "The settings could not be loaded.",
+  hotkey_taken: "Already used by another program – please pick another key",
+  discord_nocopy: "Saved: {f}. It could not be copied, the clipboard is in use right now.",
+  share_nocopy_title: "Link created", share_nocopy_body: "It could not be copied, the clipboard is in use right now. Here is the link:",
+  share_copy_first: "Copy link", share_nocopy: "It could not be copied.",
+  after_game: "Right after the game", h_archive_game: "Clips are converted to AV1 as soon as no game runs – same picture, usually 60–80 % smaller",
+  s_cost: "Space needed", cost: "At most ≈ {mb} MB per clip ({s} s) · buffer at most ≈ {gb} GB", cost_ram: "in memory", cost_disk: "on the drive",
+  save_space: "Set to save space", save_space_done: "Filled in – save it with “Apply”",
+});
+
+// --- where the user was, for the page of the next opening
+/** Written whenever the page is not seen any more (from then on it may be thrown away). */
+function savePage() {
+  if (!state.loaded) return; // nothing to see yet: what the page before has written stays
+  const { path, pos, a, b } = state.view === "player" ? videoAt() : {};
+  const page = { at: Date.now(), view: state.view, section: state.section, sort: state.sort, favOnly: state.favOnly, game: $("#game-filter").value,
+    search: $("#search").value, scroll: grid.back || (state.view === "clips" ? gridAnchor() : grid.at), selected: state.selected,
+    checked: [...state.checked].slice(0, 2000), clip: path ? { path, pos, a, b } : null, perf: perf.open };
+  try { localStorage.setItem("page", JSON.stringify(page)); } catch {}
+}
+/** Before the list is there: what decides how it looks. `fresh`: ClipTool itself has just started, only the order counts. */
+function restoreList(fresh) {
+  let page = null;
+  try { page = JSON.parse(localStorage.getItem("page")); } catch {}
+  if (!page) return null;
+  if (["new", "old", "size", "length", "game"].includes(page.sort)) state.sort = page.sort;
+  if (fresh || !(Date.now() - page.at < 12 * 3600e3)) return null;
+  Object.assign(state, { favOnly: !!page.favOnly, wantGame: page.game, selected: page.selected || null });
+  if (SECTIONS.some(([id]) => id === page.section)) state.section = page.section;
+  $("#search").value = page.search || "";
+  grid.back = page.scroll || null;
+  grid.later = page.view !== "clips";
+  perf.open = !!page.perf;
+  return page;
+}
+/** Afterwards: the page itself. (Nothing plays by itself.) */
+function restoreView(page) {
+  if (page && Array.isArray(page.checked) && page.checked.length && !state.checked.size) {
+    const there = new Set(state.clips.map((c) => c.path));
+    page.checked.forEach((p) => there.has(p) && state.checked.add(p));
+    markTiles();
+    renderSelectBar();
+  }
+  if (!page || state.view !== "clips") return;
+  if (page.view === "stats" || page.view === "settings") go(page.view);
+  else if (page.view === "player" && page.clip && state.clips.some((c) => c.path === page.clip.path)) {
+    openClip(page.clip.path, null, { ...page.clip, play: false });
+    state.selected = page.selected || page.clip.path;
+  } else showGridBack();
+}
+
 // ------------------------------------------------------------------- init
 try {
   const v = parseFloat(localStorage.getItem("volume"));
@@ -3209,14 +3664,17 @@ try {
 } catch { setVolume(0.8, false); }
 (async () => {
   // The clips do not wait for the settings (those list the sound devices, which takes a moment).
-  const settings = invoke("get_config").then((c) => { state.cfg ??= c; });
+  const settings = invoke("get_config").then((c) => { state.cfg ??= c; }).catch(() => {}); // (the settings page asks again)
   await refreshInfo();
   applyStaticTexts();
   markFocus();
-  const first = Promise.all([settings, loadClips()]).catch(() => {});
+  // "Later" holds for this run of ClipTool, through all its pages.
+  if (state.info.fresh === false) try { state.promptedFor = localStorage.getItem("update-later"); } catch {}
+  const page = restoreList(state.info.fresh !== false);
+  const first = Promise.all([settings, loadClips()]).then(() => restoreView(page)).catch(() => {}).finally(() => (state.ready = true));
   await Promise.race([first, new Promise((r) => setTimeout(r, 800))]); // the window does not wait for a very slow drive
   renderStatus();
   invoke("ui_ready").catch(() => {});
-  await loadSettings();
+  await settings;
   renderStatus();
 })();

@@ -2,11 +2,12 @@
 //! Every export can carry the watermark (see watermark.rs).
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Output};
+use std::sync::Mutex;
 
 use crate::i18n::{t, tf};
 use crate::media;
-use crate::util::{hidden_command, input};
+use crate::util::{background_command, input, run};
 use crate::watermark::{self, Mark, Work};
 
 pub(crate) struct Probe {
@@ -22,9 +23,79 @@ pub(crate) struct Probe {
     pub sample_rate: u32,
 }
 
+/// What work ends with that was told to stop (`util::stoppable`). The callers look for exactly this text.
+pub(crate) const STOPPED: &str = "stopped";
+
+/// `util::run`, with its error as text.
+pub(crate) fn output(cmd: &mut Command) -> Result<Output, String> {
+    run(cmd).map_err(|e| if e.kind() == std::io::ErrorKind::Interrupted { STOPPED.into() } else { e.to_string() })
+}
+
+/// The name a result has while it is written: the dot in front keeps it out of the list of clips, and
+/// `av1::clean` removes the ending at the next start (also for a GIF, therefore always ".mp4").
+fn unfinished(dst: &Path, i: usize) -> PathBuf {
+    let mut stem = dst.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    if stem.encode_utf16().count() > 220 {
+        stem = stem.chars().take(100).collect(); // (a name has at most 255 characters)
+    }
+    dst.with_file_name(if i == 0 { format!(".{stem}.cliptool.mp4") } else { format!(".{stem}.{i}.cliptool.mp4") })
+}
+
+/// A file being written; gone when dropped.
+struct Unfinished(PathBuf);
+
+impl Unfinished {
+    /// One for `dst` that nothing else writes to (two exports of one clip may run at the same time).
+    fn new(dst: &Path) -> Result<Unfinished, String> {
+        for i in 0..1000 {
+            let p = unfinished(dst, i);
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+                Ok(_) => return Ok(Unfinished(p)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err(t("name_exists").into())
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Make `dst` with `work`, which writes to the file it is given: `dst` is there only when it is complete, and
+/// nothing stays behind if that fails. A file that is already there is never replaced.
+pub(crate) fn finish(dst: &Path, work: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    static NAMING: Mutex<()> = Mutex::new(());
+    let mut tmp = Unfinished::new(dst)?;
+    work(&tmp.0)?;
+    if !tmp.0.metadata().is_ok_and(|m| m.len() > 0) {
+        return Err(t("ffmpeg_error").into());
+    }
+    let mut tries = 0;
+    loop {
+        let one = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+        if dst.exists() {
+            return Err(t("name_exists").into());
+        }
+        match std::fs::rename(&tmp.0, dst) {
+            Ok(()) => {
+                tmp.0.clear(); // (that name is free again and may already be somebody else's)
+                return Ok(());
+            }
+            // A virus scanner or the search index may have it open for a moment.
+            Err(_) if tries < 20 => tries += 1,
+            Err(e) => return Err(e.to_string()),
+        }
+        drop(one);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 pub(crate) fn probe(ffmpeg: &Path, path: &Path) -> Result<Probe, String> {
-    let out = hidden_command(ffmpeg).arg("-hide_banner").args(input(path)).stdout(Stdio::null()).output()
-        .map_err(|e| e.to_string())?;
+    let out = output(background_command(ffmpeg).arg("-hide_banner").args(input(path)))?;
     let text = String::from_utf8_lossy(&out.stderr);
     let size = regex::Regex::new(r"Video: .*?, (\d{2,5})x(\d{2,5})").unwrap();
     let (width, height) = size
@@ -44,7 +115,7 @@ pub(crate) fn probe(ffmpeg: &Path, path: &Path) -> Result<Probe, String> {
         .find_iter(&text)
         .count() as u32;
     Ok(Probe {
-        duration: media::probe_duration(ffmpeg, path).ok_or_else(|| t("file_missing").to_string())?,
+        duration: media::duration_in(&text).ok_or_else(|| t("file_missing").to_string())?,
         width: width - width % 2,
         height: height - height % 2,
         audio: text.contains("Audio:"),
@@ -55,12 +126,12 @@ pub(crate) fn probe(ffmpeg: &Path, path: &Path) -> Result<Probe, String> {
 }
 
 pub(crate) fn run_in(ffmpeg: &Path, args: &[String], cwd: Option<&Path>) -> Result<(), String> {
-    let mut cmd = hidden_command(ffmpeg);
+    let mut cmd = background_command(ffmpeg);
     cmd.args(args);
     if let Some(d) = cwd {
         cmd.current_dir(d);
     }
-    let out = cmd.output().map_err(|e| e.to_string())?;
+    let out = output(&mut cmd)?;
     if out.status.success() {
         Ok(())
     } else {
@@ -68,6 +139,22 @@ pub(crate) fn run_in(ffmpeg: &Path, args: &[String], cwd: Option<&Path>) -> Resu
         log::warn!("ffmpeg failed: {}", err.chars().rev().take(600).collect::<String>().chars().rev().collect::<String>());
         Err(err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("ffmpeg").to_string())
     }
+}
+
+/// The filter graph for a run in the folder `work`. A long one goes there as a file: Windows allows 32767
+/// characters for everything a program is started with.
+pub(crate) fn graph_args(work: &Path, graph: &str) -> Result<Vec<String>, String> {
+    if graph.len() < 8000 {
+        return Ok(s(&["-filter_complex", graph]));
+    }
+    std::fs::write(work.join("graph.txt"), graph).map_err(|e| e.to_string())?;
+    Ok(s(&["-/filter_complex", "graph.txt"]))
+}
+
+/// Has `p` more pictures per second than `fps`? Then it is brought down first: the others would be scaled
+/// for nothing (the result is the same).
+fn faster(p: &Probe, fps: f64) -> bool {
+    p.fps.parse::<f64>().is_ok_and(|f| f > fps + 0.01)
 }
 
 fn s(v: &[&str]) -> Vec<String> {
@@ -104,7 +191,7 @@ pub fn sibling(src: &Path, suffix: &str, ext: &str) -> PathBuf {
     let stem = src.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let mut dst = src.with_file_name(format!("{stem}_{suffix}.{ext}"));
     let mut i = 2;
-    while dst.exists() {
+    while dst.exists() || unfinished(&dst, 0).exists() {
         dst = src.with_file_name(format!("{stem}_{suffix}{i}.{ext}"));
         i += 1;
     }
@@ -118,6 +205,10 @@ fn path_arg(p: &Path) -> String {
 /// Re-encode so the file stays below `limit` bytes (Discord: 10 MB). Lowers resolution and
 /// frame rate for long clips, and retries with less bitrate if the result is still too big.
 pub fn discord(ffmpeg: &Path, family: &str, src: &Path, dst: &Path, limit: u64, mark: Option<&Mark>) -> Result<(), String> {
+    finish(dst, |tmp| discord_to(ffmpeg, family, src, tmp, limit, mark))
+}
+
+fn discord_to(ffmpeg: &Path, family: &str, src: &Path, dst: &Path, limit: u64, mark: Option<&Mark>) -> Result<(), String> {
     let p = probe(ffmpeg, src)?;
     let audio_k = 96.0;
     let total_k = limit as f64 * 8.0 * 0.94 / 1000.0 / p.duration.max(0.5);
@@ -131,7 +222,8 @@ pub fn discord(ffmpeg: &Path, family: &str, src: &Path, dst: &Path, limit: u64, 
         let height = height.min(p.height - p.height % 2);
         let width = ((p.width as f64 * height as f64 / p.height.max(1) as f64).round() as u32 / 2 * 2).max(2);
         let fps = if video_k < 1500.0 { 30 } else { 60 };
-        let graph = watermark::complex(mark, &work.0, &format!("scale=-2:{height},fps={fps}"), width, height)?;
+        let chain = if faster(&p, fps as f64) { format!("fps={fps},scale=-2:{height}") } else { format!("scale=-2:{height},fps={fps}") };
+        let graph = watermark::complex(mark, &work.0, &chain, width, height)?;
         let mut args = s(&["-hide_banner", "-loglevel", "error", "-y"]);
         args.extend(input(src));
         args.extend(s(&["-filter_complex", &graph, "-map", "[vout]", "-map", "0:a:0?"]));
@@ -146,13 +238,24 @@ pub fn discord(ffmpeg: &Path, family: &str, src: &Path, dst: &Path, limit: u64, 
         }
         video_k *= 0.85 * limit as f64 / size as f64;
     }
-    let _ = std::fs::remove_file(dst);
     Err(t("discord_too_big").into())
 }
 
 /// 9:16 cut-out for TikTok / Shorts / Reels. `x` = horizontal position of the frame (0 = left, 1 = right).
 pub fn vertical(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, start: f64, end: f64, x: f64,
                 mark: Option<&Mark>) -> Result<(), String> {
+    finish(dst, |tmp| vertical_to(ffmpeg, video_args, src, tmp, start, end, x, mark, None))
+}
+
+/// `vertical` for a montage: it has no more than 60 pictures per second, and nobody waits for it. So
+/// that is all that is made, by a few threads (more of them need more of the processor for the same work).
+pub(crate) fn vertical_part(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, start: f64, end: f64, x: f64) -> Result<(), String> {
+    finish(dst, |tmp| vertical_to(ffmpeg, video_args, src, tmp, start, end, x, None, Some(60)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vertical_to(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, start: f64, end: f64, x: f64, mark: Option<&Mark>,
+               part_fps: Option<u32>) -> Result<(), String> {
     let p = probe(ffmpeg, src)?;
     let mut ch = p.height - p.height % 2;
     let mut cw = (ch as f64 * 9.0 / 16.0) as u32 / 2 * 2;
@@ -162,8 +265,13 @@ pub fn vertical(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, st
     }
     let left = (((p.width - cw) as f64 * x.clamp(0.0, 1.0)) as u32) / 2 * 2;
     let work = Work::new("Export")?;
-    let graph = watermark::complex(mark, &work.0, &format!("crop={cw}:{ch}:{left}:0,scale=1080:1920:flags=lanczos,setsar=1"), 1080, 1920)?;
-    let mut args = s(&["-hide_banner", "-loglevel", "error", "-y", "-ss", &format!("{start:.3}")]);
+    let rate = part_fps.filter(|f| faster(&p, *f as f64)).map(|f| format!("fps={f},")).unwrap_or_default();
+    let graph = watermark::complex(mark, &work.0, &format!("{rate}crop={cw}:{ch}:{left}:0,scale=1080:1920:flags=lanczos,setsar=1"), 1080, 1920)?;
+    let mut args = s(&["-hide_banner", "-loglevel", "error", "-y"]);
+    if part_fps.is_some() {
+        args.extend(s(&["-filter_complex_threads", "2", "-threads", "2"]));
+    }
+    args.extend(s(&["-ss", &format!("{start:.3}")]));
     args.extend(input(src));
     args.extend(s(&["-t", &format!("{:.3}", (end - start).max(0.1)), "-filter_complex", &graph, "-map", "[vout]", "-map", "0:a:0?"]));
     args.extend(video_args.iter().cloned());
@@ -174,6 +282,10 @@ pub fn vertical(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, st
 
 /// Animated GIF (15 fps, 480 px wide, own palette) of [start, end], at most 15 s.
 pub fn gif(ffmpeg: &Path, src: &Path, dst: &Path, start: f64, end: f64, mark: Option<&Mark>) -> Result<(), String> {
+    finish(dst, |tmp| gif_to(ffmpeg, src, tmp, start, end, mark))
+}
+
+fn gif_to(ffmpeg: &Path, src: &Path, dst: &Path, start: f64, end: f64, mark: Option<&Mark>) -> Result<(), String> {
     if end - start > 15.5 {
         return Err(t("gif_too_long").into());
     }
@@ -185,7 +297,7 @@ pub fn gif(ffmpeg: &Path, src: &Path, dst: &Path, start: f64, end: f64, mark: Op
     let graph = format!("{};[vout]split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5[gif]", pre);
     let mut args = s(&["-hide_banner", "-loglevel", "error", "-y", "-ss", &format!("{start:.3}")]);
     args.extend(input(src));
-    args.extend(s(&["-t", &format!("{:.3}", (end - start).max(0.1)), "-filter_complex", &graph, "-map", "[gif]", "-loop", "0"]));
+    args.extend(s(&["-t", &format!("{:.3}", (end - start).max(0.1)), "-filter_complex", &graph, "-map", "[gif]", "-loop", "0", "-f", "gif"]));
     args.push(path_arg(dst));
     run_in(ffmpeg, &args, Some(&work.0))
 }
@@ -237,8 +349,6 @@ impl Default for MontageOpts<'_> {
     }
 }
 
-/// Filter graph of a montage of clips with these `durations` and audio flags (inputs 0..n,
-/// music = input n). Returns (graph, length of the result in seconds).
 /// On the beat: how much of each clip to show (its end, where the action is) so that every
 /// transition starts on a beat of the music, a bar start if one fits. `overlaps[k]`: length
 /// of the transition after clip k. A clip is shown at least `MIN_SHOW` seconds (or whole if
@@ -263,52 +373,78 @@ pub(crate) fn beat_plan(durations: &[f64], overlaps: &[f64], beats: &[f64], down
     used
 }
 
+const MAX_PULSES: usize = 96;
+
 /// Zoom pulse on strong beats (`pulses`, seconds into the montage) for a picture of `w` x `h`.
 fn zoom_pulses(pulses: &[f64], w: u32, h: u32) -> Option<String> {
     if pulses.is_empty() {
         return None;
     }
-    let terms: Vec<String> = pulses.iter().take(96).map(|b| format!("if(between(t,{b:.3},{:.3}),exp(-(t-{b:.3})*9),0)", b + 0.4)).collect();
+    let terms: Vec<String> = pulses.iter().take(MAX_PULSES).map(|b| format!("if(between(t,{b:.3},{:.3}),exp(-(t-({b:.3}))*9),0)", b + 0.4)).collect();
     let z = format!("1+0.06*({})", terms.join("+"));
     Some(format!("scale=w='trunc(iw*({z})/2)*2':h='trunc(ih*({z})/2)*2':eval=frame,crop={w}:{h}"))
 }
 
-pub(crate) fn montage_graph(durations: &[f64], audio: &[bool], opts: &MontageOpts, font: &str, pulses: &[f64]) -> (String, f64) {
-    let n = durations.len();
+/// A clip in the filter graph of a montage.
+#[derive(Clone, Debug)]
+struct Shot {
+    /// How much of it is shown, in seconds.
+    dur: f64,
+    audio: bool,
+    /// Carries the watermark already.
+    marked: bool,
+    /// More than 60 pictures per second.
+    fast: bool,
+}
+
+/// Transitions need a little room on both sides; with very short clips every junction is a cut.
+fn has_room(durations: &[f64]) -> bool {
+    durations.iter().all(|d| *d > 1.6)
+}
+
+/// Filter graph of clips in a row: their pictures into [vout], their sound into the label it returns,
+/// with the length in seconds. Inputs 0..n are the pictures, then one for the sound of each clip that has
+/// some: read from one input, the sound would be ahead of the pictures (acrossfade wants the next clip
+/// early), and some 150 uncompressed pictures of every clip would wait in memory.
+/// `first`: how many clips of the montage come before. `room`: see `has_room`.
+fn shots_graph(shots: &[Shot], first: usize, room: bool, opts: &MontageOpts, font: &str, pulses: &[f64]) -> (String, String, f64) {
+    let n = shots.len();
     let mut f = String::new();
     let (w, h) = opts.size;
-    let scaled = format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=60,format=yuv420p,settb=AVTB");
-    for i in 0..n {
+    let scaled = format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1");
+    let mut sound = n;
+    for (i, shot) in shots.iter().enumerate() {
+        let scaled = if shot.fast { format!("fps=60,{scaled},format=yuv420p,settb=AVTB") } else { format!("{scaled},fps=60,format=yuv420p,settb=AVTB") };
         // The watermark goes on every clip that does not have it yet (not on the joined video,
         // which would put a second one on clips exported with it before).
-        match opts.mark.filter(|_| !opts.marked.get(i).copied().unwrap_or(false)) {
+        match opts.mark.filter(|_| !shot.marked) {
             Some(m) => {
                 f += &format!("[{i}:v:0]{scaled}[s{i}];");
                 f += &m.filter(&format!("[s{i}]"), &format!(",format=yuv420p[v{i}];"), w, h, font, &i.to_string());
             }
             None => f += &format!("[{i}:v:0]{scaled}[v{i}];"),
         }
-        if audio[i] {
-            f += &format!("[{i}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{i}];");
+        // Exactly as long as the clip: the sound of every following clip would be off by what is missing.
+        if shot.audio {
+            f += &format!("[{sound}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS,apad,atrim=duration={:.6}[a{i}];", shot.dur);
+            sound += 1;
         } else {
-            f += &format!("anullsrc=r=48000:cl=stereo,atrim=duration={:.3}[a{i}];", durations[i]);
+            f += &format!("anullsrc=r=48000:cl=stereo,atrim=duration={:.6}[a{i}];", shot.dur);
         }
     }
-    // Transitions need a little room on both sides; with very short clips every junction is a cut.
-    let room = durations.iter().all(|d| *d > 1.6);
     let (mut v, mut a) = ("v0".to_string(), "a0".to_string());
-    let mut len = durations[0];
+    let mut len = shots[0].dur;
     for i in 1..n {
         let (vo, ao) = (format!("vx{i}"), format!("ax{i}"));
-        match transition_at(opts.transition, i).filter(|_| room) {
+        match transition_at(opts.transition, first + i).filter(|_| room) {
             Some((name, d)) => {
                 f += &format!("[{v}][v{i}]xfade=transition={name}:duration={d}:offset={:.3}[{vo}];", len - d);
                 f += &format!("[{a}][a{i}]acrossfade=d={d}[{ao}];");
-                len += durations[i] - d;
+                len += shots[i].dur - d;
             }
             None => {
                 f += &format!("[{v}][v{i}]concat=n=2:v=1:a=0[{vo}];[{a}][a{i}]concat=n=2:v=0:a=1[{ao}];");
-                len += durations[i];
+                len += shots[i].dur;
             }
         }
         v = vo;
@@ -318,27 +454,81 @@ pub(crate) fn montage_graph(durations: &[f64], audio: &[bool], opts: &MontageOpt
         Some(z) => f += &format!("[{v}]{z},setsar=1[vout];"),
         None => f += &format!("[{v}]null[vout];"),
     }
-    if opts.music.is_some() {
-        let mv = (opts.music_volume.clamp(0.0, 1.0) * 2.0).max(0.0);
-        let gv = opts.game_volume.clamp(0.0, 1.0);
-        let fade_out = (len - 2.5).max(0.0);
-        // Music: evened out to a fixed loudness first, so every song sits at the same level; it
-        // dips under loud game moments (sidechain) so shots and kills still come through.
-        f += &format!(
-            "[{n}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{len:.3},asetpts=PTS-STARTPTS,\
-             loudnorm=I=-23:TP=-2:LRA=11,aresample=48000,volume={mv:.3},afade=t=in:d=1,afade=t=out:st={fade_out:.3}:d=2.5[mus];\
-             [{a}]volume={gv:.3},asplit=2[gmix][gkey];\
-             [mus][gkey]sidechaincompress=threshold=0.04:ratio=5:attack=15:release=350[mduck];\
-             [gmix][mduck]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.97:level=0[aout]"
-        );
-    } else {
-        f += &format!("[{a}]anull[aout]");
+    (f, a, len)
+}
+
+/// The sound of a montage `len` seconds long: the sound of its clips (`game`, a label), with the music
+/// (input `music`) if there is some, into [aout].
+fn sound_graph(game: &str, music: usize, opts: &MontageOpts, len: f64) -> String {
+    if opts.music.is_none() {
+        return format!("[{game}]anull[aout]");
     }
-    (f, len)
+    let mv = (opts.music_volume.clamp(0.0, 1.0) * 2.0).max(0.0);
+    let gv = opts.game_volume.clamp(0.0, 1.0);
+    let fade_out = (len - 2.5).max(0.0);
+    // Music: evened out to a fixed loudness first, so every song sits at the same level; it
+    // dips under loud game moments (sidechain) so shots and kills still come through.
+    format!(
+        "[{music}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{len:.3},asetpts=PTS-STARTPTS,\
+         loudnorm=I=-23:TP=-2:LRA=11,aresample=48000,volume={mv:.3},afade=t=in:d=1,afade=t=out:st={fade_out:.3}:d=2.5[mus];\
+         [{game}]volume={gv:.3},asplit=2[gmix][gkey];\
+         [mus][gkey]sidechaincompress=threshold=0.04:ratio=5:attack=15:release=350[mduck];\
+         [gmix][mduck]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.97:level=0[aout]"
+    )
+}
+
+/// Most clips that one run of ffmpeg joins. Each of them is open, with pictures in memory, all the time.
+const MAX_SHOTS: usize = 12;
+
+/// Decoder threads for each of `n` videos that are open at the same time. By default every one of them gets
+/// as many as the processor has, each with a picture of its own in memory, though only one or two are read.
+pub(crate) fn decoder_args(n: usize) -> Vec<String> {
+    match n {
+        0..=2 => Vec::new(),
+        3..=8 => s(&["-threads", "4"]),
+        _ => s(&["-threads", "2"]),
+    }
+}
+
+/// A part of a long montage: the clips `first`..=`last`, from `from` seconds into the first one on.
+#[derive(Clone, Debug, PartialEq)]
+struct Part {
+    first: usize,
+    last: usize,
+    from: f64,
+    /// Where it starts in the montage, and its pictures (60 per second).
+    start: f64,
+    frames: u64,
+}
+
+/// Parts of at most `MAX_SHOTS` clips. Two neighbours share a clip, the border is in the middle of what is
+/// shown of it without a transition: every transition is inside one part. `overlaps[k]`: length of the
+/// transition after clip k.
+fn parts(durations: &[f64], overlaps: &[f64]) -> Vec<Part> {
+    let n = durations.len();
+    let before = |c: usize| if c == 0 { 0.0 } else { overlaps[c - 1] };
+    let alone = |c: usize| durations[c] - before(c) - overlaps[c];
+    let start_of = |c: usize| durations[..c].iter().sum::<f64>() - overlaps[..c].iter().sum::<f64>();
+    let mut out = Vec::new();
+    let (mut first, mut from, mut start) = (0, 0.0, 0u64);
+    while n - first > MAX_SHOTS {
+        // The one of the last few with the most room.
+        let last = (first + MAX_SHOTS - 4..first + MAX_SHOTS).max_by(|a, b| alone(*a).total_cmp(&alone(*b))).unwrap_or(first + 1);
+        let end = ((start_of(last) + before(last) + alone(last) / 2.0) * 60.0).round() as u64;
+        out.push(Part { first, last, from, start: start as f64 / 60.0, frames: end - start });
+        (first, from, start) = (last, end as f64 / 60.0 - start_of(last), end);
+    }
+    let end = (start_of(n - 1) + durations[n - 1]) * 60.0;
+    out.push(Part { first, last: n - 1, from, start: start as f64 / 60.0, frames: (end.round() as u64).max(start + 1) - start });
+    out
 }
 
 /// Several clips in a row (transition, music and watermark from `opts`), as one 1080p60 video.
 pub fn montage(ffmpeg: &Path, video_args: &[String], clips: &[PathBuf], dst: &Path, opts: &MontageOpts) -> Result<(), String> {
+    finish(dst, |tmp| montage_to(ffmpeg, video_args, clips, tmp, opts))
+}
+
+fn montage_to(ffmpeg: &Path, video_args: &[String], clips: &[PathBuf], dst: &Path, opts: &MontageOpts) -> Result<(), String> {
     if clips.len() < 2 {
         return Err(t("montage_need_two").into());
     }
@@ -349,9 +539,10 @@ pub fn montage(ffmpeg: &Path, video_args: &[String], clips: &[PathBuf], dst: &Pa
         None => String::new(),
     };
     let full: Vec<f64> = probes.iter().map(|p| p.duration).collect();
-    let audio: Vec<bool> = probes.iter().map(|p| p.audio).collect();
     // On the beat: each clip shortened at its start so the transitions land on beats.
     let (mut durations, mut pulses) = (full.clone(), Vec::new());
+    let room = has_room(&full);
+    let overlaps: Vec<f64> = (1..full.len()).map(|i| transition_at(opts.transition, i).filter(|_| room).map(|t| t.1).unwrap_or(0.0)).collect();
     if let (true, Some(m)) = (opts.beat_sync, &opts.music) {
         match crate::beats::analyze(ffmpeg, m) {
             Ok(b) if b.confidence >= crate::beats::MIN_CONFIDENCE => {
@@ -366,40 +557,155 @@ pub fn montage(ffmpeg: &Path, video_args: &[String], clips: &[PathBuf], dst: &Pa
                     bars.extend(b.downbeats.iter().map(|t| t + off));
                     off += song;
                 }
-                let room = full.iter().all(|d| *d > 1.6);
-                let overlaps: Vec<f64> = (1..full.len()).map(|i| transition_at(opts.transition, i).filter(|_| room).map(|t| t.1).unwrap_or(0.0)).collect();
                 durations = beat_plan(&full, &overlaps, &beats, &bars);
                 let len: f64 = durations.iter().sum::<f64>() - overlaps.iter().sum::<f64>();
                 pulses = bars.into_iter().filter(|t| *t < len - 0.5).collect();
                 log::info!("montage on the beat: {:.1} bpm", b.bpm);
             }
             Ok(b) => log::info!("montage: no clear beat (confidence {:.2})", b.confidence),
+            Err(e) if e == STOPPED => return Err(e),
             Err(e) => log::warn!("montage beats: {e}"),
         }
     }
-    let (graph, len) = montage_graph(&durations, &audio, opts, &font, &pulses);
-    let mut args = s(&["-hide_banner", "-loglevel", "error", "-y"]);
-    for (i, c) in clips.iter().enumerate() {
-        let skip = full[i] - durations[i];
-        if skip > 0.01 {
-            args.extend(["-ss".to_string(), format!("{skip:.3}")]);
+    let shots: Vec<Shot> = probes.iter().enumerate()
+        .map(|(i, p)| Shot { dur: durations[i], audio: p.audio, marked: opts.marked.get(i).copied().unwrap_or(false), fast: faster(p, 60.0) })
+        .collect();
+    let skip: Vec<f64> = full.iter().zip(&durations).map(|(f, d)| f - d).collect();
+    let plan = Plan { ffmpeg, video_args, clips, shots: &shots, skip: &skip, overlaps: &overlaps, opts, font: &font, pulses: &pulses, work: &work.0 };
+    if clips.len() > MAX_SHOTS { plan.in_parts(dst) } else { plan.in_one(dst) }
+}
+
+/// A montage ready to be rendered.
+struct Plan<'a> {
+    ffmpeg: &'a Path,
+    video_args: &'a [String],
+    clips: &'a [PathBuf],
+    shots: &'a [Shot],
+    /// What is left out at the start of each clip, in seconds.
+    skip: &'a [f64],
+    /// Length of the transition after each clip (0: cut).
+    overlaps: &'a [f64],
+    opts: &'a MontageOpts<'a>,
+    font: &'a str,
+    pulses: &'a [f64],
+    work: &'a Path,
+}
+
+/// The inputs of `shots_graph`: the pictures of every clip, then the sound of those that have some, both from
+/// `skip` seconds on. Returns how many.
+fn shots_input(args: &mut Vec<String>, clips: &[PathBuf], shots: &[Shot], skip: &[f64]) -> usize {
+    let mut n = 0;
+    for what in ["-an", "-vn"] {
+        for (i, c) in clips.iter().enumerate() {
+            if what == "-vn" && !shots[i].audio {
+                continue;
+            }
+            if what == "-an" {
+                args.extend(decoder_args(clips.len()));
+            }
+            args.push(what.into());
+            if skip[i] > 0.01 {
+                args.extend(["-ss".to_string(), format!("{:.6}", skip[i])]);
+            }
+            args.extend(input(c));
+            n += 1;
         }
-        args.extend(input(c));
     }
-    if let Some(m) = &opts.music {
-        args.extend(s(&["-stream_loop", "-1"]));
-        args.extend(input(m));
+    n
+}
+
+impl Plan<'_> {
+    /// All of it in one run.
+    fn in_one(&self, dst: &Path) -> Result<(), String> {
+        let room = self.overlaps.iter().any(|d| *d > 0.0);
+        let (graph, game, len) = shots_graph(self.shots, 0, room, self.opts, self.font, self.pulses);
+        let mut args = s(&["-hide_banner", "-loglevel", "error", "-y", "-filter_complex_threads", "2"]);
+        let music = shots_input(&mut args, self.clips, self.shots, self.skip);
+        if let Some(m) = &self.opts.music {
+            args.extend(s(&["-stream_loop", "-1"]));
+            args.extend(input(m));
+        }
+        args.extend(graph_args(self.work, &format!("{graph}{}", sound_graph(&game, music, self.opts, len)))?);
+        args.extend(s(&["-map", "[vout]", "-map", "[aout]", "-t", &format!("{len:.3}")]));
+        args.extend(self.video_args.iter().cloned());
+        args.extend(s(&["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]));
+        args.push(path_arg(dst));
+        run_in(self.ffmpeg, &args, Some(self.work))
     }
-    args.extend(s(&["-filter_complex", &graph, "-map", "[vout]", "-map", "[aout]", "-t", &format!("{len:.3}")]));
-    args.extend(video_args.iter().cloned());
-    args.extend(s(&["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]));
-    args.push(path_arg(dst));
-    run_in(ffmpeg, &args, Some(&work.0))
+
+    /// Many clips: rendered in parts (see `parts`), which are joined without encoding them again, so it looks
+    /// the same. One run for all of them would need gigabytes of memory, and at some point a longer command
+    /// than Windows allows.
+    fn in_parts(&self, dst: &Path) -> Result<(), String> {
+        let durations: Vec<f64> = self.shots.iter().map(|s| s.dur).collect();
+        let room = self.overlaps.iter().any(|d| *d > 0.0);
+        let pulses = &self.pulses[..self.pulses.len().min(MAX_PULSES)];
+        let mut made = Vec::new();
+        let (mut pictures, mut sounds, mut frames) = (String::new(), String::new(), 0);
+        for (k, part) in parts(&durations, self.overlaps).iter().enumerate() {
+            let range = part.first..part.last + 1;
+            let (mut shots, mut skip) = (self.shots[range.clone()].to_vec(), self.skip[range.clone()].to_vec());
+            shots[0].dur -= part.from;
+            skip[0] += part.from;
+            let seconds = part.frames as f64 / 60.0;
+            let here: Vec<f64> = pulses.iter().map(|p| p - part.start).filter(|p| *p > -0.4 && *p < seconds).collect();
+            let (graph, game, _) = shots_graph(&shots, part.first, room, self.opts, self.font, &here);
+            // Exactly its pictures, and as much sound (also if a clip is a little shorter than it says).
+            let graph = graph.strip_suffix("[vout];").unwrap_or(&graph);
+            let graph = format!("{graph},tpad=stop=-1:stop_mode=clone,trim=end_frame={}[vout];[{game}]apad,atrim=end_sample={}[aout]",
+                                part.frames, part.frames * 800);
+            let mut args = s(&["-hide_banner", "-loglevel", "error", "-y", "-filter_complex_threads", "2"]);
+            shots_input(&mut args, &self.clips[range], &shots, &skip);
+            args.extend(graph_args(self.work, &graph)?);
+            args.extend(s(&["-map", "[vout]"]));
+            args.extend(self.video_args.iter().cloned());
+            // (Next to the result: that drive has to have the space for it anyway.)
+            let file = Unfinished::new(dst)?;
+            args.push(path_arg(&file.0));
+            args.extend(s(&["-map", "[aout]", "-c:a", "pcm_s16le", &format!("part{k}.wav")]));
+            run_in(self.ffmpeg, &args, Some(self.work))?;
+            pictures += &format!("file '{}'\nduration {seconds:.6}\n", path_arg(&file.0).replace('\'', "'\\''"));
+            sounds += &format!("file part{k}.wav\nduration {seconds:.6}\n");
+            made.push(file);
+            frames += part.frames;
+        }
+        let mut args = s(&["-hide_banner", "-loglevel", "error", "-y"]);
+        for (name, list, formats) in [("pictures.txt", pictures, "concat,mov"), ("sounds.txt", sounds, "concat,wav")] {
+            std::fs::write(self.work.join(name), list).map_err(|e| e.to_string())?;
+            args.extend(s(&["-protocol_whitelist", "file", "-format_whitelist", formats, "-f", "concat", "-safe", "0", "-i", name]));
+        }
+        if let Some(m) = &self.opts.music {
+            args.extend(s(&["-stream_loop", "-1"]));
+            args.extend(input(m));
+        }
+        let len = frames as f64 / 60.0;
+        args.extend(graph_args(self.work, &sound_graph("1:a:0", 2, self.opts, len))?);
+        args.extend(s(&["-map", "0:v:0", "-map", "[aout]", "-t", &format!("{len:.3}"), "-c:v", "copy"]));
+        args.extend(s(&["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]));
+        args.push(path_arg(dst));
+        run_in(self.ffmpeg, &args, Some(self.work))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::{hidden_command, stoppable};
+    use std::sync::atomic::AtomicBool;
+
+    /// The graph of a montage of clips with these `durations` and audio flags, and its length.
+    fn montage_graph(durations: &[f64], audio: &[bool], opts: &MontageOpts, font: &str, pulses: &[f64]) -> (String, f64) {
+        let shots: Vec<Shot> = durations.iter().zip(audio).map(|(d, a)| Shot { dur: *d, audio: *a, marked: false, fast: false }).collect();
+        let (f, a, len) = shots_graph(&shots, 0, has_room(durations), opts, font, pulses);
+        (format!("{f}{}", sound_graph(&a, 2 * durations.len(), opts, len)), len)
+    }
+
+    /// What is in a folder.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
 
     #[test]
     fn beat_plan_lands_on_beats() {
@@ -518,5 +824,258 @@ mod tests {
             assert!((p.duration - want).abs() < 0.15, "{style}: {} s, want {want}", p.duration);
             assert!(p.audio && p.width == 1920 && p.height == 1080, "{style}");
         }
+    }
+
+    #[test]
+    fn results_are_there_completely_or_not_at_all() {
+        let dir = Work::new("finish-test").unwrap();
+        let dst = dir.0.join("Game_schnitt.mp4");
+        // While it is made: under a name that the app hides and that av1::clean removes.
+        finish(&dst, |tmp| {
+            let name = tmp.file_name().unwrap().to_string_lossy().into_owned();
+            assert_eq!(name, ".Game_schnitt.cliptool.mp4");
+            assert!(!dst.exists() && names(&dir.0) == [name]);
+            // The same clip once more meanwhile: another name in the list, and another one while it is made.
+            let src = dir.0.join("Game.mp4");
+            assert_eq!(sibling(&src, "schnitt", "mp4"), dir.0.join("Game_schnitt2.mp4"));
+            finish(&dst.with_extension("gif"), |other| {
+                assert_eq!(other.file_name().unwrap(), ".Game_schnitt.1.cliptool.mp4");
+                std::fs::write(other, "gif").map_err(|e| e.to_string())
+            })?;
+            std::fs::write(tmp, "new").map_err(|e| e.to_string())
+        }).unwrap();
+        assert_eq!(names(&dir.0), ["Game_schnitt.gif", "Game_schnitt.mp4"]);
+        // Never over a file that is there; an error and an empty file leave nothing.
+        assert_eq!(finish(&dst, |tmp| std::fs::write(tmp, "other").map_err(|e| e.to_string())), Err(t("name_exists").to_string()));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        let dst = dir.0.join("b.mp4");
+        assert_eq!(finish(&dst, |tmp| std::fs::write(tmp, "half").map_err(|e| e.to_string()).and(Err("no".to_string()))), Err("no".to_string()));
+        assert!(finish(&dst, |_| Ok(())).is_err());
+        assert!(finish(&dir.0.join("missing").join("b.mp4"), |_| Ok(())).is_err());
+        assert_eq!(names(&dir.0), ["Game_schnitt.gif", "Game_schnitt.mp4"]);
+        // Names as long as they can be.
+        let dst = dir.0.join(format!("{}.mp4", "ü".repeat(240)));
+        finish(&dst, |tmp| std::fs::write(tmp, "x").map_err(|e| e.to_string())).unwrap();
+        assert!(dst.exists());
+        // One that a program has open for a moment.
+        let dst = dir.0.join("c.mp4");
+        finish(&dst, |tmp| {
+            std::fs::write(tmp, "x").unwrap();
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(tmp).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                drop(held);
+            });
+            Ok(())
+        }).unwrap();
+        assert!(dst.exists());
+    }
+
+    fn make(ff: &Path, out: &Path, args: &[&str]) {
+        let o = hidden_command(ff).args(["-v", "error", "-y"]).args(args).arg(out).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    /// Every export: a failure leaves nothing behind, being stopped says so and leaves nothing behind.
+    /// Skipped without ffmpeg.
+    #[test]
+    fn exports_fail_and_stop_cleanly() {
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        let dir = Work::new("stop-test").unwrap();
+        let src = dir.0.join("a.mp4");
+        make(&ff, &src, &["-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=4", "-f", "lavfi", "-i", "sine=d=4", "-c:v", "libx264", "-preset", "ultrafast",
+                          "-pix_fmt", "yuv420p", "-c:a", "aac"]);
+        let bad = dir.0.join("bad.mp4");
+        std::fs::write(&bad, [7u8; 3000]).unwrap();
+        let args = s(&["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]);
+        let wrong = s(&["-c:v", "nonsense"]);
+        let o = dir.0.join("out.mp4");
+        let encoded = |from: &Path, args: &[String]| -> Vec<Result<(), String>> {
+            vec![
+                vertical(&ff, args, from, &o, 0.0, 3.0, 0.5, None),
+                montage(&ff, args, &[from.to_path_buf(), from.to_path_buf()], &o, &MontageOpts::default()),
+                crate::recap::render(&ff, args, &[0.0, 1.0].map(|t| crate::recap::Piece { path: from.to_path_buf(), start: t, end: t + 2.0, date: 0, score: 1 }),
+                                     &o, MontageOpts::default(), &dir.0),
+            ]
+        };
+        let all = |from: &Path, args: &[String]| {
+            let mut r = encoded(from, args);
+            r.push(discord(&ff, "cpu", from, &o, 1_000_000, None));
+            r.push(gif(&ff, from, &o.with_extension("gif"), 0.0, 3.0, None));
+            r
+        };
+        for r in all(&bad, &args).into_iter().chain(encoded(&src, &wrong)) {
+            assert!(r.is_err());
+        }
+        assert_eq!(names(&dir.0), ["a.mp4", "bad.mp4"]);
+        static STOP: AtomicBool = AtomicBool::new(true);
+        for r in stoppable(&STOP, || all(&src, &args)) {
+            assert_eq!(r, Err("stopped".to_string()));
+        }
+        assert_eq!(stoppable(&STOP, || probe(&ff, &src).err()), Some("stopped".to_string()));
+        // In the middle of a run.
+        static LATER: AtomicBool = AtomicBool::new(false);
+        let slow = s(&["-c:v", "libx264", "-preset", "placebo", "-threads", "1"]);
+        let t = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            LATER.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let begin = std::time::Instant::now();
+        let many: Vec<PathBuf> = vec![src.clone(); 16];
+        assert_eq!(stoppable(&LATER, || montage(&ff, &slow, &many, &o, &MontageOpts::default())), Err("stopped".to_string()));
+        t.join().unwrap();
+        assert!(begin.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(names(&dir.0), ["a.mp4", "bad.mp4"]);
+        // A GIF is one, whatever it is called while it is made.
+        gif(&ff, &src, &o.with_extension("gif"), 0.0, 1.0, None).unwrap();
+        assert_eq!(&std::fs::read(o.with_extension("gif")).unwrap()[..4], b"GIF8");
+        discord(&ff, "cpu", &src, &o, 1_000_000, None).unwrap();
+        assert_eq!(names(&dir.0), ["a.mp4", "bad.mp4", "out.gif", "out.mp4"]);
+    }
+
+    #[test]
+    fn one_look_at_a_file_is_enough() {
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        let dir = Work::new("probe-test").unwrap();
+        let src = dir.0.join("a.mp4");
+        make(&ff, &src, &["-f", "lavfi", "-i", "testsrc2=s=322x182:r=60000/1001:d=2.5", "-f", "lavfi", "-i", "sine=r=44100:d=2.5", "-map", "0:v", "-map", "1:a",
+                          "-map", "1:a", "-map", "1:a", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"]);
+        let p = probe(&ff, &src).unwrap();
+        assert_eq!((p.width, p.height, p.audio, p.audio_tracks, p.fps.as_str(), p.sample_rate), (322, 182, true, 3, "59.94", 44100));
+        assert_eq!(Some(p.duration), media::probe_duration(&ff, &src));
+        assert!((p.duration - 2.5).abs() < 0.1);
+        assert!(probe(&ff, &dir.0.join("missing.mp4")).is_err());
+    }
+
+    /// Bringing the frame rate down before scaling gives the same pictures as after it. Skipped without ffmpeg.
+    #[test]
+    fn rate_first_is_the_same() {
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        for (rate, to) in [("144", 60), ("60", 30), ("165", 60), ("240", 60)] {
+            let sum = |chain: String| hidden_command(&ff).args(["-v", "error", "-f", "lavfi", "-i", &format!("testsrc2=s=320x180:r={rate}:d=2"),
+                                                               "-vf", &chain, "-pix_fmt", "yuv420p", "-f", "framemd5", "-"]).output().unwrap().stdout;
+            let a = sum(format!("scale=200:-2:flags=lanczos,fps={to}"));
+            assert!(a.len() > 1000 && a == sum(format!("fps={to},scale=200:-2:flags=lanczos")), "{rate}");
+        }
+    }
+
+    #[test]
+    fn long_montages_are_cut_into_parts() {
+        for (n, overlap, dur) in [(13, 0.5, 4.0), (30, 0.7, 1.7), (63, 0.0, 2.35), (100, 0.6, 20.0)] {
+            let durations: Vec<f64> = (0..n).map(|i| dur + (i * 7 % 5) as f64 * 0.3).collect();
+            let overlaps = vec![overlap; n - 1];
+            let all = parts(&durations, &overlaps);
+            assert_eq!((all[0].first, all[0].from, all[0].start, all.last().unwrap().last), (0, 0.0, 0.0, n - 1));
+            let mut at = 0.0;
+            for (k, p) in all.iter().enumerate() {
+                assert!((2..=MAX_SHOTS).contains(&(p.last - p.first + 1)), "{p:?}");
+                assert!((p.start - at).abs() < 1e-9, "{p:?}");
+                at += p.frames as f64 / 60.0;
+                // What the clips of the part give: up to the border, which is in the middle of its last clip.
+                let clips: f64 = durations[p.first..=p.last].iter().sum::<f64>() - overlap * (p.last - p.first) as f64 - p.from;
+                let rest = clips - p.frames as f64 / 60.0;
+                match all.get(k + 1) {
+                    Some(next) => {
+                        assert_eq!(next.first, p.last);
+                        assert!(rest > overlap && next.from > overlap, "no transition at the border: {p:?} {next:?}");
+                        assert!((next.from + rest - durations[p.last]).abs() < 1e-6, "nothing lost, nothing twice: {p:?} {next:?}");
+                    }
+                    None => assert!(rest.abs() < 0.02, "{p:?}"),
+                }
+            }
+            let len = durations.iter().sum::<f64>() - overlap * (n - 1) as f64;
+            assert!((at - len).abs() < 0.02, "{at} {len}");
+        }
+    }
+
+    /// 15 clips in parts look and sound like all in one run: same length, same pictures (but for the encoder), with
+    /// transitions, zoom, watermark and music. Skipped without ffmpeg.
+    #[test]
+    fn parts_look_like_one_run() {
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        let dir = Work::new("parts'ü-test").unwrap(); // (the list of the parts has to quote that)
+        let mut clips = Vec::new();
+        for i in 0..15 {
+            // Every clip has its colors and its tone; one is without sound.
+            let p = dir.0.join(format!("c{i}.mp4"));
+            let d = 2.2 + (i % 3) as f64 * 0.4;
+            let (video, tone) = (format!("testsrc2=s=160x90:r=60:d={d},hue=h={}", i * 24), format!("sine=f={}:r=48000:d={d}", 200 + i * 60));
+            let mut args = vec!["-f", "lavfi", "-i", &video];
+            if i != 4 {
+                args.extend(["-f", "lavfi", "-i", &tone, "-c:a", "aac"]);
+            }
+            args.extend(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]);
+            make(&ff, &p, &args);
+            clips.push(p);
+        }
+        let music = dir.0.join("music.wav");
+        make(&ff, &music, &["-f", "lavfi", "-i", "sine=f=100:r=48000:d=5"]);
+        let mark = Mark { kind: crate::watermark::Kind::Text("Player".into()), pos: "br".into() };
+        let args = s(&["-c:v", "libx264", "-preset", "veryfast", "-crf", "8", "-pix_fmt", "yuv420p"]);
+        for (style, with) in [("mix", true), ("cut", false)] {
+            let opts = MontageOpts { transition: style, music: with.then(|| music.clone()), mark: with.then_some(&mark), size: (160, 90), ..Default::default() };
+            let (one, many) = (dir.0.join(format!("one-{style}.mp4")), dir.0.join(format!("many-{style}.mp4")));
+            let probes: Vec<Probe> = clips.iter().map(|c| probe(&ff, c).unwrap()).collect();
+            let shots: Vec<Shot> = probes.iter().enumerate().map(|(i, p)| Shot { dur: p.duration, audio: p.audio, marked: i == 2, fast: false }).collect();
+            let overlaps: Vec<f64> = (1..15).map(|i| transition_at(style, i).map(|t| t.1).unwrap_or(0.0)).collect();
+            let work = Work::new("parts-test").unwrap();
+            let font = mark.prepare(&work.0).unwrap();
+            let pulses: Vec<f64> = if with { (1..13).map(|i| i as f64 * 2.0).collect() } else { Vec::new() };
+            let plan = Plan { ffmpeg: &ff, video_args: &args, clips: &clips, shots: &shots, skip: &vec![0.0; 15], overlaps: &overlaps, opts: &opts,
+                              font: &font, pulses: &pulses, work: &work.0 };
+            finish(&one, |t| plan.in_one(t)).unwrap();
+            finish(&many, |t| plan.in_parts(t)).unwrap();
+            let pictures = |p: &Path| hidden_command(&ff).args(["-v", "error", "-i"]).arg(p).args(["-map", "0:v", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+                .output().unwrap().stdout;
+            let (a, b) = (pictures(&one), pictures(&many));
+            let size = 160 * 90 * 3 / 2;
+            let (na, nb) = (a.len() / size, b.len() / size);
+            assert!(na > 1500 && na.abs_diff(nb) <= 2, "{style}: {na} and {nb} pictures");
+            // Pictures may be one earlier or later (times are rounded), and differ a little (encoder).
+            let diff = |i: usize, j: usize| -> f64 {
+                a[i * size..(i + 1) * size].iter().zip(&b[j * size..(j + 1) * size]).map(|(x, y)| x.abs_diff(*y) as f64).sum::<f64>() / size as f64
+            };
+            let n = na.min(nb);
+            let worst = (2..n - 2).map(|i| (i, (i - 2..=i + 2).map(|j| diff(i, j)).fold(f64::MAX, f64::min))).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+            assert!(worst.1 < 4.0, "{style}: picture {} differs by {:.1}", worst.0, worst.1);
+            // Every picture has its time, 1/60 s after the last one.
+            let list = hidden_command(&ff).args(["-v", "error", "-i"]).arg(&many).args(["-map", "0:v", "-c", "copy", "-f", "framecrc", "-"]).output().unwrap().stdout;
+            let mut times: Vec<i64> = String::from_utf8_lossy(&list).lines().filter(|l| !l.starts_with('#')).map(|l| l.split(',').nth(2).unwrap().trim().parse().unwrap()).collect();
+            times.sort();
+            let step = times[1] - times[0];
+            assert!(step > 0 && times.windows(2).all(|w| w[1] - w[0] == step), "{style}");
+            // The sound: the same level everywhere (0.1 s steps; music and tones).
+            let (x, y) = (crate::highlights::levels(&ff, &one).unwrap(), crate::highlights::levels(&ff, &many).unwrap());
+            assert!(x.len().abs_diff(y.len()) <= 1, "{} {}", x.len(), y.len());
+            let off = x.iter().zip(&y).filter(|(p, q)| (*p - *q).abs() > 1.5).count();
+            assert!(off <= x.len() / 100, "{style}: {off} of {} steps sound different", x.len());
+        }
+        assert!(!names(&dir.0).iter().any(|n| n.starts_with('.')), "{:?}", names(&dir.0));
+    }
+
+    /// 30 clips with long paths, as they come from a deep folder: more than fits into a command if all of them
+    /// were named in one. Skipped without ffmpeg.
+    #[test]
+    fn joins_many_clips() {
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        let dir = Work::new("many-test").unwrap();
+        let folder = dir.0.join("a".repeat(100));
+        std::fs::create_dir_all(&folder).unwrap();
+        let first = folder.join(format!("{}.mp4", "c".repeat(60)));
+        make(&ff, &first, &["-f", "lavfi", "-i", "testsrc2=s=64x36:r=30:d=2", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=2", "-c:v", "libx264", "-preset", "ultrafast",
+                            "-pix_fmt", "yuv420p", "-c:a", "aac"]);
+        let clips: Vec<PathBuf> = (0..63).map(|i| {
+            let p = folder.join(format!("{}-{i}.mp4", "c".repeat(60)));
+            std::fs::copy(&first, &p).unwrap();
+            p
+        }).collect();
+        let args = s(&["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]);
+        let dst = dir.0.join("out.mp4");
+        montage(&ff, &args, &clips, &dst, &MontageOpts { size: (64, 36), ..Default::default() }).unwrap();
+        let p = probe(&ff, &dst).unwrap();
+        let d = probe(&ff, &first).unwrap().duration;
+        assert!((p.duration - (63.0 * d - 62.0 * 0.5)).abs() < 0.1, "{}", p.duration);
+        assert!(p.audio && (p.width, p.height) == (64, 36));
     }
 }

@@ -45,7 +45,7 @@ mod watermark;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Serialize;
@@ -114,6 +114,10 @@ struct AppInfo {
     blocked: bool,
     buffered: u32,
     buffer_total: u32,
+    /// The first page since the program started.
+    fresh: bool,
+    /// Memory of this PC.
+    ram_mb: u32,
     hotkey: String,
     hotkey_error: Option<String>,
     clip_seconds: u32,
@@ -187,8 +191,26 @@ fn state(app: &AppHandle) -> tauri::State<'_, AppState> {
 
 /// The page of the main window draws (see `page_active`).
 static PAGE_ACTIVE: AtomicBool = AtomicBool::new(true);
-/// The window opens as soon as its page is ready (start without --minimized).
+/// The window opens as soon as its page is ready.
 static SHOW_WHEN_READY: AtomicBool = AtomicBool::new(false);
+/// The main window is there only while it is needed: its page brings a whole browser along, which
+/// should not take memory from the game. Changed on the main thread only (except MAKING -> THERE).
+static WINDOW: AtomicU8 = AtomicU8::new(NONE);
+const NONE: u8 = 0;
+const MAKING: u8 = 1;
+const THERE: u8 = 2;
+const GOING: u8 = 3;
+/// How many windows there were since the start (the first page starts with the clip list).
+static WINDOWS: AtomicU32 = AtomicU32::new(0);
+/// The page has something to lose (see `page_busy`).
+static PAGE_BUSY: AtomicBool = AtomicBool::new(false);
+/// Since when the window is closed (not just minimized).
+static CLOSED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// Where the window was: (x, y, width, height, maximized).
+static PLACE: Mutex<Option<(i32, i32, u32, u32, bool)>> = Mutex::new(None);
+/// A closed window stays so long for the next time; not while a game runs.
+const REST_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+const REST_IN_GAME: std::time::Duration = std::time::Duration::from_secs(4);
 /// ClipTool is ending: nothing opens the window any more.
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
@@ -199,11 +221,13 @@ fn show_window(app: &AppHandle) {
         if QUITTING.load(Ordering::SeqCst) {
             return;
         }
-        let Some(w) = h.get_webview_window("main") else {
-            // A second start while the window is still being made: it opens as soon as it is ready.
+        let Some(w) = h.get_webview_window("main").filter(|_| WINDOW.load(Ordering::SeqCst) == THERE) else {
+            // Not there, being made or just going: it opens as soon as its page is ready.
             SHOW_WHEN_READY.store(true, Ordering::SeqCst);
+            make_window(&h);
             return;
         };
+        *CLOSED.lock().unwrap() = None;
         // The window library goes by its own note of what is visible: if another program has hidden the window, "show"
         // would do nothing. "hide" first brings the note in line.
         if !w.is_visible().unwrap_or(true) {
@@ -211,11 +235,193 @@ fn show_window(app: &AppHandle) {
         }
         let _ = w.unminimize();
         let _ = w.show();
+        if MAXIMIZE.swap(false, Ordering::SeqCst) {
+            let _ = w.maximize();
+        }
         let _ = w.set_focus();
         // Only now that the window is there: a page woken in a hidden window can get stuck at one frame a second.
         page_active(&h, true);
         SHOW_WHEN_READY.store(false, Ordering::SeqCst);
     });
+}
+
+/// Make the main window (hidden; `ui_ready` shows it). Does nothing if there is one already.
+fn make_window(app: &AppHandle) {
+    if QUITTING.load(Ordering::SeqCst) || WINDOW.compare_exchange(NONE, MAKING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return;
+    }
+    let app = app.clone();
+    // (Not on the main thread: making a page there, inside of an event, never ends.)
+    std::thread::spawn(move || {
+        if let Err(e) = build_window(&app) {
+            log::error!("window: {e}");
+            let _ = app.clone().run_on_main_thread(move || {
+                WINDOW.store(NONE, Ordering::SeqCst);
+                SHOW_WHEN_READY.store(false, Ordering::SeqCst);
+            });
+        }
+    });
+}
+
+/// Main window from tauri.conf.json.
+fn build_window(app: &AppHandle) -> tauri::Result<()> {
+    let cfg = state(app).cfg.lock().unwrap().clone();
+    let mut win = app.config().app.windows.iter().find(|w| w.label == "main").cloned().expect("main window in tauri.conf.json");
+    let show = SHOW_WHEN_READY.load(Ordering::SeqCst);
+    win.focus = show; // a window nobody sees must not take the keyboard from another program
+    win.theme = theme_of(&cfg.theme);
+    win.background_color = Some(window_color(&cfg.theme));
+    win.additional_browser_args = browser_args();
+    PAGE_BUSY.store(false, Ordering::SeqCst);
+    PAGE_ACTIVE.store(true, Ordering::SeqCst);
+    WINDOWS.fetch_add(1, Ordering::SeqCst);
+    *CLOSED.lock().unwrap() = Some(std::time::Instant::now());
+    let w = tauri::WebviewWindowBuilder::from_config(app, &win)?.build()?;
+    WINDOW.store(THERE, Ordering::SeqCst);
+    // Where it was before, if there is still a monitor.
+    let place = *PLACE.lock().unwrap(); // (not held: what follows waits for the main thread)
+    if let Some((x, y, width, height, max)) = place {
+        let on_screen = w.available_monitors().unwrap_or_default().iter().any(|m| {
+            let (p, s) = (m.position(), m.size());
+            x + 100 < p.x + s.width as i32 && x + width as i32 > p.x + 100 && y >= p.y - 10 && y + 60 < p.y + s.height as i32
+        });
+        if on_screen {
+            // (First to its monitor: one with another scaling would change the size once more.)
+            let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
+            let _ = w.set_size(tauri::PhysicalSize::new(width, height));
+        }
+        MAXIMIZE.store(max, Ordering::SeqCst);
+    }
+    watch_page(app, &w);
+    let opener = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        ui_ready(opener); // the page did not report: open anyway
+    });
+    Ok(())
+}
+
+/// The window was maximized before: again when it opens.
+static MAXIMIZE: AtomicBool = AtomicBool::new(false);
+
+/// CLIPTOOL_DEVTOOLS_PORT opens a local DevTools port for automated UI tests (only in builds with
+/// the feature "dev"). All windows need the same.
+fn browser_args() -> Option<String> {
+    let port: u16 = util::test_env("CLIPTOOL_DEVTOOLS_PORT")?.parse().ok()?;
+    Some(format!("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port}"))
+}
+
+/// If the browser behind the page ends (crash, driver reset), the window would stay empty: make a new one.
+fn watch_page(app: &AppHandle, w: &tauri::WebviewWindow) {
+    let (app, label) = (app.clone(), w.label().to_string());
+    let _ = w.with_webview(move |wv| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+        };
+        let handler = webview2_com::ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+            if let Some(a) = args {
+                unsafe { a.ProcessFailedKind(&mut kind)? };
+            }
+            log::warn!("page of \"{label}\": browser process failed ({})", kind.0);
+            if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+                let app = app.clone();
+                // (Not from inside of its own event.)
+                std::thread::spawn(move || page_failed(&app));
+            }
+            Ok(())
+        }));
+        unsafe {
+            let mut token = 0;
+            if let Ok(core) = wv.controller().CoreWebView2() {
+                let _ = core.add_ProcessFailed(&handler, &mut token);
+            }
+        }
+    });
+}
+
+fn page_failed(app: &AppHandle) {
+    // At most once a minute: a browser that cannot start must not be started over and over.
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap();
+        PAGE_BUSY.store(false, Ordering::SeqCst); // what it had to lose is lost
+        if let Some(ago) = last.map(|t| t.elapsed()).filter(|a| *a < std::time::Duration::from_secs(60)) {
+            let (app, made) = (app.clone(), WINDOWS.load(Ordering::SeqCst));
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(61).saturating_sub(ago));
+                if WINDOWS.load(Ordering::SeqCst) == made {
+                    page_failed(&app); // still that window
+                }
+            });
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if WINDOW.load(Ordering::SeqCst) != THERE || QUITTING.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(w) = h.get_webview_window("main") else { return };
+        // (Minimized it stays away until someone wants it: a new window would come to the front.)
+        SHOW_WHEN_READY.store(w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false), Ordering::SeqCst);
+        remove_window(&w);
+    });
+}
+
+/// (On the main thread.) The event that it is gone follows.
+fn remove_window(w: &tauri::WebviewWindow) {
+    if let (Ok(p), Ok(s)) = (w.outer_position(), w.inner_size()) {
+        let max = w.is_maximized().unwrap_or(false);
+        let mut place = PLACE.lock().unwrap();
+        // (A minimized window is somewhere far outside.)
+        if p.x > -30_000 && s.width > 200 && s.height > 200 {
+            let old = *place;
+            *place = match old {
+                // The size to go back to is the one before it was maximized.
+                Some((x, y, w, h, _)) if max => Some((x, y, w, h, true)),
+                None if max => Some((p.x.max(0) + 60, p.y.max(0) + 60, 1280, 800, true)),
+                _ => Some((p.x, p.y, s.width, s.height, max)),
+            };
+        }
+    }
+    WINDOW.store(GOING, Ordering::SeqCst);
+    if let Err(e) = w.destroy() {
+        log::warn!("window: {e}");
+        WINDOW.store(THERE, Ordering::SeqCst);
+    }
+}
+
+/// Every 2 s: a closed window goes after a while, and with it the browser.
+fn rest_window(app: &AppHandle) {
+    let in_game = util::GAME_RUNS.load(Ordering::SeqCst);
+    let due = CLOSED.lock().unwrap().is_some_and(|t| t.elapsed() >= if in_game { REST_IN_GAME } else { REST_AFTER });
+    if !due || WINDOW.load(Ordering::SeqCst) != THERE || PAGE_BUSY.load(Ordering::SeqCst) || SHOW_WHEN_READY.load(Ordering::SeqCst) {
+        return;
+    }
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(w) = h.get_webview_window("main") else { return };
+        let still = WINDOW.load(Ordering::SeqCst) == THERE && !SHOW_WHEN_READY.load(Ordering::SeqCst) && !PAGE_BUSY.load(Ordering::SeqCst)
+            && CLOSED.lock().unwrap().is_some() && !w.is_visible().unwrap_or(true);
+        if still {
+            remove_window(&w);
+        }
+    });
+}
+
+/// The page has something to lose (an unsaved change, a running export, an open dialog): its
+/// window stays, also while it is closed.
+#[tauri::command(async)]
+fn page_busy(busy: bool) {
+    PAGE_BUSY.store(busy, Ordering::SeqCst);
+}
+
+#[tauri::command(async)]
+fn replay_playing() -> Option<replay::Play> {
+    replay::playing()
 }
 
 /// Let the page of the main window work, or rest. WebView2 does not notice by itself that its window is minimized
@@ -264,9 +470,25 @@ fn wake_page(app: AppHandle) {
 /// The page works exactly while the window can be seen. The window events set this at once; `game_watch` asks again every
 /// 2 s, because another program can show or hide the window without one.
 fn sync_page(app: &AppHandle) {
-    let Some(w) = app.get_webview_window("main") else { return };
-    let seen = w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false);
-    page_active(app, seen || SHOW_WHEN_READY.load(Ordering::SeqCst));
+    let Some(w) = app.get_webview_window("main").filter(|_| WINDOW.load(Ordering::SeqCst) == THERE) else { return };
+    let visible = w.is_visible().unwrap_or(true);
+    let seen = visible && !w.is_minimized().unwrap_or(false);
+    let opening = SHOW_WHEN_READY.load(Ordering::SeqCst);
+    page_active(app, seen || opening);
+    // Minimized, and a game runs: the memory goes to the game, once. (A closed window goes altogether.)
+    static TRIMMED: AtomicBool = AtomicBool::new(false);
+    let give = visible && !seen && !opening && util::GAME_RUNS.load(Ordering::SeqCst);
+    if give && !TRIMMED.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(util::trim_browser);
+    } else if seen {
+        TRIMMED.store(false, Ordering::SeqCst);
+    }
+    let mut closed = CLOSED.lock().unwrap();
+    if visible || opening {
+        *closed = None;
+    } else if closed.is_none() {
+        *closed = Some(std::time::Instant::now());
+    }
 }
 
 /// The page has drawn its first picture: the window opens with it, not with an empty frame.
@@ -320,6 +542,9 @@ fn notify_unless(app: &AppHandle, in_game: bool, title: &str, body: &str) {
 }
 
 fn allow_asset_dir(app: &AppHandle, dir: &Path) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
     let _ = std::fs::create_dir_all(dir);
     let _ = app.asset_protocol_scope().allow_directory(dir, true);
 }
@@ -343,7 +568,15 @@ fn set_status(app: &AppHandle, st: &str, msg: &str) {
     }
     let _ = app.emit("status", StatusPayload { state: st.into(), message: msg.into() });
     if st == "error" {
-        notify(app, t("err_title"), msg);
+        // Said once: the game detection tries again for as long as the game runs.
+        static SAID: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+        let mut said = SAID.lock().unwrap();
+        let again = said.as_ref().is_some_and(|(m, at)| m == msg && at.elapsed() < std::time::Duration::from_secs(600));
+        if !again {
+            *said = Some((msg.to_string(), std::time::Instant::now()));
+            drop(said);
+            notify(app, t("err_title"), msg);
+        }
     }
 }
 
@@ -368,9 +601,6 @@ fn theme_of(theme: &str) -> Option<tauri::Theme> {
     }
 }
 
-/// Every 2 s: look for a game in the foreground. A new game starts the recording on its
-/// monitor; when the game process ends, a recording started this way stops again.
-/// If the user stops the recording while a game runs, it is not restarted for that game.
 /// Since when the game has excluded its window from recordings (display::capture_blocked).
 static BLOCKED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
@@ -402,39 +632,86 @@ fn watch_block(app: &AppHandle) {
     if blocked {
         log::warn!("{name} excludes its window from recordings");
         if cfg.overlay {
-            overlay::show(app, t("blocked_overlay"), game_window(app));
+            overlay::show(t("blocked_overlay"), game_window(app));
         }
         if cfg.sound_feedback {
             sound::play(Sound::Failed, cfg.sound_volume);
         }
         notify(app, t("blocked_title"), &tf("blocked_text", &[("game", &name)]));
-    } else if st.recorder.running() {
+    } else if st.recorder.running() && st.game.lock().unwrap().as_ref().is_some_and(|g| display::window_alive(g.hwnd)) {
         log::info!("the game can be recorded again");
         if cfg.overlay {
-            overlay::show(app, t("unblocked_overlay"), game_window(app));
+            overlay::show(t("unblocked_overlay"), game_window(app));
         }
     }
     let (s, m) = st.status.lock().unwrap().clone();
     let _ = app.emit("status", StatusPayload { state: s, message: m });
 }
 
+/// A failed start is tried again after so many seconds (longer and longer), not with every look.
+const RETRY: [u64; 4] = [10, 30, 60, 300];
+
+/// Another window of the same game (a dialog, a launcher screen) does not take the place of the one
+/// that is recorded, as long as that one is there and not smaller.
+fn stays(recorded: isize, new: isize) -> bool {
+    if recorded == new {
+        return true;
+    }
+    let area = |h: isize| display::window_size(h).map_or(0, |(w, h)| w as u64 * h as u64);
+    display::window_alive(recorded) && display::visible(recorded) && !display::minimized(recorded) && area(recorded) >= area(new)
+}
+
+/// Every 2 s: look for a game in the foreground. A new game starts the recording on its
+/// monitor; when the game process ends, a recording started this way stops again.
+/// If the user stops the recording while a game runs, it is not restarted for that game.
 fn game_watch(app: AppHandle) {
+    // Another program in front while the game still runs: (its process, how often in a row).
+    let mut other = (0u32, 0u32);
+    // Starts that failed for this game, and when the last one did.
+    let (mut failed, mut failed_at) = (0usize, None::<std::time::Instant>);
+    let mut known_error = false; // it is from before the last start
+    let mut by_hand = false; // a recording ran that the game did not start: it does not end with the game
+    let mut ok_since = None::<std::time::Instant>;
     loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
         watch_block(&app);
         let h = app.clone();
         let _ = app.run_on_main_thread(move || sync_page(&h));
+        rest_window(&app);
         let st = state(&app);
         let cfg = st.cfg.lock().unwrap().clone();
         let known = st.game.lock().unwrap().clone();
-        match (games::foreground_game(), known) {
-            (Some(g), prev) => {
-                if prev.as_ref().map(|p| p.pid) != Some(g.pid) {
+        let mut found = games::foreground_game();
+        // A program that only looks like a game (a launcher, an overlay, a fullscreen tool) must not take
+        // over in passing: the buffer would be lost. The game's own end is noticed at once.
+        match (&found, &known) {
+            (Some(g), Some(k)) if g.pid != k.pid => {
+                other = if other.0 == g.pid { (g.pid, other.1 + 1) } else { (g.pid, 1) };
+                // (One that ended: first its end, the new game with the next look.)
+                if other.1 < 6 || !games::process_alive(k.pid) {
+                    found = None;
+                }
+            }
+            _ => other = (0, 0),
+        }
+        match (found, known) {
+            (Some(mut g), prev) => {
+                if let Some(p) = prev.as_ref().filter(|p| p.pid == g.pid && stays(p.hwnd, g.hwnd)) {
+                    g.hwnd = p.hwnd;
+                }
+                let new = prev.as_ref().map(|p| p.pid) != Some(g.pid);
+                // First of all: nothing may start work in the background from now on.
+                *st.game.lock().unwrap() = Some(g.clone());
+                util::GAME_RUNS.store(true, Ordering::SeqCst);
+                BACKGROUND_STOP.store(true, Ordering::SeqCst);
+                if new {
                     log::info!("game detected: {} (pid {})", g.name, g.pid);
-                    ARCHIVE_STOP.store(true, Ordering::SeqCst);
                     *st.game_since.lock().unwrap() = Some((g.name.clone(), chrono::Local::now().timestamp()));
                     *st.recorder.game_name.lock().unwrap() = Some(g.name.clone());
                     *st.recorder.game_pid.lock().unwrap() = Some(g.pid);
+                    st.recorder.forget_failures();
+                    (failed, failed_at, ok_since) = (0, None, None);
+                    (known_error, by_hand) = (true, false);
                     let _ = app.emit("game", g.name.clone());
                     let suppressed = *st.suppress_pid.lock().unwrap() == Some(g.pid);
                     let will_run = st.recorder.running() || (cfg.auto_game && !suppressed);
@@ -442,24 +719,54 @@ fn game_watch(app: AppHandle) {
                         begin_session(app.clone(), true);
                     }
                 }
-                *st.game.lock().unwrap() = Some(g.clone());
                 *st.recorder.window_override.lock().unwrap() = Some(g.hwnd);
                 let monitor = if cfg.monitor_auto { display::output_for_window(g.hwnd) } else { None };
                 if monitor.is_some() {
                     *st.recorder.monitor_override.lock().unwrap() = monitor;
                 }
-                let starting = st.status.lock().unwrap().0 == "starting";
+                let status = st.status.lock().unwrap().0.clone();
+                let starting = status == "starting";
+                let running = st.recorder.running();
+                // How it went since the last look.
+                if running {
+                    (failed_at, known_error) = (None, false);
+                    by_hand |= !st.auto_started.load(Ordering::SeqCst);
+                    if ok_since.get_or_insert_with(std::time::Instant::now).elapsed() > std::time::Duration::from_secs(60) {
+                        failed = 0;
+                    }
+                } else if !starting {
+                    ok_since = None;
+                    if status == "error" && !known_error {
+                        known_error = true;
+                        failed_at = Some(std::time::Instant::now());
+                        failed += 1;
+                    }
+                }
+                let wait = std::time::Duration::from_secs(RETRY[failed.clamp(1, RETRY.len()) - 1]);
+                let due = failed_at.is_none_or(|t| t.elapsed() >= wait);
                 let suppressed = *st.suppress_pid.lock().unwrap() == Some(g.pid);
                 let ending = QUITTING.load(Ordering::SeqCst) || st.updating.load(Ordering::SeqCst); // a session is being finished
-                if cfg.auto_game && !suppressed && !st.recorder.running() && !starting && !ending {
-                    st.auto_started.store(true, Ordering::SeqCst);
-                    notify(&app, "ClipTool", &tf("game_started", &[("game", &g.name)]));
-                    start_recording(&app);
-                } else if st.recorder.running() && !starting && {
-                    // Record the game window itself, or follow the game to its monitor.
+                if cfg.auto_game && !suppressed && !running && !starting && !ending {
+                    if due {
+                        if !by_hand {
+                            st.auto_started.store(true, Ordering::SeqCst);
+                        }
+                        if failed == 0 {
+                            notify(&app, "ClipTool", &tf("game_started", &[("game", &g.name)]));
+                        }
+                        failed_at = None;
+                        known_error = false;
+                        start_recording(&app);
+                    }
+                } else if running && !starting && {
+                    // Record the game window itself, or follow the game to its monitor. (An HDR screen is
+                    // recorded as a whole.)
                     let window_ok = cfg.capture_window && display::window_alive(g.hwnd)
-                        && *st.recorder.window_failed.lock().unwrap() != Some(g.hwnd);
-                    if window_ok {
+                        && *st.recorder.window_failed.lock().unwrap() != Some(g.hwnd)
+                        && !st.recorder.hdr_active.load(Ordering::SeqCst);
+                    // With the game's sound only: that of this game.
+                    let other_sound = audio::app_sound(&cfg) && *st.recorder.current_pid.lock().unwrap() != Some(g.pid);
+                    other_sound || if window_ok {
                         *st.recorder.current_window.lock().unwrap() != Some(g.hwnd)
                     } else {
                         cfg.monitor_auto && monitor.is_some() && *st.recorder.current_monitor.lock().unwrap() != monitor
@@ -478,7 +785,8 @@ fn game_watch(app: AppHandle) {
                     continue; // alt-tabbed out, the game still runs
                 }
                 log::info!("game closed: {}", prev.name);
-                ARCHIVE_STOP.store(false, Ordering::SeqCst);
+                // What was about to become a clip: before the recording ends.
+                events::flush();
                 if let Some((name, since)) = st.game_since.lock().unwrap().take() {
                     *st.last_session.lock().unwrap() = Some((name.clone(), since));
                     if cfg.session_recap {
@@ -486,20 +794,44 @@ fn game_watch(app: AppHandle) {
                     }
                 }
                 *st.game.lock().unwrap() = None;
-                *st.recorder.game_name.lock().unwrap() = None;
+                util::GAME_RUNS.store(false, Ordering::SeqCst);
+                BACKGROUND_STOP.store(false, Ordering::SeqCst);
                 *st.recorder.game_pid.lock().unwrap() = None;
                 *st.recorder.monitor_override.lock().unwrap() = None;
                 *st.recorder.window_override.lock().unwrap() = None;
                 *st.suppress_pid.lock().unwrap() = None;
-                if st.session_auto.swap(false, Ordering::SeqCst) && st.recorder.session_info().is_some() {
-                    st.recorder.stop_session();
-                    let _ = app.emit("session", false);
-                }
-                if st.auto_started.swap(false, Ordering::SeqCst) && st.recorder.running() {
-                    notify(&app, "ClipTool", &tf("game_ended", &[("game", &prev.name)]));
-                    let rec = st.recorder.clone();
-                    std::thread::spawn(move || rec.stop());
-                }
+                let session = st.session_auto.swap(false, Ordering::SeqCst);
+                let auto = st.auto_started.swap(false, Ordering::SeqCst);
+                let h = app.clone();
+                std::thread::spawn(move || {
+                    let st = state(&h);
+                    // A clip that is being saved needs the buffer, and the name of the game.
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    st.recorder.wait_saved(std::time::Duration::from_secs(20));
+                    let next = st.game.lock().unwrap().is_some();
+                    if !next {
+                        *st.recorder.game_name.lock().unwrap() = None;
+                    }
+                    if session && st.recorder.session_info().is_some() {
+                        st.recorder.stop_session();
+                        let _ = h.emit("session", false);
+                        if next && st.cfg.lock().unwrap().session_auto {
+                            begin_session(h.clone(), true); // a session of its own for the next game
+                        }
+                    }
+                    // (The next game is there already: the recording goes on for that one.)
+                    let active = st.recorder.running() || st.status.lock().unwrap().0 == "starting";
+                    if auto && next {
+                        if active {
+                            st.auto_started.store(true, Ordering::SeqCst);
+                        }
+                    } else if auto {
+                        if active {
+                            notify(&h, "ClipTool", &tf("game_ended", &[("game", &prev.name)]));
+                        }
+                        st.recorder.stop(); // (also a start that is under way, or one that is tried again later)
+                    }
+                });
                 let _ = app.emit("game", "");
             }
             (None, None) => {}
@@ -567,16 +899,25 @@ fn update_flow(app: AppHandle) {
             }
             Ok(setup) => {
                 notify(&app, t("update_title"), &tf("updating", &[("v", &info.version)]));
+                let recording = st.recorder.running();
                 st.hotkeys.lock().unwrap().clear();
+                events::flush();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                st.recorder.wait_saved(std::time::Duration::from_secs(20));
                 st.recorder.stop();
                 recorder::wait_finishing(std::time::Duration::from_secs(120)); // a session file would be cut off
-                match updater::launch_installer(setup) {
+                match updater::launch_installer(setup).and_then(|mut i| i.wait_started()) {
                     Ok(()) => {
                         std::thread::sleep(std::time::Duration::from_millis(800));
+                        Recorder::clean_buffer();
                         app.exit(0);
                     }
+                    // It did not start, or nobody allowed it: everything goes on as before.
                     Err(e) => {
                         register_hotkey(&app);
+                        if recording {
+                            start_recording(&app);
+                        }
                         fail(e);
                     }
                 }
@@ -584,6 +925,77 @@ fn update_flow(app: AppHandle) {
             Err(e) => fail(e),
         }
     });
+}
+
+/// Files nobody needs any more: what a run that was cut off left behind, and what belonged to clips
+/// that are gone.
+fn tidy(app: &AppHandle) {
+    let st = state(app);
+    if st.updating.load(Ordering::SeqCst) {
+        return;
+    }
+    watermark::clean_stale();
+    let temp = std::env::temp_dir();
+    let day = std::time::Duration::from_secs(86_400);
+    let older = |p: &Path, than: std::time::Duration| {
+        p.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > than)
+    };
+    // (The installer of an update may still run for a moment: then it stays until the next time.)
+    let _ = std::fs::remove_dir_all(temp.join("ClipTool-Update"));
+    for e in std::fs::read_dir(temp.join("ClipTool-Replay")).into_iter().flatten().flatten() {
+        if older(&e.path(), std::time::Duration::from_secs(3600)) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    // What was being made when a run was cut off: previews, stickers and sounds, the speech model.
+    for (dir, part) in [(config::thumb_dir(), ""), (config::assets_dir().join("stickers"), ""), (config::assets_dir().join("sfx"), ""),
+                        (config::local_dir().join("models"), ".part")] {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let unfinished = if part.is_empty() { name.starts_with('.') } else { name.ends_with(part) };
+            if unfinished && older(&e.path(), day) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    // (Grammar files of the voice command of a run that was cut off.)
+    for e in std::fs::read_dir(&temp).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with("cliptool-voice-") && name.ends_with(".grxml") && older(&e.path(), day) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    // Previews, performance data and phone versions of clips that are gone. Not if the clip folder is
+    // empty or missing: it may be on a drive that is not there right now.
+    let root = clip_root(app);
+    let files = library::files(&root);
+    if files.is_empty() {
+        return;
+    }
+    let thumbs: std::collections::HashSet<String> = files.iter().filter_map(|f| file_key(&f.0)).collect();
+    let gone = |dir: PathBuf, age: std::time::Duration, known: &dyn Fn(&str) -> bool| {
+        let (mut n, mut bytes) = (0, 0);
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let ours = stem.len() == 32 && stem.bytes().all(|b| b.is_ascii_hexdigit());
+            if ours && !known(&stem) && older(&p, age) {
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                if std::fs::remove_file(&p).is_ok() {
+                    n += 1;
+                    bytes += size;
+                }
+            }
+        }
+        (n, bytes)
+    };
+    let (a, b) = gone(config::thumb_dir(), day, &|s| thumbs.contains(s));
+    // (Not the performance data: it cannot be made again, and the clips may just be in another folder.)
+    let phone: std::collections::HashSet<String> = files.iter().filter_map(|f| mobile::key(&f.0)).collect();
+    let (e, f) = gone(mobile::cache_dir(), day, &|s| phone.contains(s));
+    if a + e > 0 {
+        log::info!("tidied up: {} files of clips that are gone, {} MB", a + e, (b + f) / 1_000_000);
+    }
 }
 
 /// Check at start (after 15 s) and every 6 hours. Nothing is installed without the
@@ -597,18 +1009,18 @@ fn update_watch(app: AppHandle) {
         let st = state(&app);
         let cfg = st.cfg.lock().unwrap().clone();
         // The best-of re-encodes for a minute or two: not right at start, not while a game runs.
-        if cfg.bestof_weekly && started.elapsed() >= std::time::Duration::from_secs(105)
-            && st.game.lock().unwrap().is_none() {
-            weekly_bestof(&app);
+        if cfg.bestof_weekly && started.elapsed() >= std::time::Duration::from_secs(105) && quiet(&app) {
+            util::stoppable(&BACKGROUND_STOP, || weekly_bestof(&app));
         }
         if cfg.update_check && !util::is_packaged()
             && last_check.map_or(true, |c| c.elapsed() >= std::time::Duration::from_secs(6 * 3600)) {
             last_check = Some(std::time::Instant::now());
             let _ = check_and_store(&app);
         }
-        if last_cleanup.map_or(true, |c| c.elapsed() >= std::time::Duration::from_secs(6 * 3600)) {
+        if quiet(&app) && started.elapsed() >= std::time::Duration::from_secs(105) && last_cleanup.map_or(true, |c| c.elapsed() >= std::time::Duration::from_secs(6 * 3600)) {
             last_cleanup = Some(std::time::Instant::now());
             library::cleanup(&cfg);
+            tidy(&app);
         }
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
@@ -624,9 +1036,25 @@ async fn check_update(app: AppHandle) -> Result<Option<String>, String> {
         .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn install_update(app: AppHandle) {
     update_flow(app);
+}
+
+/// The page is asking for a key: no hotkey works meanwhile.
+static CAPTURING: AtomicBool = AtomicBool::new(false);
+/// Changes of the hotkeys and the settings take turns.
+static SETTINGS: Mutex<()> = Mutex::new(());
+
+/// The hotkeys work again, whatever the page is doing.
+fn end_capture(app: &AppHandle) {
+    if CAPTURING.swap(false, Ordering::SeqCst) {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let _turn = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+            register_hotkey(&app);
+        });
+    }
 }
 
 /// Register all hotkeys: clip, long clip, screenshot, marker, replay, session, stream.
@@ -683,7 +1111,7 @@ fn screenshot_flow(app: AppHandle) {
         match &res {
             Ok(p) => {
                 if cfg.overlay {
-                    overlay::show(&app, t("overlay_shot"), game_window(&app));
+                    overlay::show(t("overlay_shot"), game_window(&app));
                 }
                 notify_unless(&app, cfg.overlay, t("overlay_shot"), &p.file_name().unwrap_or_default().to_string_lossy());
             }
@@ -708,7 +1136,7 @@ fn marker_flow(app: AppHandle) {
         match res {
             Ok(()) => {
                 if cfg.overlay {
-                    overlay::show(&app, t("marker_set"), game_window(&app));
+                    overlay::show(t("marker_set"), game_window(&app));
                 }
                 let _ = app.emit("toast", t("marker_set").to_string());
             }
@@ -731,8 +1159,21 @@ fn replay_flow(app: AppHandle) {
             notify(&app, t("no_clip_title"), t("no_clip"));
             return;
         }
+        if !replay::begin() {
+            return; // pressed again while it is being saved
+        }
+        // The window is made meanwhile: it is there when the video is.
+        let maker = std::thread::spawn({
+            let app = app.clone();
+            move || replay::prepare(&app, browser_args())
+        });
         let secs = cfg.replay_seconds.clamp(5, 30);
-        match st.recorder.save_temp(secs) {
+        let saved = st.recorder.save_temp(secs);
+        if !matches!(maker.join(), Ok(Ok(()))) {
+            log::warn!("replay window could not be made");
+        }
+        replay::done();
+        match saved {
             Ok(p) => {
                 let dur = st.recorder.ensure_ffmpeg().ok().and_then(|f| media::probe_duration(&f, &p)).unwrap_or(secs as f64);
                 let game = st.recorder.game_name.lock().unwrap().clone();
@@ -742,7 +1183,10 @@ fn replay_flow(app: AppHandle) {
                 };
                 replay::show(&app, &p, dur, &title, game_window(&app));
             }
-            Err(e) => notify(&app, t("replay_title"), &e),
+            Err(e) => {
+                replay::hide(&app);
+                notify(&app, t("replay_title"), &e)
+            }
         }
     });
 }
@@ -776,7 +1220,8 @@ fn begin_session(app: AppHandle, auto: bool) {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
         }
-        if st.recorder.session_info().is_some() {
+        // (The game may have ended meanwhile.)
+        if st.recorder.session_info().is_some() || (auto && st.game.lock().unwrap().is_none()) {
             return;
         }
         match st.recorder.start_session() {
@@ -784,7 +1229,7 @@ fn begin_session(app: AppHandle, auto: bool) {
                 st.session_auto.store(auto, Ordering::SeqCst);
                 let in_game = st.cfg.lock().unwrap().overlay;
                 if in_game {
-                    overlay::show(&app, t("session_started"), game_window(&app));
+                    overlay::show(t("session_started"), game_window(&app));
                 }
                 notify_unless(&app, in_game, t("session_title"), t("session_started"));
                 let _ = app.emit("session", true);
@@ -854,6 +1299,7 @@ fn stream_toggle_flow(app: &AppHandle) {
     };
     let rec = st.recorder.clone();
     let running = rec.running();
+    rec.note_stream(target.clone()); // (the chat, started below, ends without a stream)
     set_status(app, "starting", t("status_restarting"));
     std::thread::spawn(move || {
         rec.set_stream(Some(target)); // restarts a running recording with the stream
@@ -895,6 +1341,9 @@ fn recorder_event(app: &AppHandle, e: recorder::RecEvent) {
         recorder::RecEvent::SessionFailed(e) => {
             notify(app, t("session_title"), &tf("session_failed", &[("e", &e)]));
             let _ = app.emit("session", false);
+        }
+        recorder::RecEvent::OtherFolder(p) => {
+            notify(app, t("saved_title"), &tf("folder_fallback", &[("d", &p.to_string_lossy())]));
         }
         recorder::RecEvent::StreamFailed(e) => {
             notify(app, t("stream_title"), &tf("stream_failed", &[("e", &e)]));
@@ -944,10 +1393,17 @@ fn apply_voice(app: &AppHandle) {
     });
 }
 
+#[derive(Serialize)]
+struct ShareLink {
+    link: String,
+    /// It is on the clipboard.
+    copied: bool,
+}
+
 /// Upload a clip (or the trimmed part) and copy the link. Too big for the host: made smaller
 /// first, like for Discord. Progress goes to the page as "share-progress" (0..100).
 #[tauri::command]
-async fn share_link(app: AppHandle, path: String, start: f64, end: f64) -> Result<String, String> {
+async fn share_link(app: AppHandle, path: String, start: f64, end: f64) -> Result<ShareLink, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let st = state(&app);
         let host = st.cfg.lock().unwrap().share_host.clone();
@@ -985,25 +1441,25 @@ async fn share_link(app: AppHandle, path: String, start: f64, end: f64) -> Resul
             }
         });
         let link = res.map_err(|e| tf("share_failed", &[("e", &e)]))?;
-        let _ = util::copy_text_to_clipboard(&link);
+        let copied = util::copy_text_to_clipboard(&link).map_err(|e| log::warn!("clipboard: {e}")).is_ok();
         log::info!("share link for {}", src.display());
-        Ok(link)
+        Ok(ShareLink { link, copied })
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_toggle(app: AppHandle) {
     session_toggle_flow(&app);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn stream_toggle(app: AppHandle) {
     stream_toggle_flow(&app);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn replay_now(app: AppHandle) {
     replay_flow(app);
 }
@@ -1035,13 +1491,13 @@ fn list_assets(dir: &Path, exts: &[&str]) -> Vec<Asset> {
 }
 
 /// Own stickers (pictures and emojis used before), newest first.
-#[tauri::command]
+#[tauri::command(async)]
 fn list_stickers() -> Vec<Asset> {
     list_assets(&config::assets_dir().join("stickers"), &["png"])
 }
 
 /// Own sound effects, newest first.
-#[tauri::command]
+#[tauri::command(async)]
 fn list_sounds() -> Vec<Asset> {
     list_assets(&config::assets_dir().join("sfx"), &["wav"])
 }
@@ -1070,13 +1526,12 @@ async fn store_sticker(app: AppHandle, request: tauri::ipc::Request<'_>) -> Resu
         let tmp = dir.join(format!(".upload.{ext}"));
         std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
         let new = dir.join(".new.png");
-        let ok = util::hidden_command(&ffmpeg)
+        let ok = util::run(util::background_command(&ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-y"])
             .args(util::input(&tmp))
             .args(["-frames:v", "1", "-vf", "scale='min(512,iw)':'min(512,ih)':force_original_aspect_ratio=decrease:flags=lanczos",
                    "-pix_fmt", "rgba"])
-            .arg(&new)
-            .output()
+            .arg(&new))
             .map(|o| o.status.success())
             .unwrap_or(false);
         let _ = std::fs::remove_file(&tmp);
@@ -1121,12 +1576,11 @@ async fn store_sound(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result
             out = dir.join(format!("{stem}-{i}.wav"));
             i += 1;
         }
-        let ok = util::hidden_command(&ffmpeg)
+        let ok = util::run(util::background_command(&ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-y"])
             .args(util::input(&tmp))
             .args(["-vn", "-t", "10", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le"])
-            .arg(&out)
-            .output()
+            .arg(&out))
             .map(|o| o.status.success())
             .unwrap_or(false);
         let _ = std::fs::remove_file(&tmp);
@@ -1157,7 +1611,7 @@ async fn sound_file(app: AppHandle, sound: String) -> Result<String, String> {
 }
 
 /// Remove an own sticker or sound ("stickers" / "sfx").
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_asset(kind: String, name: String) -> Result<(), String> {
     let folder = if kind == "sfx" { "sfx" } else { "stickers" };
     if util::safe_filename(&name) != name || name.starts_with('.') || name.starts_with("builtin-") {
@@ -1179,8 +1633,16 @@ fn perf_data(app: AppHandle, path: String) -> Option<perflog::PerfData> {
     perflog::load(&library::key(&clip_root(&app), Path::new(&path)))
 }
 
-/// A game started: running archive work stops at once (the game gets the graphics card).
-static ARCHIVE_STOP: AtomicBool = AtomicBool::new(false);
+/// A game started: work in the background stops at once (the game gets the graphics card).
+static BACKGROUND_STOP: AtomicBool = AtomicBool::new(false);
+
+/// Nothing of the user's is going on that work in the background would slow down.
+fn quiet(app: &AppHandle) -> bool {
+    let st = state(app);
+    let game = st.game.lock().unwrap().is_some();
+    !game && st.recorder.session_info().is_none() && !st.recorder.streaming() && !QUITTING.load(Ordering::SeqCst)
+        && !st.updating.load(Ordering::SeqCst)
+}
 
 /// Convert old clips to AV1 now (also used by the background check). Returns (converted, bytes saved).
 fn archive_flow(app: &AppHandle) -> Result<(usize, u64), String> {
@@ -1188,11 +1650,16 @@ fn archive_flow(app: &AppHandle) -> Result<(usize, u64), String> {
     let cfg = st.cfg.lock().unwrap().clone();
     let ffmpeg = st.recorder.ensure_ffmpeg()?;
     let root = clip_root(app);
+    if !cfg.archive_favorites && !library::favorites_known() {
+        log::warn!("archive: skipped, favorites unknown");
+        return Ok((0, 0));
+    }
     let days = if cfg.archive_days == 0 { 30 } else { cfg.archive_days };
-    let list = archive::due(&root, days, cfg.archive_favorites, &|p: &Path| library::is_favorite(&library::key(&root, p)));
-    ARCHIVE_STOP.store(st.game.lock().unwrap().is_some(), Ordering::SeqCst);
+    // "Right after the game": what is not brand new any more (it may just be watched or sent).
+    let age = if cfg.archive_after_game { std::time::Duration::from_secs(120) } else { std::time::Duration::from_secs(days as u64 * 86_400) };
+    let list = archive::due(&root, age, cfg.archive_favorites, &|p: &Path| library::is_favorite(&library::key(&root, p)));
     let h = app.clone();
-    let (n, saved) = archive::run(&ffmpeg, cfg.quality, list, &ARCHIVE_STOP, &move |done, total, saved| {
+    let (n, saved) = archive::run(&ffmpeg, cfg.quality, list, &BACKGROUND_STOP, &move |done, total, saved| {
         let _ = h.emit("archive-progress", (done, total, saved));
     });
     if n > 0 {
@@ -1206,13 +1673,21 @@ async fn archive_now(app: AppHandle) -> Result<(usize, u64), String> {
     tauri::async_runtime::spawn_blocking(move || archive_flow(&app)).await.map_err(|e| e.to_string())?
 }
 
-/// Every 10 minutes while no game runs: old clips to AV1 (setting "archive_days").
+/// While no game runs: old clips to AV1 (setting "archive_days"), every 10 minutes; right after the
+/// game a minute after it ended.
 fn archive_watch(app: AppHandle) {
+    let mut quiet_for = 0;
+    let mut last = Some(std::time::Instant::now());
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(600));
+        std::thread::sleep(std::time::Duration::from_secs(30));
         let st = state(&app);
-        let on = st.cfg.lock().unwrap().archive_days > 0;
-        if on && st.game.lock().unwrap().is_none() && !archive::BUSY.load(Ordering::SeqCst) {
+        quiet_for = if quiet(&app) { quiet_for + 30 } else { 0 };
+        let (on, soon) = { let c = st.cfg.lock().unwrap(); (c.archive_days > 0, c.archive_after_game) };
+        let since = last.map_or(u64::MAX, |t| t.elapsed().as_secs());
+        let due = if soon { quiet_for >= 60 && since >= 120 } else { quiet_for >= 60 && since >= 600 };
+        // (A recap being made reads the same clips.)
+        if on && due && !archive::BUSY.load(Ordering::SeqCst) && !st.bestof_busy.load(Ordering::SeqCst) {
+            last = Some(std::time::Instant::now());
             match archive_flow(&app) {
                 Ok((n, saved)) if n > 0 => log::info!("archive: {n} clips, {} MB saved", saved / 1_000_000),
                 Ok(_) => {}
@@ -1269,6 +1744,9 @@ fn recap_flow(app: &AppHandle, game: &str, from: i64, to: i64) -> Result<Option<
     }
     let result = (|| {
         let cands = recap_candidates(app, game, from, to)?;
+        if util::stopped() {
+            return Err(exports::STOPPED.into()); // (what was found is not all there is)
+        }
         let Some(pieces) = recap::choose(cands, recap::MAX_LEN, 0.6) else { return Ok(None) };
         let ffmpeg = st.recorder.ensure_ffmpeg()?;
         let cfg = st.cfg.lock().unwrap().clone();
@@ -1298,7 +1776,20 @@ fn recap_after_game(app: &AppHandle, game: String, from: i64) {
         // The last auto clip of the game may still be on its way.
         std::thread::sleep(std::time::Duration::from_secs(20));
         let to = chrono::Local::now().timestamp();
-        match recap_flow(&app, &game, from, to) {
+        let result = loop {
+            // Not into the next game; if that starts meanwhile, once more after it (today).
+            while !quiet(&app) {
+                if QUITTING.load(Ordering::SeqCst) || chrono::Local::now().timestamp() - to > 12 * 3600 {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(10));
+            }
+            match util::stoppable(&BACKGROUND_STOP, || recap_flow(&app, &game, from, to)) {
+                Err(e) if e == "stopped" || e == t("bestof_busy") => std::thread::sleep(std::time::Duration::from_secs(20)),
+                r => break r,
+            }
+        };
+        match result {
             Ok(Some(p)) => {
                 notify(&app, t("recap_title"), &tf("recap_done", &[("game", &game)]));
                 push_clip(&app, &p, "push_recap", true);
@@ -1428,6 +1919,11 @@ fn phone_work_flow(app: &AppHandle, work: remote::Work) -> Result<PathBuf, Strin
     Ok(made)
 }
 
+/// The same file name for Windows (it does not care for capital letters).
+fn same_name(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
 /// A new name from the phone: game and time stay in front ("VALORANT_2026-11-29_20-00-00_<name>"),
 /// so the clip keeps its place in the list.
 fn phone_rename(app: &AppHandle, p: &Path, name: &str) -> Result<PathBuf, String> {
@@ -1446,7 +1942,7 @@ fn phone_rename(app: &AppHandle, p: &Path, name: &str) -> Result<PathBuf, String
     if target == p {
         return Ok(target);
     }
-    if target.exists() {
+    if target.exists() && !same_name(&target, p) {
         return Err(t("name_exists").into());
     }
     std::fs::rename(p, &target).map_err(|e| e.to_string())?;
@@ -1606,11 +2102,19 @@ struct PhoneInfo {
 
 fn phone_info(lan: remote::RemoteInfo) -> PhoneInfo {
     let away_url = tunnel::online_base().zip(remote::local_link()).map(|(base, (_, token))| format!("{base}/{token}/"));
-    let away_qr = away_url.as_deref().and_then(|u| phone::qr_svg(u).ok());
+    // (Asked every two seconds while the dialog is open: the code is made once.)
+    static QR: Mutex<Option<(String, String)>> = Mutex::new(None);
+    let away_qr = away_url.as_deref().and_then(|u| {
+        let mut last = QR.lock().unwrap();
+        if last.as_ref().is_none_or(|(of, _)| of != u) {
+            *last = phone::qr_svg(u).ok().map(|svg| (u.to_string(), svg));
+        }
+        last.as_ref().map(|(_, svg)| svg.clone())
+    });
     PhoneInfo { lan, away: tunnel::status(), away_url, away_qr }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn remote_info(app: AppHandle) -> Result<Option<PhoneInfo>, String> {
     let lan = match remote::info() {
         Some(i) => Some(i),
@@ -1620,7 +2124,7 @@ fn remote_info(app: AppHandle) -> Result<Option<PhoneInfo>, String> {
 }
 
 /// New link: the old one (a bookmark on a phone) stops working.
-#[tauri::command]
+#[tauri::command(async)]
 fn remote_new_link(app: AppHandle) -> Result<Option<PhoneInfo>, String> {
     // Who had the old link gets no notifications any more, whatever happens next.
     push::forget_all()?;
@@ -1701,12 +2205,7 @@ async fn export_clip(app: AppHandle, path: String, kind: String, start: f64, end
                 let applied = mark_for(&app, &src).is_some();
                 let (tmp, work) = discord_sized(&app, &src, start, end)?;
                 let dst = exports::sibling(&src, "discord", "mp4");
-                if work.is_some() {
-                    std::fs::rename(&tmp, &dst).or_else(|_| std::fs::copy(&tmp, &dst).map(|_| ()))
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
-                }
+                exports::finish(&dst, |part| std::fs::copy(if work.is_some() { &tmp } else { &src }, part).map(|_| ()).map_err(|e| e.to_string()))?;
                 note_mark(&app, &src, &dst, applied && work.is_some());
                 dst
             }
@@ -1852,7 +2351,11 @@ fn bestof_flow(app: &AppHandle, from: i64, to: i64, label: &str) -> Result<Optio
         return Err(t("bestof_busy").into());
     }
     let result = (|| {
-        let Some(list) = bestof::pick(bestof_candidates(app, from, to)?) else { return Ok(None) };
+        let found = bestof_candidates(app, from, to)?;
+        if util::stopped() {
+            return Err(exports::STOPPED.into()); // (what was found is not all there is)
+        }
+        let Some(list) = bestof::pick(found) else { return Ok(None) };
         let ffmpeg = st.recorder.ensure_ffmpeg()?;
         let dst = clip_root(app).join(bestof::file_name(label));
         let cfg = st.cfg.lock().unwrap().clone();
@@ -1903,7 +2406,7 @@ fn weekly_bestof(app: &AppHandle) {
             log::info!("best-of {key}: not enough clips");
             bestof::mark_done(&key);
         }
-        Err(e) if e == t("bestof_busy") => {}
+        Err(e) if e == t("bestof_busy") || e == "stopped" => {} // a game started: later
         Err(e) => {
             log::warn!("best-of {key} failed: {e}");
             bestof::mark_done(&key); // no retry every minute
@@ -1912,7 +2415,7 @@ fn weekly_bestof(app: &AppHandle) {
 }
 
 /// Offer clips to a phone in the home network. Returns the address and its QR code.
-#[tauri::command]
+#[tauri::command(async)]
 fn phone_share(app: AppHandle, paths: Vec<String>) -> Result<phone::ShareInfo, String> {
     let items = paths
         .iter()
@@ -1930,7 +2433,7 @@ fn phone_share(app: AppHandle, paths: Vec<String>) -> Result<phone::ShareInfo, S
     phone::start(items)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn phone_stop() {
     phone::stop();
 }
@@ -1982,7 +2485,7 @@ async fn upload_prepare(app: AppHandle, path: String, target: String, start: f64
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn add_marker(app: AppHandle) {
     marker_flow(app);
 }
@@ -2042,7 +2545,7 @@ async fn audio_tracks(app: AppHandle, path: String) -> Result<u32, String> {
         .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn subtitle_model_ready() -> bool {
     subtitles::model_ready()
 }
@@ -2164,12 +2667,11 @@ async fn store_watermark(app: AppHandle, request: tauri::ipc::Request<'_>) -> Re
         let tmp = dir.join(format!("watermark-upload.{ext}"));
         let new = dir.join("watermark-new.png");
         std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
-        let out = util::hidden_command(&ffmpeg)
+        let out = util::run(util::background_command(&ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-y"])
             .args(util::input(&tmp))
             .args(["-frames:v", "1", "-vf", "scale='min(1024,iw)':-2:flags=lanczos", "-pix_fmt", "rgba"])
-            .arg(&new)
-            .output();
+            .arg(&new));
         let _ = std::fs::remove_file(&tmp);
         // The picture before stays until the new one converted fine.
         match out {
@@ -2189,7 +2691,7 @@ async fn store_watermark(app: AppHandle, request: tauri::ipc::Request<'_>) -> Re
 
 /// Transition and music of montages (dialog before a montage). `music`: file name in the music
 /// folder, "" = no music (the stored file is removed).
-#[tauri::command]
+#[tauri::command(async)]
 fn save_montage_options(app: AppHandle, transition: String, music: String, music_volume: f32, game_volume: f32)
                         -> Result<Config, String> {
     let st = state(&app);
@@ -2215,12 +2717,12 @@ fn cleanup_music(keep: &str) {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_favorite(app: AppHandle, path: String, on: bool) {
     library::set_favorite(&library::key(&clip_root(&app), Path::new(&path)), on);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_tags(app: AppHandle, path: String, tags: Vec<String>) {
     library::set_tags(&library::key(&clip_root(&app), Path::new(&path)), tags);
 }
@@ -2231,7 +2733,7 @@ async fn cleanup_now(app: AppHandle) -> (usize, u64) {
     tauri::async_runtime::spawn_blocking(move || library::cleanup(&cfg)).await.unwrap_or((0, 0))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn take_screenshot(app: AppHandle) {
     screenshot_flow(app);
 }
@@ -2258,6 +2760,9 @@ fn toggle_recording_flow(app: &AppHandle) {
         let rec = st.recorder.clone();
         std::thread::spawn(move || rec.stop());
     } else {
+        // By hand: it does not end with the game, and it is looked after like one that started by itself.
+        st.auto_started.store(false, Ordering::SeqCst);
+        *st.suppress_pid.lock().unwrap() = None;
         start_recording(app);
     }
 }
@@ -2286,7 +2791,7 @@ fn save_clip_flow(app: AppHandle, seconds: Option<u32>, label: Option<String>) {
                 Some(l) => tf("overlay_auto", &[("l", l)]),
                 None => tf("overlay_saved", &[("s", &seconds.unwrap_or(cfg.clip_seconds).to_string())]),
             };
-            overlay::show(&app, &text, game_window(&app));
+            overlay::show(&text, game_window(&app));
         }
         if cfg.sound_feedback {
             sound::play(if res.is_ok() { Sound::Saved } else { Sound::Failed }, cfg.sound_volume);
@@ -2354,7 +2859,7 @@ fn cached_meta(p: &Path) -> (Option<PathBuf>, Option<f64>) {
         }
     }
     let Some(key) = file_key(p) else { return (None, None) };
-    let thumb = Some(config::thumb_dir().join(format!("{key}.jpg"))).filter(|t| t.exists());
+    let thumb = Some(config::thumb_dir().join(format!("{key}.jpg"))).filter(|t| t.metadata().is_ok_and(|m| m.len() > 0));
     let dur: Option<f64> = std::fs::read_to_string(config::thumb_dir().join(format!("{key}.txt"))).ok()
         .and_then(|s| s.trim().parse().ok());
     if let (Some(t), true) = (&thumb, dur.is_some() || is_image(p)) {
@@ -2410,6 +2915,8 @@ fn get_info(app: AppHandle) -> AppInfo {
         blocked: BLOCKED.lock().unwrap().is_some(),
         buffered: st.recorder.buffered_seconds().min(cfg.buffer_seconds),
         buffer_total: cfg.buffer_seconds,
+        fresh: WINDOWS.load(Ordering::SeqCst) <= 1,
+        ram_mb: (buffer::total_ram() / 1_000_000) as u32,
         hotkey: cfg.hotkey,
         hotkey_error,
         clip_seconds: cfg.clip_seconds,
@@ -2442,12 +2949,12 @@ fn get_info(app: AppHandle) -> AppInfo {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_config(app: AppHandle) -> Config {
     state(&app).cfg.lock().unwrap().clone()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_encoder(app: AppHandle) -> String {
     state(&app).recorder.encoder_name.lock().unwrap().clone()
 }
@@ -2462,13 +2969,31 @@ fn get_autostart() -> bool {
     autostart_enabled()
 }
 
-#[tauri::command]
+/// A folder clips can be saved to: there (made if not) and writable.
+fn usable_folder(dir: &str) -> bool {
+    let d = Path::new(dir);
+    if !d.is_absolute() || std::fs::create_dir_all(d).is_err() {
+        return false;
+    }
+    let probe = d.join(format!(".cliptool-{}.tmp", std::process::id()));
+    let ok = std::fs::write(&probe, b"x").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+#[tauri::command(async)]
 fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), String> {
+    let _turn = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
     let st = state(&app);
     let old = st.cfg.lock().unwrap().clone();
     let mut new = cfg;
     // Which program runs as ffmpeg is not up to the page.
     new.ffmpeg_path = old.ffmpeg_path.clone();
+    new.output_dir = new.output_dir.trim().to_string();
+    if new.output_dir != old.output_dir && !usable_folder(&new.output_dir) {
+        return Err(t("folder_unusable").into());
+    }
+    new.fix_numbers();
     new.fix_buffer();
     new.replay_seconds = new.replay_seconds.clamp(5, 30);
     new.sound_volume = new.sound_volume.clamp(5, 100);
@@ -2505,12 +3030,16 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     if new.hotkey != old.hotkey || new.hotkey_long != old.hotkey_long || new.hotkey_screenshot != old.hotkey_screenshot
         || new.hotkey_marker != old.hotkey_marker || new.hotkey_replay != old.hotkey_replay
         || new.hotkey_session != old.hotkey_session || new.hotkey_stream != old.hotkey_stream
-        || new.clip_seconds_long != old.clip_seconds_long || st.hotkey_error.lock().unwrap().is_some() {
+        || new.clip_seconds_long != old.clip_seconds_long || st.hotkey_error.lock().unwrap().is_some()
+        || st.hotkeys.lock().unwrap().len() != keys.len() {
         register_hotkey(&app);
     }
     if new.output_dir != old.output_dir {
         allow_asset_dir(&app, Path::new(&new.output_dir));
     }
+    // (A restart for it would throw away what is in the buffer: only if there is no other way.)
+    let too_big = new.buffer_seconds != old.buffer_seconds && !st.recorder.resize_buffer(&new);
+    CAPTURING.store(false, Ordering::SeqCst); // (register_hotkey below, or in hotkey_capture)
     if new.remote_enabled != old.remote_enabled || (new.remote_enabled && new.language != old.language) {
         if let Err(e) = apply_remote(&app) {
             log::warn!("remote control: {e}");
@@ -2538,7 +3067,7 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
             return Ok(());
         }
     }
-    if old.needs_restart(&new) && (st.recorder.running() || starting) {
+    if (too_big || old.needs_restart(&new)) && (st.recorder.running() || starting) {
         set_status(&app, "starting", t("status_restarting"));
         let rec = st.recorder.clone();
         std::thread::spawn(move || {
@@ -2548,27 +3077,30 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn toggle_recording(app: AppHandle) {
     toggle_recording_flow(&app);
 }
 
 /// "Listen" in the settings: the sound of a saved clip.
-#[tauri::command]
+#[tauri::command(async)]
 fn test_sound(volume: u32) {
     sound::play(Sound::Saved, volume.clamp(5, 100));
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_clip(app: AppHandle) {
     save_clip_flow(app, None, None);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn hotkey_capture(app: AppHandle, active: bool) {
+    let _turn = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
     if active {
-        state(&app).hotkeys.lock().unwrap().clear(); // otherwise the hotkey fires instead of reaching the page
-    } else {
+        CAPTURING.store(true, Ordering::SeqCst);
+        let old = std::mem::take(&mut *state(&app).hotkeys.lock().unwrap()); // otherwise the hotkey fires instead of reaching the page
+        drop(old);
+    } else if CAPTURING.swap(false, Ordering::SeqCst) {
         register_hotkey(&app);
     }
 }
@@ -2611,7 +3143,7 @@ async fn clip_meta(app: AppHandle, path: String) -> Result<ClipMeta, String> {
         let p = clip_path(&app, &path)?;
         let key = file_key(&p).ok_or_else(|| t("file_missing").to_string())?;
         let thumb = config::thumb_dir().join(format!("{key}.jpg"));
-        if !thumb.exists() {
+        if !thumb.metadata().is_ok_and(|m| m.len() > 0) {
             media::make_thumbnail(&ffmpeg, &p, &thumb);
         }
         let meta = config::thumb_dir().join(format!("{key}.txt"));
@@ -2630,7 +3162,7 @@ async fn clip_meta(app: AppHandle, path: String) -> Result<ClipMeta, String> {
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn clip_action(app: AppHandle, action: String, path: String) -> Result<(), String> {
     match action.as_str() {
         "reveal" => util::show_in_explorer(&clip_path(&app, &path)?),
@@ -2676,7 +3208,7 @@ async fn delete_clips(app: AppHandle, paths: Vec<String>) -> Result<(), String> 
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn rename_clip(app: AppHandle, path: String, name: String) -> Result<String, String> {
     let p = clip_path(&app, &path)?;
     let name = util::safe_filename(&name);
@@ -2688,7 +3220,8 @@ fn rename_clip(app: AppHandle, path: String, name: String) -> Result<String, Str
     if target == p {
         return Ok(path);
     }
-    if target.exists() {
+    // (Only other capital letters: that is the file itself.)
+    if target.exists() && !same_name(&target, &p) {
         return Err(t("name_exists").into());
     }
     std::fs::rename(&p, &target).map_err(|e| e.to_string())?;
@@ -2705,14 +3238,7 @@ async fn trim_clip(app: AppHandle, path: String, start: f64, end: f64) -> Result
         let ffmpeg = rec.ensure_ffmpeg()?;
         let (fam, enc) = rec.pick_encoder()?;
         let src = clip_path(&app, &path)?;
-        let stem = src.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let suffix = t("trim_suffix");
-        let mut dst = src.with_file_name(format!("{stem}_{suffix}.mp4"));
-        let mut i = 2;
-        while dst.exists() {
-            dst = src.with_file_name(format!("{stem}_{suffix}{i}.mp4"));
-            i += 1;
-        }
+        let dst = exports::sibling(&src, t("trim_suffix"), "mp4");
         let mark = mark_for(&app, &src);
         media::export_trim(&ffmpeg, &src, &dst, start, end, &media::encode_args(&fam, &enc, quality.saturating_sub(2).max(14)), mark.as_ref())?;
         note_mark(&app, &src, &dst, mark.is_some());
@@ -2734,40 +3260,60 @@ async fn preview_monitor(app: AppHandle, monitor: u32) -> Result<String, String>
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn quit_app(app: AppHandle) {
     quit(&app);
 }
 
 fn quit(app: &AppHandle) {
-    QUITTING.store(true, Ordering::SeqCst);
+    if QUITTING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     SHOW_WHEN_READY.store(false, Ordering::SeqCst);
-    chat::stop();
-    tunnel::stop();
-    remote::stop();
-    ARCHIVE_STOP.store(true, Ordering::SeqCst);
-    phone::stop();
-    replay::hide(app);
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.hide();
-        page_active(app, false); // (a session being finished can take a while)
-    }
-    let st = state(app);
-    st.hotkeys.lock().unwrap().clear();
-    if let Some((v, _)) = st.voice.lock().unwrap().take() {
-        v.stop();
-    }
-    st.recorder.stop();
-    // A session file being finished would be cut off.
-    recorder::wait_finishing(std::time::Duration::from_secs(120));
-    app.exit(0);
+    BACKGROUND_STOP.store(true, Ordering::SeqCst);
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = h.get_webview_window("main") {
+            let _ = w.hide();
+            page_active(&h, false); // (a session being finished can take a while)
+        }
+        if let Some(tray) = h.tray_by_id("main") {
+            let _ = tray.set_tooltip(Some(t("tip_quitting")));
+        }
+    });
+    let app = app.clone();
+    // (Not on the main thread: what is waited for here may want something from it.)
+    std::thread::spawn(move || {
+        let st = state(&app);
+        let keys = std::mem::take(&mut *st.hotkeys.lock().unwrap());
+        drop(keys);
+        // A clip that was about to be made, and one that is being saved.
+        events::flush();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        st.recorder.wait_saved(std::time::Duration::from_secs(20));
+        chat::stop();
+        tunnel::stop();
+        remote::stop();
+        phone::stop();
+        replay::hide(&app);
+        let voice = st.voice.lock().unwrap().take();
+        if let Some((v, _)) = voice {
+            v.stop();
+        }
+        st.recorder.stop();
+        // A session file being finished would be cut off. (If it takes too long, it is finished at the next start.)
+        recorder::wait_finishing(std::time::Duration::from_secs(120));
+        Recorder::clean_buffer();
+        app.exit(0);
+    });
 }
 
 // -------------------------------------------------------------------- setup
 fn init_logging() {
     let _ = std::fs::create_dir_all(config::app_dir());
     let log = config::log_file();
-    if log.metadata().map(|m| m.len() > 1_000_000).unwrap_or(false) {
+    // (Not if ClipTool runs already: this second start ends in a moment, and the log belongs to the other one.)
+    if util::only_one("ClipTool-log") && log.metadata().map(|m| m.len() > 1_000_000).unwrap_or(false) {
         let _ = std::fs::rename(&log, log.with_extension("log.1"));
     }
     if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
@@ -2855,39 +3401,32 @@ fn main() {
             state(&handle).recorder.set_events(Arc::new(move |e| recorder_event(&he, e)));
             // Folders the pages may show files from, before the first page loads.
             let out_dir = cfg.lock().unwrap().output_dir.clone();
-            let dir = PathBuf::from(&out_dir);
-            std::thread::spawn(move || av1::clean(&dir));
-            allow_asset_dir(&handle, Path::new(&out_dir));
+            // (In the background: the folder may be on a drive that has to wake up, or that is not there.)
+            let (dir, h, rec, now) = (PathBuf::from(&out_dir), handle.clone(), state(&handle).recorder.clone(), std::time::SystemTime::now());
+            std::thread::spawn(move || {
+                allow_asset_dir(&h, &dir);
+                av1::clean(&dir, now);
+                archive::clean(&dir);
+                rec.recover_sessions(&dir, now);
+            });
+            Recorder::clean_buffer();
             allow_asset_dir(&handle, &config::thumb_dir());
             allow_asset_dir(&handle, &config::local_dir());
             allow_asset_dir(&handle, &std::env::temp_dir().join("ClipTool-Replay"));
-            // Main window from tauri.conf.json. CLIPTOOL_DEVTOOLS_PORT opens a local DevTools port
-            // for automated UI tests (only in builds with the feature "dev").
-            let mut win = app.config().app.windows.iter().find(|w| w.label == "main").cloned()
-                .expect("main window in tauri.conf.json");
-            let minimized = std::env::args().any(|a| a == "--minimized");
-            SHOW_WHEN_READY.fetch_or(!minimized, Ordering::SeqCst);
-            win.focus = !minimized; // a window nobody sees must not take the keyboard from another program
-            win.theme = theme_of(&cfg.lock().unwrap().theme);
-            win.background_color = Some(window_color(&cfg.lock().unwrap().theme));
-            if let Some(port) = util::test_env("CLIPTOOL_DEVTOOLS_PORT") {
-                if port.parse::<u16>().is_ok() {
-                    win.additional_browser_args = Some(format!(
-                        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port}"));
-                }
+            // Started with Windows (--minimized): no window until someone wants one.
+            if !std::env::args().any(|a| a == "--minimized") {
+                SHOW_WHEN_READY.store(true, Ordering::SeqCst);
+                WINDOW.store(MAKING, Ordering::SeqCst);
+                build_window(&handle)?;
             }
-            tauri::WebviewWindowBuilder::from_config(&handle, &win)?.build()?;
-            let browser_args = win.additional_browser_args.clone();
             build_tray(&handle)?;
-            if let Err(e) = overlay::create(&handle, browser_args.clone()) {
-                log::warn!("overlay: {e}");
-            }
-            if let Err(e) = replay::create(&handle, browser_args) {
-                log::warn!("replay window: {e}");
-            }
             register_hotkey(&handle);
             if cfg.lock().unwrap().auto_clips {
-                *state(&handle).cs2_status.lock().unwrap() = events::install_cs2();
+                let h = handle.clone();
+                std::thread::spawn(move || {
+                    let r = events::install_cs2();
+                    *state(&h).cs2_status.lock().unwrap() = r;
+                });
             }
             let (hs, ha, hr) = (handle.clone(), handle.clone(), handle.clone());
             let (hv, hw, hn, hf) = (handle.clone(), handle.clone(), handle.clone(), handle.clone());
@@ -2930,7 +3469,9 @@ fn main() {
                 notify(&handle, "ClipTool", &tf("updated", &[("v", env!("CARGO_PKG_VERSION"))]));
             }
             let c = cfg.lock().unwrap().clone();
-            cleanup_music(&c.montage_music);
+            if !config::was_broken() {
+                cleanup_music(&c.montage_music);
+            }
             if c.remote_enabled {
                 if let Err(e) = apply_remote(&handle) {
                     log::warn!("remote control: {e}");
@@ -2942,15 +3483,6 @@ fn main() {
             if c.start_buffer_on_launch {
                 start_recording(&handle);
             }
-            if !SHOW_WHEN_READY.load(Ordering::SeqCst) {
-                sync_page(&handle);
-            } else {
-                let opener = handle.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(2500));
-                    ui_ready(opener); // the page did not report: open anyway
-                });
-            }
             log::info!("ClipTool {} started", env!("CARGO_PKG_VERSION"));
             Ok(())
         })
@@ -2960,6 +3492,20 @@ fn main() {
                 // Minimizing and restoring change the size; the rest (another program shows the window) at least the focus.
                 if let WindowEvent::Resized(_) | WindowEvent::Focused(true) = event {
                     sync_page(app);
+                }
+                // A hotkey was about to be chosen: without this none would work any more.
+                if let WindowEvent::Focused(false) | WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed = event {
+                    end_capture(app);
+                }
+                if let WindowEvent::Destroyed = event {
+                    WINDOW.store(NONE, Ordering::SeqCst);
+                    *CLOSED.lock().unwrap() = None;
+                    phone::stop(); // (its dialog is gone)
+                    if SHOW_WHEN_READY.load(Ordering::SeqCst) {
+                        make_window(app); // asked for while it was going
+                    } else {
+                        util::trim_memory_soon();
+                    }
                 }
             }
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -2972,6 +3518,7 @@ fn main() {
                 }
                 if window.label() == "main" {
                     page_active(app, false);
+                    *CLOSED.lock().unwrap() = Some(std::time::Instant::now());
                 }
                 let notices = state(app).cfg.lock().unwrap().windows_notices;
                 if notices && !state(app).tray_hint_shown.swap(true, Ordering::SeqCst) {
@@ -2990,10 +3537,16 @@ fn main() {
             subtitle_model_ready, download_subtitle_model, auto_subtitles, store_music, store_watermark, save_montage_options,
             share_link, session_toggle, stream_toggle, replay_now, list_stickers, list_sounds, store_sticker, store_sound,
             sound_file, delete_asset, perf_data, archive_now, make_recap, remote_info, remote_new_link, ui_ready, clip_keyframes, wake_page,
-            test_sound
+            test_sound, page_busy, replay_playing
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running ClipTool");
+        .build(tauri::generate_context!())
+        .expect("error while running ClipTool")
+        .run(|_, event| {
+            // No window left: ClipTool goes on (tray). It ends with app.exit only.
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
+                api.prevent_exit();
+            }
+        });
 }
 
 #[cfg(test)]

@@ -31,6 +31,8 @@ pub struct Chunk {
 pub struct Splitter {
     partial: Vec<u8>,
     current: Option<(u64, SystemTime, Vec<u8>)>,
+    /// Size of the last chunk (the next one will be about as big).
+    size: usize,
     next_num: u64,
     pmt_pid: Option<u16>,
     pat: Option<Vec<u8>>,
@@ -86,7 +88,7 @@ impl Default for Splitter {
 
 impl Splitter {
     pub fn new() -> Self {
-        Splitter { partial: Vec::new(), current: None, next_num: 0, pmt_pid: None, pat: None, pmt: None }
+        Splitter { partial: Vec::new(), current: None, size: 4 << 20, next_num: 0, pmt_pid: None, pat: None, pmt: None }
     }
 
     /// PAT and PMT, to put in front of chunks when they are written out (a chunk may begin
@@ -108,43 +110,57 @@ impl Splitter {
     /// Feed bytes from ffmpeg. Returns the chunks this data completed.
     pub fn feed(&mut self, data: &[u8], now: SystemTime) -> Vec<Chunk> {
         self.partial.extend_from_slice(data);
+        let buf = std::mem::take(&mut self.partial);
         let mut done = Vec::new();
         let mut i = 0;
-        while i + PKT <= self.partial.len() {
-            if self.partial[i] != 0x47 {
+        // What belongs to the current chunk is copied in one piece.
+        let mut from = 0;
+        while i + PKT <= buf.len() {
+            if buf[i] != 0x47 {
                 // Lost sync (should not happen on a pipe): look for the next packet start.
+                self.append(&buf[from..i]);
                 i += 1;
+                from = i;
                 continue;
             }
-            let p: Vec<u8> = self.partial[i..i + PKT].to_vec();
-            let id = pid(&p);
+            let p = &buf[i..i + PKT];
+            let id = pid(p);
             if id == 0 {
-                if let Some(pm) = pmt_pid_of(&p) {
+                if let Some(pm) = pmt_pid_of(p) {
                     self.pmt_pid = Some(pm);
                 }
-                self.pat = Some(p.clone());
-            } else if Some(id) == self.pmt_pid && payload_start(&p) {
-                self.pmt = Some(p.clone());
+                self.pat = Some(p.to_vec());
+            } else if Some(id) == self.pmt_pid && payload_start(p) {
+                self.pmt = Some(p.to_vec());
             }
-            if id == VIDEO_PID && payload_start(&p) && random_access(&p) {
-                if let Some((num, start, bytes)) = self.current.take() {
-                    done.push(Chunk { num, start, data: Arc::new(bytes) });
-                }
-                self.current = Some((self.next_num, now, Vec::with_capacity(4 << 20)));
+            if id == VIDEO_PID && payload_start(p) && random_access(p) {
+                self.append(&buf[from..i]);
+                from = i;
+                done.extend(self.finish());
+                self.current = Some((self.next_num, now, Vec::with_capacity((self.size + self.size / 8).clamp(1 << 16, 256 << 20))));
                 self.next_num += 1;
-            }
-            if let Some(c) = self.current.as_mut() {
-                c.2.extend_from_slice(&p);
             }
             i += PKT;
         }
+        self.append(&buf[from..i]);
+        self.partial = buf;
         self.partial.drain(..i);
         done
     }
 
+    fn append(&mut self, data: &[u8]) {
+        if let Some(c) = self.current.as_mut() {
+            c.2.extend_from_slice(data);
+        }
+    }
+
     /// The chunk still being written (at the end of the stream).
     pub fn finish(&mut self) -> Option<Chunk> {
-        self.current.take().map(|(num, start, bytes)| Chunk { num, start, data: Arc::new(bytes) })
+        self.current.take().map(|(num, start, mut bytes)| {
+            self.size = bytes.len();
+            bytes.shrink_to_fit(); // (the ring keeps it for minutes)
+            Chunk { num, start, data: Arc::new(bytes) }
+        })
     }
 }
 
@@ -153,18 +169,20 @@ pub struct Ring {
     pub chunks: VecDeque<Chunk>,
     bytes: usize,
     pub keep: usize,
+    /// So many more while a clip is being saved (its drive may have to wake up first).
+    pub spare: usize,
     pub max_bytes: usize,
 }
 
 impl Ring {
     pub fn new(keep: usize, max_bytes: usize) -> Self {
-        Ring { chunks: VecDeque::new(), bytes: 0, keep: keep.max(2), max_bytes }
+        Ring { chunks: VecDeque::new(), bytes: 0, keep: keep.max(2), spare: 0, max_bytes }
     }
 
     pub fn push(&mut self, c: Chunk) {
         self.bytes += c.data.len();
         self.chunks.push_back(c);
-        while self.chunks.len() > self.keep || (self.bytes > self.max_bytes && self.chunks.len() > 2) {
+        while self.chunks.len() > self.keep + self.spare || (self.bytes > self.max_bytes && self.chunks.len() > 2) {
             if let Some(old) = self.chunks.pop_front() {
                 self.bytes -= old.data.len();
             }
@@ -190,16 +208,15 @@ pub fn total_ram() -> u64 {
     if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() { m.ullTotalPhys } else { 0 }
 }
 
-/// Keep the buffer in memory? "ram" / "disk" as set; "auto": in memory if it needs at most
-/// 2 GB and at most a sixth of the PC's memory, otherwise on the disk.
+/// Keep the buffer in memory? "ram" / "disk" as set (but not more than half of the PC's memory);
+/// "auto": in memory if it is small (400 MB, and a sixteenth of it), otherwise on the disk: the memory
+/// is the game's.
 pub fn use_ram(setting: &str, seconds: u32, bitrate_mbps: u32, ram: u64) -> bool {
+    let need = estimate_bytes(seconds, bitrate_mbps);
     match setting {
-        "ram" => true,
+        "ram" => ram == 0 || need <= ram / 2,
         "disk" => false,
-        _ => {
-            let need = estimate_bytes(seconds, bitrate_mbps);
-            need <= 2_000_000_000 && (ram == 0 || need <= ram / 6)
-        }
+        _ => need <= 400_000_000 && (ram == 0 || need <= ram / 16),
     }
 }
 
@@ -221,11 +238,12 @@ mod tests {
 
     #[test]
     fn decisions() {
-        assert!(use_ram("ram", 1800, 50, 1));
+        assert!(use_ram("ram", 1800, 50, 32_000_000_000) && !use_ram("ram", 1800, 400, 32_000_000_000));
         assert!(!use_ram("disk", 30, 5, 64_000_000_000));
-        // 2 min at 40 Mbit/s is about 690 MB: in memory on a 16 GB PC, not on a 2 GB one.
-        assert!(use_ram("auto", 120, 40, 16_000_000_000));
-        assert!(!use_ram("auto", 120, 40, 2_000_000_000));
+        // 30 s at 40 Mbit/s is about 170 MB: in memory on a 16 GB PC, not on a 2 GB one.
+        assert!(use_ram("auto", 30, 40, 16_000_000_000));
+        assert!(!use_ram("auto", 30, 40, 2_000_000_000));
+        assert!(!use_ram("auto", 120, 40, 64_000_000_000)); // 2 min would be 690 MB
         assert!(!use_ram("auto", 1800, 40, 64_000_000_000)); // 30 min would be 10 GB
         let mut r = Ring::new(3, usize::MAX);
         for n in 0..5 {

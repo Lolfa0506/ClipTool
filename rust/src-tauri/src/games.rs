@@ -77,6 +77,11 @@ const NOT_GAMES: &[&str] = &[
     "textinputhost", "lockapp", "taskmgr", "notepad", "winword", "excel", "powerpnt", "outlook", "olk", "teams",
     "ms-teams", "slack", "zoom", "whatsapp", "telegram", "mspaint", "photos", "video.ui", "microsoft.media.player",
     "netflix", "powershell", "windowsterminal", "cmd", "conhost", "claude", "nvidia app", "nvcontainer",
+    // Launchers, overlays and tools that come from a launcher's folder or fill the screen for a moment.
+    "leagueclient", "leagueclientux", "leagueclientuxrender", "riotclientcrashhandler", "vgtray", "nvidia overlay", "nvidia share",
+    "epicwebhelper", "eosoverlayrenderer-win64-shipping", "easyanticheat", "gamebar", "gamebarftserver", "xboxpcapp", "gamingservices",
+    "overwolf", "overwolfbrowser", "medal", "medalencoder", "sharex", "lightshot", "snippingtool", "screenclippinghost", "greenshot",
+    "soundpad", "wallpaper32", "wallpaper64", "losslessscaling", "rainmeter", "lively", "screensketch", "logonui",
 ];
 
 /// Launcher install folders: the folder right after the marker is the game name.
@@ -125,8 +130,8 @@ fn fills_monitor(hwnd: HWND) -> bool {
 
 fn launcher_name(path_lower: &str, path: &str) -> Option<String> {
     for marker in LAUNCHER_DIRS {
-        if let Some(pos) = path_lower.find(marker) {
-            let rest = &path[pos + marker.len()..];
+        // (Lower case of ASCII letters only: the places in both texts are the same.)
+        if let Some(rest) = path_lower.find(marker).and_then(|pos| path.get(pos + marker.len()..)) {
             let folder = rest.split('\\').next().unwrap_or("");
             if !folder.is_empty() && rest.contains('\\') {
                 return Some(folder.to_string());
@@ -143,7 +148,8 @@ pub fn foreground_game() -> Option<Game> {
         let hwnd = h.parse().ok()?;
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid)) };
-        return (pid != 0).then(|| Game { name: "Testspiel".into(), pid, hwnd });
+        let name = crate::util::test_env("CLIPTOOL_TEST_GAME_NAME").unwrap_or_else(|| "Testspiel".into());
+        return (pid != 0).then(|| Game { name, pid, hwnd });
     }
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
@@ -152,7 +158,7 @@ pub fn foreground_game() -> Option<Game> {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     let path = exe_path(pid)?;
-    let lower = path.to_lowercase();
+    let lower = path.to_ascii_lowercase();
     let stem = Path::new(&lower).file_stem()?.to_string_lossy().into_owned();
     if NOT_GAMES.contains(&stem.as_str()) {
         return None;

@@ -9,6 +9,56 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.16
+
+Weniger Arbeitsspeicher, weniger Platz auf der Platte, weniger Last neben dem Spiel, und eine Durchsicht der ganzen App auf Fehler.
+
+**Arbeitsspeicher** (gemessen mit einem Testfenster: HEVC, Puffer auf der Platte, belegter eigener Speicher aller Prozesse)
+
+| | 2.15.1 | 2.16 |
+|---|---|---|
+| im Infobereich | 330 MB | 4 bis 10 MB |
+| Aufnahme 1280x720, 60 FPS | 556 MB | 218 MB (davon 204 MB FFmpeg mit Grafiktreiber und Encoder) |
+| Aufnahme 1920x1080, 240 FPS | 576 MB | 301 MB (davon 288 MB FFmpeg) |
+
+- **Das Fenster gibt es nur, solange man es braucht** (`make_window`, `rest_window` in `main.rs`): Jedes WebView2-Fenster bringt einen Browser mit. Geschlossen verschwindet es nach einer Minute, im Spiel nach 4 Sekunden, und kommt beim Öffnen in unter einer Sekunde an derselben Stelle zurück. Hat die Seite etwas zu verlieren (ungespeicherte Änderungen, laufender Export, offener Dialog), meldet sie das (`page_busy`) und bleibt. Stürzt der Browser ab, macht ClipTool ein neues Fenster.
+- **Hinweis im Spiel** (`overlay.rs`): ein einfaches Fenster, selbst gezeichnet, nur solange es etwas zeigt. **Sofort-Wiederholung** (`replay.rs`): das Fenster entsteht erst beim Drücken und geht 45 Sekunden danach wieder.
+- **Leistungsdaten** (`perf.rs`): Die Bildrate kommt aus der laufenden Aufnahme (ffmpeg nennt die Zeit jedes neuen Bilds) statt aus einer zweiten Bildschirmaufnahme. Die GPU-Temperatur kommt von Windows statt aus NVIDIAs Bibliothek. Zusammen 72 MB weniger. Nur wo ein ganzer Monitor aufgenommen wird, zählt weiter die Desktop Duplication.
+- Puffer im Arbeitsspeicher: ohne den Verschnitt, nach der Aufnahme sofort frei, und nie mehr als der halbe Speicher des PCs. „Automatisch“ nimmt den Arbeitsspeicher nur noch für kleine Puffer (bis 400 MB).
+- Rückwärts-Effekt, Montagen, Highlights und Recaps brauchen einen Bruchteil (10 s rückwärts in 1080p60: 159 statt 2014 MB).
+
+**Platz auf der Platte**
+
+- Der Puffer auf der Platte wird nach der Aufnahme gelöscht (vorher blieb er liegen).
+- **„Platz sparen“** (`archive.rs`) verkleinert jetzt auch HEVC-Clips mit hoher Bitrate, auf Wunsch **direkt nach dem Spiel**, und merkt sich, was schon geprüft ist (vorher alle 10 Minuten alles von vorn). Ersetzt wird nur, was Bild für Bild vollständig und ohne einen Fehler gelesen wurde.
+- Beim Speichern schreibt ClipTool jeden Clip nur noch einmal (`av1::index_args`: der Index bekommt vorher seinen Platz am Anfang). Vorher schrieb ffmpeg die ganze Datei ein zweites Mal.
+- Aufgeräumt wird von selbst (`tidy`): Reste abgebrochener Läufe, der Installer nach einem Update, Vorschaubilder und Handy-Fassungen gelöschter Clips. Abgebrochene Sessions werden beim nächsten Start fertig gemacht.
+- Der Installer lässt Windows FFmpeg komprimiert ablegen (108 statt 231 MB, startet genauso schnell).
+- Einstellungen: eine Zeile zeigt, was ein Clip und der Puffer höchstens brauchen, mit „Platzsparend einstellen“.
+
+**Flüssig**
+
+- **Gleichmäßige Bilder** (`CAPTURE_RATE` in `recorder.rs`): Windows wurde bisher um genau so viele Bilder gebeten, wie aufgenommen werden, und ließ jedes weg, das einen Moment zu früh kam. Jetzt nimmt ClipTool alle Bilder des Spiels und sucht sie nach der Uhr aus. Doppelte Bilder in der Aufnahme (Testfenster, vorher → jetzt): 240 FPS 29 bis 35 % → 0,8 bis 14 % (je nach Lauf; genau so viele kommen schon doppelt vom Testfenster), 144 FPS 3,8 % → 0,6 %, 60 FPS aus einem Spiel mit 144 FPS 5,7 % → 0 %. Encoder, die die Bilder im Arbeitsspeicher brauchen (AMD, Intel, Prozessor), bekommen davor eine Auswahl, nur diese wird kopiert.
+- Alles außer dem Aufnehmen und Speichern läuft mit niedriger Priorität und endet mit ClipTool (`util::background_command`, `util::run`). Recap, Best-of und „Platz sparen“ warten, bis kein Spiel läuft, und hören sofort auf, wenn eins startet.
+- Lange Arbeiten laufen nicht mehr auf dem Faden des Fensters; große Clip-Listen kommen in Teilen.
+
+**Behobene Fehler** (Auswahl)
+
+- Ende einer Aufnahme, das niemand merkte: Fenster weg, Monitor umgeschaltet, PC im Standby. ffmpeg lief mit Ton allein weiter (`CaptureWatch`). Ändert das Spielfenster seine Größe, beginnt die Aufnahme neu statt abgeschnitten weiterzulaufen.
+- HDR-Monitor mit Fensteraufnahme: startete alle 2 Sekunden neu. Nach einem Fehler wartet ClipTool jetzt immer länger, statt alle 2 Sekunden neu zu starten.
+- Ein Programm, das nur kurz vorn ist (Launcher, Overlay), leert den Puffer nicht mehr.
+- Auto-Clips: Endet das Spiel gleich nach dem Kill, wird der Clip trotzdem gemacht, mit dem Namen des Spiels. Nach einer Pause des Fensters (Alt+Tab) fängt die Aufnahme immer neu an, wenn sie hinterherhinkt, nicht nur dreimal in fünf Minuten.
+- Live-Stream: kleiner als das Spiel ging mit NVIDIA gar nicht (`scale_d3d11` nimmt die Bilder seit ffmpeg 9 nicht), mit dem Prozessor hing der Start manchmal (Filter `fps`).
+- Endete das Spiel, während die Aufnahme gerade startete, lief sie weiter.
+- Ton: Mikrofon und Kopfhörer werden nach dem Umstecken wieder aufgenommen, ein später gestartetes Discord auch. Nach dem Standby belegt der Mischer nicht mehr Gigabytes.
+- Ein kurzer Fehler des Grafiktreibers stellte für immer auf den Prozessor um.
+- Hotkeys: Eine belegte Taste (F12 gehört immer Windows) wird mit dem anderen Programm geteilt. Wer die Auswahl einer Taste abbrach, hatte gar keine Hotkeys mehr.
+- `library.json` und `config.json` (Favoriten, Einstellungen) überstehen Abstürze und Stromausfälle (`util::write_atomic`, Kopie daneben). Das automatische Aufräumen löscht nur noch, wo es einen Papierkorb gibt.
+- Zwei Clips in derselben Sekunde überschrieben sich. Beim Beenden wird auf einen Clip gewartet, der gerade gespeichert wird, und ein fälliger Auto-Clip noch gemacht.
+- Clip-Ordner nicht erreichbar: gespeichert wird in „Videos\Clips“ statt gar nicht.
+- Handy-App: startet auch, wenn beim Start noch kein Netz da ist; zwei PCs mit demselben Code verbinden sich nicht mehr jede Sekunde neu; lange Downloads brechen nicht mehr ab.
+- Ein Update, das nicht starten darf (Rückfrage von Windows abgelehnt), beendet ClipTool nicht mehr. Updates schalten „Mit Windows starten“ nicht mehr wieder ein.
+
 ## Neu in 2.15.1
 
 - **Gesperrte Aufnahme** (`display::capture_blocked`): VALORANT schließt sein Fenster manchmal mitten im Spiel von jeder Aufnahme aus (`WDA_EXCLUDEFROMCAPTURE`, Anti-Cheat), bis man es neu startet. Windows liefert dann kein Bild mehr. ClipTool umgeht das nicht, sagt es aber sofort: im Spiel, mit Ton, als Windows-Hinweis und links in der App. Ein Clip, der nur Altes zeigen würde, wird nicht gespeichert.

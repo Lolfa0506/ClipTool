@@ -157,7 +157,35 @@ pub fn decide(game: Game, kills: u32, knife: bool, clutch: Option<u32>, rules: &
     (!parts.is_empty()).then(|| parts.join("-"))
 }
 
+static DECIDE: OnceLock<(SaveFn, RulesFn)> = OnceLock::new();
+
+/// The group is complete: save its clip, if the user picked its category.
+fn settle(cur: Group) {
+    let Some((save, rules)) = DECIDE.get() else { return };
+    let picked = rules(cur.game.key());
+    match decide(cur.game, cur.kills, cur.knife, cur.clutch, &picked) {
+        Some(name) => {
+            let secs = cur.first.elapsed().as_secs() + PRE_ROLL;
+            log::info!("auto clip: {name} ({} kills, {secs} s)", cur.kills);
+            save(name, secs as u32);
+        }
+        None => log::info!("auto clip skipped: {} kills{} not picked for {}", cur.kills,
+                           if cur.knife { " + knife" } else { "" }, cur.game.key()),
+    }
+}
+
+/// The recording is about to end: what would have been decided later is decided now. True if there was something.
+pub fn flush() -> bool {
+    let cur = group().lock().unwrap().take();
+    let some = cur.is_some();
+    if let Some(cur) = cur {
+        settle(cur);
+    }
+    some
+}
+
 pub fn start(save: SaveFn, active: ActiveFn, rules: RulesFn) {
+    let _ = DECIDE.set((save, rules.clone()));
     // Decide due groups.
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(250));
@@ -168,21 +196,13 @@ pub fn start(save: SaveFn, active: ActiveFn, rules: RulesFn) {
                 _ => None,
             }
         };
-        let Some(cur) = due else { continue };
-        let picked = rules(cur.game.key());
-        match decide(cur.game, cur.kills, cur.knife, cur.clutch, &picked) {
-            Some(name) => {
-                let secs = cur.first.elapsed().as_secs() + PRE_ROLL;
-                log::info!("auto clip: {name} ({} kills, {secs} s)", cur.kills);
-                save(name, secs as u32);
-            }
-            None => log::info!("auto clip skipped: {} kills{} not picked for {}", cur.kills,
-                               if cur.knife { " + knife" } else { "" }, cur.game.key()),
+        if let Some(cur) = due {
+            settle(cur);
         }
     });
     let a = active.clone();
     std::thread::spawn(move || cs2_server(a));
-    std::thread::spawn(move || lol_poller(active));
+    std::thread::spawn(move || lol_poller(active, rules));
 }
 
 // --------------------------------------------------------------------- CS2
@@ -389,12 +409,18 @@ fn lol_get(agent: &ureq::Agent, url: &str) -> Option<serde_json::Value> {
     serde_json::from_str(&text).ok()
 }
 
-fn lol_poller(active: ActiveFn) {
+fn lol_poller(active: ActiveFn, rules: RulesFn) {
     let Some(agent) = lol_agent() else { return };
     let base = "https://127.0.0.1:2999/liveclientdata";
     let mut last_id: Option<i64> = None;
     let mut me = String::new();
     loop {
+        // Nothing to ask for: not recording, or no category picked.
+        if !active() || rules("lol").is_empty() {
+            last_id = None;
+            std::thread::sleep(Duration::from_secs(3));
+            continue;
+        }
         let name = lol_get(&agent, &format!("{base}/activeplayername")).and_then(|v| v.as_str().map(String::from));
         let Some(name) = name else {
             last_id = None; // no match running

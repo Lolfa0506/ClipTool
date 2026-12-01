@@ -3,12 +3,14 @@
 //! The sound is measured in 0.1 s steps. A moment is loud when it is clearly above the clip's
 //! usual level, so it works in every game, quiet or noisy.
 
+use std::io::Read;
 use std::path::Path;
-use std::process::Stdio;
 
 use serde::Serialize;
 
-use crate::util::hidden_command;
+use crate::exports::output;
+use crate::util::background_command;
+use crate::watermark::Work;
 
 /// Length of one measuring step in seconds.
 pub const STEP: f64 = 0.1;
@@ -29,29 +31,45 @@ pub struct Moment {
     pub score: f64,
 }
 
+/// Samples per second that are measured.
+const RATE: usize = 8000;
+
 /// Level of every 0.1 s step (dBFS) of the first audio track.
 pub fn levels(ffmpeg: &Path, src: &Path) -> Result<Vec<f64>, String> {
-    const RATE: usize = 8000;
-    let out = hidden_command(ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error"])
-        .args(crate::util::input(src))
-        .args(["-map", "0:a:0", "-vn", "-ac", "1", "-ar", &RATE.to_string(), "-f", "s16le", "-"])
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| e.to_string())?;
+    // Through a small file (1 MB per minute): the sound of a long session would fill the memory, and what
+    // `util::run` waits for ends with ClipTool and when it is told to.
+    let work = Work::new("Levels")?;
+    let raw = work.0.join("sound.raw");
+    let out = output(
+        background_command(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-threads", "1"])
+            .args(crate::util::input(src))
+            .args(["-map", "0:a:0", "-vn", "-ac", "1", "-ar", &RATE.to_string(), "-f", "s16le"])
+            .arg(&raw),
+    )?;
     if !out.status.success() {
         return Err(crate::i18n::t("hl_no_audio").into());
     }
-    let samples: Vec<f64> = out.stdout.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f64 / 32768.0).collect();
+    std::fs::File::open(&raw).and_then(levels_of).map_err(|e| e.to_string())
+}
+
+/// The levels of 16 bit samples, which are read one step at a time.
+fn levels_of(mut sound: impl Read) -> std::io::Result<Vec<f64>> {
     let n = (RATE as f64 * STEP) as usize;
-    Ok(samples
-        .chunks(n)
-        .filter(|c| c.len() * 2 >= n)
-        .map(|c| {
+    let mut step = Vec::with_capacity(n * 2);
+    let mut out = Vec::new();
+    loop {
+        step.clear();
+        sound.by_ref().take(n as u64 * 2).read_to_end(&mut step)?;
+        let c: Vec<f64> = step.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f64 / 32768.0).collect();
+        if c.len() * 2 >= n {
             let rms = (c.iter().map(|v| v * v).sum::<f64>() / c.len() as f64).sqrt();
-            (20.0 * rms.max(1e-6).log10()).max(-120.0)
-        })
-        .collect())
+            out.push((20.0 * rms.max(1e-6).log10()).max(-120.0));
+        }
+        if step.len() < n * 2 {
+            return Ok(out);
+        }
+    }
 }
 
 /// Loud moments from the step levels: groups of loud steps, padded so the build-up is in the
@@ -131,6 +149,7 @@ pub fn find(ffmpeg: &Path, src: &Path) -> Result<Vec<Moment>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::hidden_command;
 
     fn quiet_with(loud: &[(f64, f64, f64)], len: f64) -> Vec<f64> {
         (0..(len / STEP) as usize)
@@ -203,5 +222,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(m.len(), 1, "{m:?}");
         assert!(m[0].start <= 6.0 && m[0].end >= 7.0 && (m[0].peak - 6.5).abs() < 0.6, "{m:?}");
+    }
+
+    /// What `levels` did before: all samples in memory.
+    fn levels_at_once(bytes: &[u8]) -> Vec<f64> {
+        let samples: Vec<f64> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f64 / 32768.0).collect();
+        let n = (RATE as f64 * STEP) as usize;
+        samples
+            .chunks(n)
+            .filter(|c| c.len() * 2 >= n)
+            .map(|c| {
+                let rms = (c.iter().map(|v| v * v).sum::<f64>() / c.len() as f64).sqrt();
+                (20.0 * rms.max(1e-6).log10()).max(-120.0)
+            })
+            .collect()
+    }
+
+    /// A reader that gives only a few bytes at a time, like a pipe.
+    struct Drops<'a>(&'a [u8], usize);
+
+    impl Read for Drops<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.1 = self.1 % 977 + 13;
+            let n = self.1.min(buf.len()).min(self.0.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn levels_step_by_step_are_the_same() {
+        let sound: Vec<u8> = (0..81_000u32).flat_map(|i| (((i.wrapping_mul(2_654_435_761) >> 17) as i16 as f64 * (i as f64 / 9000.0).sin()) as i16).to_le_bytes()).collect();
+        // Ends on a step, in the middle of one, just before and after its half, in the middle of a sample.
+        for len in [0, 1, 2, 798, 799, 800, 801, 1599, 1600, 1601, 2400, 160_000, 161_999, 162_000] {
+            let all = levels_at_once(&sound[..len]);
+            assert_eq!(levels_of(&sound[..len]).unwrap(), all, "{len}");
+            assert_eq!(levels_of(Drops(&sound[..len], 0)).unwrap(), all, "{len}");
+        }
+    }
+
+    /// The same on the sound of a file, as ffmpeg gives it, and it can be stopped. Skipped without ffmpeg.
+    #[test]
+    fn levels_of_a_file_are_the_same() {
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        let dir = Work::new("hl-same-test").unwrap();
+        let src = dir.0.join("a.m4a");
+        assert!(hidden_command(&ff).args(["-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=d=47.37:c=pink:r=48000:seed=7,volume='0.5+0.5*sin(t)':eval=frame",
+                                         "-c:a", "aac"]).arg(&src).status().unwrap().success());
+        let all = hidden_command(&ff).args(["-hide_banner", "-loglevel", "error"]).args(crate::util::input(&src))
+            .args(["-map", "0:a:0", "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]).output().unwrap().stdout;
+        let got = levels(&ff, &src).unwrap();
+        assert!(got.len() > 470);
+        assert_eq!(got, levels_at_once(&all));
+        static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(crate::util::stoppable(&STOP, || levels(&ff, &src)), Err("stopped".to_string()));
     }
 }

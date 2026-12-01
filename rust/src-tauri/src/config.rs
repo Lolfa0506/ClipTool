@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const APP_NAME: &str = "ClipTool";
 
@@ -180,6 +181,8 @@ pub struct Config {
     /// Convert clips older than this many days to AV1 (0 = never); favorites too?
     pub archive_days: u32,
     pub archive_favorites: bool,
+    /// Not after days, but as soon as the game is over.
+    pub archive_after_game: bool,
     /// Phone as a remote control (see remote.rs).
     pub remote_enabled: bool,
     /// Phone app from anywhere through ClipTool's server (see tunnel.rs).
@@ -274,6 +277,7 @@ impl Default for Config {
             montage_beats: true,
             archive_days: 0,
             archive_favorites: false,
+            archive_after_game: false,
             remote_enabled: false,
             away_enabled: false,
             away_control: false,
@@ -317,6 +321,22 @@ mod tests {
     }
 
     #[test]
+    fn numbers_that_work() {
+        let mut c = Config { fps: 0, buffer_seconds: 99_999, clip_seconds: 0, archive_days: u32::MAX, mic_volume: f32::NAN, ..Config::default() };
+        c.fix_numbers();
+        assert_eq!((c.fps, c.buffer_seconds, c.clip_seconds, c.archive_days, c.mic_volume), (60, 1800, 3, 3650, 1.0));
+        let mut d = Config::default();
+        d.fix_numbers();
+        assert_eq!(d, Config::default(), "what is fine stays");
+        // With automatic bitrate the other number does not matter: no restart of the recording for it.
+        let a = Config { bitrate_auto: true, max_bitrate_mbps: 50, ..Config::default() };
+        assert!(!a.needs_restart(&Config { max_bitrate_mbps: 40, ..a.clone() }));
+        assert!(a.needs_restart(&Config { max_bitrate_mbps: 40, bitrate_auto: false, ..a.clone() }));
+        let m = Config { bitrate_auto: false, ..a };
+        assert!(m.needs_restart(&Config { max_bitrate_mbps: 40, ..m.clone() }));
+    }
+
+    #[test]
     fn marker_hotkey_gives_way() {
         let mut c = Config { hotkey_screenshot: "Alt+F5".into(), ..Config::default() };
         c.fix_hotkeys();
@@ -328,6 +348,13 @@ mod tests {
         c.fix_hotkeys();
         assert_eq!((c.hotkey_marker.as_str(), c.hotkey_replay.as_str(), c.hotkey_session.as_str()), ("alt+f5", "", ""));
     }
+}
+
+static BROKEN: AtomicBool = AtomicBool::new(false);
+
+/// The settings file could not be read: what it named is not to be tidied up.
+pub fn was_broken() -> bool {
+    BROKEN.load(Ordering::SeqCst)
 }
 
 /// Start of an encrypted value in the settings file.
@@ -348,22 +375,46 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        std::fs::read_to_string(config_file())
-            .ok()
-            .and_then(|s| serde_json::from_str::<Config>(&s).ok())
-            .map(|mut c| {
+        match crate::util::load_json::<Config>(&config_file()) {
+            crate::util::Loaded::Good(mut c) => {
                 let plain = c.open_secrets();
                 c.fix_hotkeys();
+                c.fix_numbers();
                 // From a version before 2.13: not only with the next change of a setting.
                 if plain {
                     match c.save() {
-                        Ok(()) => log::info!("settings: secrets are encrypted now"),
+                        Ok(()) => {
+                            log::info!("settings: secrets are encrypted now");
+                            // (The copy of what was there before still has them.)
+                            let _ = std::fs::remove_file(config_file().with_file_name("config.json.bak"));
+                        }
                         Err(e) => log::warn!("settings: {e}"),
                     }
                 }
                 c
-            })
-            .unwrap_or_default()
+            }
+            crate::util::Loaded::Missing => Config::default(),
+            crate::util::Loaded::Broken => {
+                log::error!("settings: cannot be read, starting with the default ones");
+                BROKEN.store(true, Ordering::SeqCst);
+                Config::default()
+            }
+        }
+    }
+
+    /// Numbers that would not work, or not end (from the page, or a file changed by hand).
+    pub fn fix_numbers(&mut self) {
+        self.fps = if self.fps == 0 { 60 } else { self.fps.clamp(10, 500) };
+        self.quality = self.quality.clamp(1, 51);
+        self.clip_seconds = self.clip_seconds.clamp(3, 1800);
+        self.clip_seconds_long = self.clip_seconds_long.clamp(3, 1800);
+        self.buffer_seconds = self.buffer_seconds.clamp(5, 1800);
+        self.archive_days = self.archive_days.min(3650);
+        self.cleanup_days = self.cleanup_days.min(36_500);
+        for v in [&mut self.game_volume, &mut self.mic_volume] {
+            *v = if v.is_finite() { v.clamp(0.0, 4.0) } else { 1.0 };
+        }
+        self.audio_bitrate_kbps = self.audio_bitrate_kbps.clamp(64, 512);
     }
 
     /// Hotkeys that came later with defaults (marker Alt+F5, replay Alt+F12): if the user already
@@ -417,11 +468,9 @@ impl Config {
 
     pub fn save(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(app_dir())?;
-        let tmp = config_file().with_extension("tmp");
         let mut file = self.clone();
         file.seal_secrets();
-        std::fs::write(&tmp, serde_json::to_string_pretty(&file).unwrap_or_default())?;
-        std::fs::rename(tmp, config_file())
+        crate::util::write_atomic(&config_file(), serde_json::to_string_pretty(&file).unwrap_or_default().as_bytes())
     }
 
     /// True if a change between `self` and `other` needs an ffmpeg restart.
@@ -432,7 +481,7 @@ impl Config {
             || self.codec != other.codec
             || self.encoder != other.encoder
             || self.quality != other.quality
-            || self.max_bitrate_mbps != other.max_bitrate_mbps
+            || (self.max_bitrate_mbps != other.max_bitrate_mbps && !(self.bitrate_auto && other.bitrate_auto))
             || self.bitrate_auto != other.bitrate_auto
             || self.monitor_auto != other.monitor_auto
             || self.game_audio != other.game_audio

@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -28,15 +29,36 @@ fn file() -> PathBuf {
     config::app_dir().join("library.json")
 }
 
+/// Nobody knows which clips are favorites: nothing is deleted automatically.
+static UNKNOWN: AtomicBool = AtomicBool::new(false);
+
 fn lib() -> &'static Mutex<Library> {
     LIB.get_or_init(|| {
-        Mutex::new(std::fs::read_to_string(file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
+        Mutex::new(match util::load_json(&file()) {
+            util::Loaded::Good(l) => l,
+            util::Loaded::Missing => Library::default(),
+            util::Loaded::Broken => {
+                UNKNOWN.store(true, Ordering::SeqCst);
+                Library::default()
+            }
+        })
     })
 }
 
 fn save(l: &Library) {
     let _ = std::fs::create_dir_all(config::app_dir());
-    let _ = std::fs::write(file(), serde_json::to_string_pretty(l).unwrap_or_default());
+    if let Err(e) = util::write_atomic(&file(), serde_json::to_string_pretty(l).unwrap_or_default().as_bytes()) {
+        log::warn!("library: {e}");
+    }
+}
+
+/// False if the list of favorites was lost (now or in the last 30 days): nothing may happen to clips just
+/// because they are none.
+pub fn favorites_known() -> bool {
+    lib();
+    let lost = file().with_file_name("library.json.bad").metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok())
+        .is_some_and(|a| a < std::time::Duration::from_secs(30 * 86_400));
+    !lost && !UNKNOWN.load(Ordering::SeqCst)
 }
 
 pub fn key(root: &Path, path: &Path) -> String {
@@ -119,13 +141,23 @@ pub fn renamed(old: &str, new: &str) {
 }
 
 pub fn removed(k: &str) {
+    removed_all(&[k.to_string()]);
+}
+
+/// Several at once (the file is written once).
+pub fn removed_all(keys: &[String]) {
     let mut l = lib().lock().unwrap();
-    l.favorites.remove(k);
-    l.tags.remove(k);
-    l.markers.remove(k);
-    l.marked.remove(k);
-    save(&l);
-    crate::perflog::removed(k);
+    let mut known = false;
+    for k in keys {
+        known |= l.favorites.remove(k);
+        known |= l.tags.remove(k).is_some();
+        known |= l.markers.remove(k).is_some();
+        known |= l.marked.remove(k);
+        crate::perflog::removed(k);
+    }
+    if known {
+        save(&l);
+    }
 }
 
 /// All clips and screenshots: (path, size, modified unix time).
@@ -157,12 +189,20 @@ pub fn cleanup(cfg: &Config) -> (usize, u64) {
         return (0, 0);
     }
     let root = PathBuf::from(&cfg.output_dir);
+    // Without a recycle bin (network drive, stick, turned off) the clips would be gone for good, and without
+    // the list of favorites these, too.
+    let bin = util::recycle_bin_limit(&root);
+    let (Some(bin), true) = (bin, favorites_known()) else {
+        log::warn!("cleanup: skipped (no recycle bin, or favorites unknown)");
+        return (0, 0);
+    };
     let mut all = files(&root);
     all.sort_by_key(|f| f.2); // oldest first
     let now = chrono::Local::now().timestamp();
     let mut total: u64 = all.iter().map(|f| f.1).sum();
     let limit = cfg.cleanup_max_gb as u64 * 1_000_000_000;
     let (mut count, mut freed) = (0usize, 0u64);
+    let mut gone = Vec::new();
     for (path, size, mtime) in all {
         let k = key(&root, &path);
         if is_favorite(&k) {
@@ -173,13 +213,16 @@ pub fn cleanup(cfg: &Config) -> (usize, u64) {
         if !(too_old || too_big) {
             continue;
         }
-        if util::move_to_recycle_bin(&path, false) {
-            removed(&k);
-            total = total.saturating_sub(size);
+        // What does not fit into the recycle bin, Windows would delete for good. Whether it can go or not: the
+        // others must not go in its place.
+        total = total.saturating_sub(size);
+        if size < bin && util::move_to_recycle_bin(&path, false) {
+            gone.push(k);
             count += 1;
             freed += size;
         }
     }
+    removed_all(&gone);
     if count > 0 {
         log::info!("cleanup: {count} files, {freed} bytes to the recycle bin");
     }

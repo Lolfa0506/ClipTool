@@ -206,10 +206,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let make = |name: &str, args: &[&str]| {
             let f = dir.join(name);
-            let ok = Command::new(&ff)
+            let o = Command::new(&ff)
                 .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=60:d=7", "-f", "lavfi", "-i", "sine=d=7"])
-                .args(args).arg(&f).status().unwrap().success();
-            assert!(ok, "{name}");
+                .args(args).arg(&f).output().unwrap();
+            assert!(o.status.success(), "{name}: {} {}", o.status, String::from_utf8_lossy(&o.stderr));
             f
         };
         // Without and with B-frames, uneven keyframes, the index at the front or the end, cut without re-encoding.

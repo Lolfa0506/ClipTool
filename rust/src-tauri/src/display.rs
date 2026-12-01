@@ -6,7 +6,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowDisplayAffinity, IsIconic, IsWindow};
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowDisplayAffinity, IsIconic, IsWindow, IsWindowVisible};
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Output {
@@ -71,6 +71,10 @@ pub fn window_alive(hwnd: isize) -> bool {
 
 pub fn minimized(hwnd: isize) -> bool {
     unsafe { IsIconic(HWND(hwnd as *mut _)).as_bool() }
+}
+
+pub fn visible(hwnd: isize) -> bool {
+    unsafe { IsWindowVisible(HWND(hwnd as *mut _)).as_bool() }
 }
 
 /// The program has excluded its window from every recording. (VALORANT's anti-cheat does that now and

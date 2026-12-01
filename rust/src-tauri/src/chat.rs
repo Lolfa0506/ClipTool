@@ -2,8 +2,8 @@
 //! and a text of your own. Clips stay clean, only the stream shows them.
 //!
 //! The chat is read anonymously over Twitch's IRC interface (read only, no login). What the
-//! overlays show is written to small text files that ffmpeg's `drawtext` reads again for every
-//! frame (`reload=1`), so the picture changes without restarting the encoder. Follows are not
+//! overlays show is written to small text files that ffmpeg's `drawtext` reads again every few
+//! frames (`reload`), so the picture changes without restarting the encoder. Follows are not
 //! in the chat; they would need a Twitch developer app.
 
 use std::io::{BufRead, BufReader, Write};
@@ -20,6 +20,15 @@ const LINES: usize = 7;
 const WIDTH: usize = 44;
 const KEEP: Duration = Duration::from_secs(90);
 const ALERT_FOR: Duration = Duration::from_secs(8);
+/// ffmpeg reads the text files again after this many frames (a quarter of a second at 60 FPS), and
+/// the chat's file is not written more often than that.
+const RELOAD: u32 = 15;
+const WRITE_EVERY: Duration = Duration::from_millis(250);
+/// Waiting before the chat is connected again: longer each time, but short again after a
+/// connection that held for a while.
+const FIRST_WAIT: Duration = Duration::from_secs(2);
+const LAST_WAIT: Duration = Duration::from_secs(60);
+const STEADY: Duration = Duration::from_secs(60);
 
 /// Folder with the overlay files; ffmpeg runs in it, so its filter needs no paths.
 pub fn dir() -> PathBuf {
@@ -55,8 +64,8 @@ pub fn prepare(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// Replace a text file in one step. ffmpeg may have it open for a moment (it reads it every
-/// frame), then the rename fails and is tried again.
+/// Replace a text file in one step. ffmpeg may have it open for a moment (it reads it again and
+/// again), then the rename fails and is tried again.
 fn put(path: &Path, text: &str) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, text.as_bytes()).map_err(|e| e.to_string())?;
@@ -80,7 +89,7 @@ pub fn filter(cfg: &Config, w: u32, h: u32) -> Option<String> {
     let margin = (h * 0.03).round();
     let style = |size: f64| {
         let size = size.round().max(8.0);
-        format!("fontfile=font.ttf:expansion=none:reload=1:fontsize={size}:fontcolor=white:borderw={b}:bordercolor=black@0.85:\
+        format!("fontfile=font.ttf:expansion=none:reload={RELOAD}:fontsize={size}:fontcolor=white:borderw={b}:bordercolor=black@0.85:\
                  shadowcolor=black@0.5:shadowx=0:shadowy={b}:line_spacing={ls}", b = (size * 0.08).round().max(1.0), ls = (size * 0.25).round())
     };
     let twitch = cfg.stream_service == "twitch" && valid_channel(&cfg.twitch_channel);
@@ -235,6 +244,51 @@ impl ChatBox {
     }
 }
 
+/// What the overlays show. It stays when the connection is lost: the text files would keep what
+/// they show just then, and nobody would take it away.
+#[derive(Default)]
+struct Board {
+    chat: ChatBox,
+    /// Alerts waiting for their turn, and until when the one on screen stays.
+    alerts: Vec<String>,
+    alert_until: Option<Instant>,
+    /// What chat.txt has, and since when ("": as `prepare` left it).
+    shown: String,
+    written: Option<Instant>,
+}
+
+impl Board {
+    /// Writes to the files in `d` what has changed. The chat only now and then, so this has to be
+    /// called again and again: the last state gets there as well.
+    fn show(&mut self, d: &Path, now: Instant) {
+        if self.alert_until.map_or(true, |t| now >= t) {
+            if let Some(a) = (!self.alerts.is_empty()).then(|| self.alerts.remove(0)) {
+                let _ = put(&d.join("alert.txt"), &a);
+                self.alert_until = Some(now + ALERT_FOR);
+            } else if self.alert_until.is_some() {
+                let _ = put(&d.join("alert.txt"), " ");
+                self.alert_until = None;
+            }
+        }
+        if self.written.is_some_and(|t| now.saturating_duration_since(t) < WRITE_EVERY) {
+            return;
+        }
+        // New messages, and old ones leaving even when nobody writes.
+        let t = self.chat.text(now);
+        if t.trim() != self.shown.trim() {
+            self.written = Some(now);
+            if put(&d.join("chat.txt"), &t).is_ok() {
+                self.shown = t;
+            }
+        }
+    }
+}
+
+/// How long to wait after a connection that lasted `lasted` (`wait`: how long it was the last time).
+fn next_wait(wait: Duration, lasted: Duration) -> Duration {
+    if lasted >= STEADY { FIRST_WAIT } else { (wait * 2).min(LAST_WAIT) }
+}
+
 static RUN: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
 /// Read the chat of `channel` into the overlay files while `active()` holds (the stream runs).
@@ -252,17 +306,20 @@ pub fn start(cfg: &Config, active: Arc<dyn Fn() -> bool + Send + Sync>) {
     std::thread::Builder::new()
         .name("twitch-chat".into())
         .spawn(move || {
-            let mut wait = Duration::from_secs(2);
+            let mut wait = FIRST_WAIT;
+            let mut board = Board::default();
             while run.load(Ordering::SeqCst) && active() {
-                match read_chat(&channel, show_chat, show_alerts, de, &run, &*active) {
-                    Ok(()) => wait = Duration::from_secs(2),
+                let since = Instant::now();
+                match read_chat(&channel, show_chat, show_alerts, de, &run, &*active, &mut board) {
+                    Ok(()) => wait = FIRST_WAIT,
                     Err(e) => {
                         log::warn!("twitch chat: {e}");
-                        wait = (wait * 2).min(Duration::from_secs(60));
+                        wait = next_wait(wait, since.elapsed());
                     }
                 }
                 let until = Instant::now() + wait;
                 while Instant::now() < until && run.load(Ordering::SeqCst) && active() {
+                    board.show(&dir(), Instant::now());
                     std::thread::sleep(Duration::from_millis(200));
                 }
             }
@@ -326,7 +383,8 @@ fn clean_alert(a: &str) -> String {
     a.chars().filter(|c| !c.is_control() && (*c as u32) < 0x2000).take(120).collect()
 }
 
-fn read_chat(channel: &str, show_chat: bool, show_alerts: bool, de: bool, run: &AtomicBool, active: &dyn Fn() -> bool) -> Result<(), String> {
+fn read_chat(channel: &str, show_chat: bool, show_alerts: bool, de: bool, run: &AtomicBool, active: &dyn Fn() -> bool, board: &mut Board)
+             -> Result<(), String> {
     let mut stream = connect()?;
     // Anonymous, read only ("justinfan" + a number is Twitch's guest login).
     let mut n = [0u8; 4];
@@ -336,12 +394,8 @@ fn read_chat(channel: &str, show_chat: bool, show_alerts: bool, de: bool, run: &
     stream.flush().map_err(|e| e.to_string())?;
     log::info!("twitch chat: joined #{channel}");
     let mut reader = BufReader::new(stream);
-    let mut chat = ChatBox::default();
-    let mut alert_until: Option<Instant> = None;
-    let mut queue: Vec<String> = Vec::new();
     let mut line: Vec<u8> = Vec::new();
     let mut last_data = Instant::now();
-    let mut shown = String::from(" ");
     let d = dir();
     while run.load(Ordering::SeqCst) && active() {
         // A timeout keeps what was read of a line; the next read completes it.
@@ -362,12 +416,12 @@ fn read_chat(channel: &str, show_chat: bool, show_alerts: bool, de: bool, run: &
                         let s = reader.get_mut();
                         write!(s, "PONG {p}\r\n").and_then(|_| s.flush()).map_err(|e| e.to_string())?;
                     }
-                    Event::Message { name, text, .. } if show_chat => chat.push(name, text, Instant::now()),
+                    Event::Message { name, text, .. } if show_chat => board.chat.push(name, text, Instant::now()),
                     _ => {}
                 }
                 if show_alerts {
-                    if let Some(a) = alert(&ev, de).filter(|_| queue.len() < MAX_ALERTS) {
-                        queue.push(clean_alert(&a));
+                    if let Some(a) = alert(&ev, de).filter(|_| board.alerts.len() < MAX_ALERTS) {
+                        board.alerts.push(clean_alert(&a));
                     }
                 }
             }
@@ -379,23 +433,7 @@ fn read_chat(channel: &str, show_chat: bool, show_alerts: bool, de: bool, run: &
             }
             Err(e) => return Err(e.to_string()),
         }
-        let now = Instant::now();
-        if alert_until.map_or(true, |t| now >= t) {
-            if let Some(a) = (!queue.is_empty()).then(|| queue.remove(0)) {
-                let _ = put(&d.join("alert.txt"), &a);
-                alert_until = Some(now + ALERT_FOR);
-            } else if alert_until.is_some() {
-                let _ = put(&d.join("alert.txt"), " ");
-                alert_until = None;
-            }
-        }
-        if show_chat {
-            // New messages, and old ones leaving even when nobody writes.
-            let t = chat.text(now);
-            if t != shown && put(&d.join("chat.txt"), &t).is_ok() {
-                shown = t;
-            }
-        }
+        board.show(&d, Instant::now());
     }
     Ok(())
 }
@@ -455,6 +493,56 @@ mod tests {
         assert_eq!(c.text(t0 + KEEP + Duration::from_secs(1)), " ");
     }
 
+    /// A busy chat: the file changes a few times a second, and what was said last gets there.
+    #[test]
+    fn busy_chat_writes_now_and_then() {
+        let d = std::env::temp_dir().join(format!("cliptool-board-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("chat.txt");
+        put(&file, " ").unwrap();
+        let read = || std::fs::read_to_string(&file).unwrap();
+        let mut b = Board::default();
+        let t0 = Instant::now();
+        b.show(&d, t0);
+        assert!(b.written.is_none() && read() == " ", "nothing to say");
+        let (mut writes, mut now) = (0, t0);
+        for i in 0..200 {
+            now = t0 + Duration::from_millis(i * 10);
+            b.chat.push("x", &format!("message {i}"), now);
+            let before = b.written;
+            b.show(&d, now);
+            writes += (b.written != before) as u32;
+        }
+        assert!((7..=9).contains(&writes), "{writes} in 2 s");
+        assert!(!read().ends_with("message 199"));
+        b.show(&d, now + WRITE_EVERY);
+        assert!(read().ends_with("message 199"));
+        // Old ones leave, also when nobody writes (or while there is no connection).
+        b.show(&d, now + KEEP + WRITE_EVERY);
+        assert_eq!(read(), " ");
+        // Alerts one after another; the last one does not stay for ever.
+        b.alerts = vec!["a".into(), "b".into()];
+        let alert = |b: &mut Board, secs: u64| {
+            b.show(&d, t0 + Duration::from_secs(200 + secs));
+            std::fs::read_to_string(d.join("alert.txt")).unwrap()
+        };
+        let got = [0, 7, 8, 15, 16].map(|s| alert(&mut b, s));
+        assert_eq!(got, ["a", "a", "b", "b", " "]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn waits_longer_until_it_worked() {
+        let s = Duration::from_secs;
+        let mut wait = FIRST_WAIT;
+        let mut seen = Vec::new();
+        for lasted in [0, 1, 5, 59, 10, 10, 60, 1, 4000] {
+            wait = next_wait(wait, s(lasted));
+            seen.push(wait.as_secs());
+        }
+        assert_eq!(seen, [4, 8, 16, 32, 60, 60, 2, 4, 2]);
+    }
+
     #[test]
     fn filter_only_with_overlays() {
         let mut cfg = Config::default();
@@ -466,7 +554,7 @@ mod tests {
         cfg.overlay_chat = true;
         cfg.overlay_alerts = true;
         let f = filter(&cfg, 1920, 1080).unwrap();
-        assert!(f.contains("textfile=chat.txt") && f.contains("textfile=alert.txt") && f.contains("reload=1"), "{f}");
+        assert!(f.contains("textfile=chat.txt") && f.contains("textfile=alert.txt") && f.contains(":reload=15:"), "{f}");
         // Chat and alerts are Twitch only.
         cfg.stream_service = "youtube".into();
         assert!(!filter(&cfg, 1920, 1080).unwrap().contains("chat.txt"));
@@ -485,7 +573,7 @@ mod tests {
         prepare(&cfg).unwrap();
         let until = Instant::now() + Duration::from_secs(30);
         let run = AtomicBool::new(true);
-        let r = read_chat(&cfg.twitch_channel, true, true, true, &run, &|| Instant::now() < until);
+        let r = read_chat(&cfg.twitch_channel, true, true, true, &run, &|| Instant::now() < until, &mut Board::default());
         println!("result: {r:?}");
         println!("chat.txt:
 {}", std::fs::read_to_string(dir().join("chat.txt")).unwrap());

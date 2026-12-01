@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::HSTRING;
@@ -22,7 +22,7 @@ use windows::Storage::Streams::DataWriter;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
 use crate::events::{self, ActiveFn, Game};
-use crate::util::{hidden_command, kill_with_app};
+use crate::util::{kill_with_app, low_command};
 
 /// Kill feed area as part of the game window: left, top, right, bottom.
 const AREA: (f64, f64, f64, f64) = (0.60, 0.05, 0.995, 0.36);
@@ -560,20 +560,41 @@ fn log_path() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join(r"VALORANT\Saved\Logs\ShooterGame.log")
 }
 
-/// Follow VALORANT's log and end the kill group when a round ends.
-fn round_watch(active: ActiveFn) {
-    let mut pos: u64 = std::fs::metadata(log_path()).map(|m| m.len()).unwrap_or(0);
-    // The mode of a match that already runs: the last mode line so far.
-    if let Ok(data) = std::fs::read(log_path()) {
-        let text = String::from_utf8_lossy(&data);
-        if let Some(mode) = text.lines().rev().find_map(mode_of) {
-            BOMB_MODE.store(mode == "Bomb", Ordering::SeqCst);
+/// The last game mode named in a log so far (a match that already runs). Line by line: the log of a
+/// long evening is big.
+fn last_mode(f: &mut std::fs::File) -> Option<String> {
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut reader = BufReader::with_capacity(256 * 1024, f);
+    let (mut raw, mut mode) = (Vec::new(), None);
+    while reader.read_until(b'\n', &mut raw).unwrap_or(0) > 0 {
+        if let Some(m) = mode_of(&String::from_utf8_lossy(&raw)) {
+            mode = Some(m.to_string());
         }
+        raw.clear();
     }
+    mode
+}
+
+/// Follow VALORANT's log while it runs and end the kill group when a round ends.
+fn round_watch(active: ActiveFn, window: WindowFn) {
+    let mut pos: u64 = 0;
+    let mut follows = false;
     loop {
         std::thread::sleep(Duration::from_millis(500));
+        if window().is_none() {
+            follows = false;
+            std::thread::sleep(Duration::from_millis(1500));
+            continue;
+        }
         let Ok(mut f) = std::fs::File::open(log_path()) else { continue };
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if !follows {
+            follows = true;
+            if let Some(mode) = last_mode(&mut f) {
+                BOMB_MODE.store(mode == "Bomb", Ordering::SeqCst);
+            }
+            pos = len;
+        }
         if len < pos {
             pos = 0; // new game session, new log
             BOMB_MODE.store(false, Ordering::SeqCst);
@@ -584,6 +605,10 @@ fn round_watch(active: ActiveFn) {
         let mut reader = BufReader::new(&mut f);
         let mut raw = Vec::new();
         while reader.read_until(b'\n', &mut raw).unwrap_or(0) > 0 {
+            if raw.last() != Some(&b'\n') {
+                break; // a line that is still being written: with the next look
+            }
+            pos += raw.len() as u64;
             let line = String::from_utf8_lossy(&raw);
             if let Some(mode) = mode_of(&line) {
                 log::info!("valorant: game mode {mode}");
@@ -601,7 +626,6 @@ fn round_watch(active: ActiveFn) {
             }
             raw.clear();
         }
-        pos = len;
     }
 }
 
@@ -616,8 +640,13 @@ fn session(hwnd: isize, ffmpeg: PathBuf, me: &NameFn, window: &WindowFn, active:
     let scale = if h <= 1440 { 2.0 } else { 1.0 };
     let (ow, oh) = (((rw as f64 * scale) as u32) & !1, ((rh as f64 * scale) as u32) & !1);
     let src = format!("gfxcapture=hwnd={hwnd}:max_framerate=4:capture_cursor=0:crop_left={l}:crop_top={t}:crop_right={r}:crop_bottom={b}");
-    let mut child = hidden_command(&ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &src, "-vf",
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+    let engine = ocr_engine().map_err(|e| format!("OCR: {e}"))?;
+    // (Four small pictures a second: one thread is plenty, and the game comes first.)
+    let mut child = low_command(&ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-filter_threads", "1", "-filter_complex_threads", "1", "-threads", "1", "-f", "lavfi", "-i", &src, "-vf",
                &format!("hwdownload,format=bgra,scale={ow}:{oh}:flags=bicubic"),
                // Real frames only: after a pause (game in the background) ffmpeg would fill the gap with thousands of old ones.
                "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"])
@@ -628,10 +657,25 @@ fn session(hwnd: isize, ffmpeg: PathBuf, me: &NameFn, window: &WindowFn, active:
         .map_err(|e| e.to_string())?;
     kill_with_app(&child);
     let mut out = child.stdout.take().ok_or("no pipe")?;
-    unsafe {
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
-    }
-    let engine = ocr_engine().map_err(|e| format!("OCR: {e}"))?;
+    // While the game shows nothing (minimized, or it blocks the capture), no picture comes: somebody else
+    // has to notice that it is over, or that the window has another size.
+    let child = Arc::new(Mutex::new(child));
+    let over = Arc::new(AtomicBool::new(false));
+    let guard = std::thread::spawn({
+        let (child, over, window, active) = (child.clone(), over.clone(), window.clone(), active.clone());
+        move || {
+            let mut other = 0;
+            while !over.load(Ordering::SeqCst) {
+                std::thread::park_timeout(Duration::from_secs(1));
+                let resized = !crate::display::minimized(hwnd) && crate::display::window_size(hwnd).is_some_and(|s| s != (w, h));
+                other = if resized { other + 1 } else { 0 };
+                if other >= 3 || !active() || window() != Some(hwnd) {
+                    let _ = child.lock().unwrap().kill();
+                    return;
+                }
+            }
+        }
+    });
     log::info!("valorant: reading kill feed ({ow}x{oh})");
     let mut frame = vec![0u8; (ow * oh * 4) as usize];
     let mut feed = Feed::default();
@@ -686,14 +730,18 @@ fn session(hwnd: isize, ffmpeg: PathBuf, me: &NameFn, window: &WindowFn, active:
             }
         }
     };
+    over.store(true, Ordering::SeqCst);
+    guard.thread().unpark();
+    let _ = guard.join();
+    let mut child = child.lock().unwrap();
     let _ = child.kill();
     let _ = child.wait();
     result
 }
 
 pub fn start(active: ActiveFn, window: WindowFn, me: NameFn, ffmpeg: PathFn) {
-    let a = active.clone();
-    std::thread::spawn(move || round_watch(a));
+    let (a, w) = (active.clone(), window.clone());
+    std::thread::spawn(move || round_watch(a, w));
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(2));
         let (Some(hwnd), Some(ff)) = (window(), ffmpeg()) else { continue };
@@ -865,7 +913,7 @@ mod tests {
         let (rw, rh) = (w - l - r, h - t - b);
         let scale = if h <= 1440 { 2.0 } else { 1.0 };
         let (ow, oh) = (((rw as f64 * scale) as u32) & !1, ((rh as f64 * scale) as u32) & !1);
-        let raw = hidden_command(&ff)
+        let raw = crate::util::hidden_command(&ff)
             .args(["-v", "error", "-i", &clip, "-vf",
                    &format!("fps=4,crop={rw}:{rh}:{l}:{t},scale={ow}:{oh}:flags=bicubic,format=bgra"), "-f", "rawvideo", "pipe:1"])
             .output()

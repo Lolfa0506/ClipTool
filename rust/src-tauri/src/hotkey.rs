@@ -1,6 +1,8 @@
 //! Global hotkeys.
 //!
-//! - Normal keys: Win32 RegisterHotKey (no keyboard hook, works while a game has focus).
+//! - Normal keys: Win32 RegisterHotKey (no keyboard hook, works while a game has focus). If another
+//!   program has the key already (F12 always belongs to Windows' debugger), the hook listens for it
+//!   as well and lets the other program have it, too.
 //! - Numpad keys: a low-level keyboard hook that matches the physical key by scan code.
 //!   RegisterHotKey only sees VK_NUMPAD1 while NumLock is on (with NumLock off the same key
 //!   reports as VK_END); the scan code is the same either way, and the dedicated End key
@@ -11,7 +13,7 @@ use std::thread::JoinHandle;
 
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
@@ -111,11 +113,18 @@ pub fn parse(hotkey: &str) -> Result<(HOT_KEY_MODIFIERS, u32), String> {
 }
 
 // ------------------------------------------------------------ numpad hook
+#[derive(Clone, Copy, PartialEq)]
+enum Key {
+    /// Scan code, extended key.
+    Place(u32, bool),
+    /// Virtual key; others get it as well.
+    Shared(u32),
+}
+
 struct HookEntry {
     id: u64,
     mods: u32,
-    scan: u32,
-    extended: bool,
+    key: Key,
     down: bool, // no repeats while held (like MOD_NOREPEAT)
     callback: Callback,
 }
@@ -126,6 +135,8 @@ struct HookState {
     thread_id: u32,
 }
 
+// (A second start of the hook while the first one is on its way would leave one behind.)
+static HOOK_START: Mutex<()> = Mutex::new(());
 static HOOK: OnceLock<Mutex<HookState>> = OnceLock::new();
 
 fn hook_state() -> &'static Mutex<HookState> {
@@ -161,12 +172,15 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             let mut fire: Vec<Callback> = Vec::new();
             let mut swallow = false;
             if let Ok(mut st) = hook_state().lock() {
-                let mods = if is_down { held_mods() } else { 0 };
-                for e in st.entries.iter_mut().filter(|e| e.scan == kb.scanCode && e.extended == extended) {
+                let hit = |k: Key| k == Key::Place(kb.scanCode, extended) || k == Key::Shared(kb.vkCode);
+                // (Only for our keys: every key of the PC comes through here.)
+                let mods = if is_down && st.entries.iter().any(|e| hit(e.key)) { held_mods() } else { 0 };
+                for e in st.entries.iter_mut().filter(|e| hit(e.key)) {
                     if is_up {
                         e.down = false;
                     } else if e.mods == mods {
-                        swallow = true; // the game does not get the key, like with RegisterHotKey
+                        // The game does not get the key, like with RegisterHotKey.
+                        swallow |= matches!(e.key, Key::Place(..));
                         if !e.down {
                             e.down = true;
                             fire.push(e.callback.clone());
@@ -188,11 +202,14 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 
 /// Start the hook thread if it is not running. Returns false if the hook could not be set.
 fn ensure_hook_thread() -> bool {
+    let _turn = HOOK_START.lock().unwrap_or_else(|e| e.into_inner());
     if hook_state().lock().unwrap().thread_id != 0 {
         return true;
     }
     let (tx, rx) = mpsc::channel::<bool>();
     let spawned = std::thread::Builder::new().name("numpad-hook".into()).spawn(move || unsafe {
+        // Every key of the PC waits for this thread: it must get its turn, however busy the game is.
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         let module = GetModuleHandleW(None).ok();
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), module.map(HINSTANCE::from).unwrap_or_default(), 0);
         let Ok(hook) = hook else {
@@ -206,6 +223,17 @@ fn ensure_hook_thread() -> bool {
         let _ = UnhookWindowsHookEx(hook);
     });
     spawned.is_ok() && rx.recv().unwrap_or(false)
+}
+
+fn add_hook_entry(mods: u32, key: Key, callback: Callback) -> Option<u64> {
+    if !ensure_hook_thread() {
+        return None;
+    }
+    let mut st = hook_state().lock().unwrap();
+    let id = st.next_id;
+    st.next_id += 1;
+    st.entries.push(HookEntry { id, mods, key, down: false, callback });
+    Some(id)
 }
 
 fn remove_hook_entry(id: u64) {
@@ -222,7 +250,7 @@ fn remove_hook_entry(id: u64) {
 // ---------------------------------------------------------------- listener
 enum Kind {
     Registered { thread_id: u32, handle: Option<JoinHandle<()>> },
-    Numpad { id: u64 },
+    Hook { id: u64 },
 }
 
 pub struct HotkeyListener {
@@ -241,19 +269,16 @@ impl HotkeyListener {
         });
 
         if let Some((scan, extended)) = numpad_key(&key) {
-            if !ensure_hook_thread() {
+            let Some(id) = add_hook_entry(mods.0, Key::Place(scan, extended), callback) else {
                 return Err(tf("hotkey_taken", &[("hk", hotkey)]));
-            }
-            let mut st = hook_state().lock().unwrap();
-            let id = st.next_id;
-            st.next_id += 1;
-            st.entries.push(HookEntry { id, mods: mods.0, scan, extended, down: false, callback });
+            };
             log::info!("hotkey registered (numpad): {hotkey}");
-            return Ok(Self { kind: Kind::Numpad { id } });
+            return Ok(Self { kind: Kind::Hook { id } });
         }
 
         let (tx, rx) = mpsc::channel::<Result<u32, String>>();
         let name = hotkey.to_string();
+        let shared = callback.clone();
         let handle = std::thread::Builder::new()
             .name("hotkey".into())
             .spawn(move || unsafe {
@@ -281,7 +306,13 @@ impl HotkeyListener {
             }
             Ok(Err(e)) => {
                 let _ = handle.join();
-                Err(e)
+                match add_hook_entry(mods.0, Key::Shared(vk), shared) {
+                    Some(id) => {
+                        log::info!("hotkey shared with another program: {hotkey}");
+                        Ok(Self { kind: Kind::Hook { id } })
+                    }
+                    None => Err(e),
+                }
             }
             Err(_) => Err("Hotkey-Thread beendet".into()),
         }
@@ -299,7 +330,7 @@ impl Drop for HotkeyListener {
                     let _ = h.join();
                 }
             }
-            Kind::Numpad { id } => remove_hook_entry(*id),
+            Kind::Hook { id } => remove_hook_entry(*id),
         }
     }
 }

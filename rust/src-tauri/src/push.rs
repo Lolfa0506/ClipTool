@@ -73,11 +73,11 @@ fn decode(s: &str) -> Option<Vec<u8>> {
     B64.decode(s.trim().trim_end_matches('=').replace('+', "-").replace('/', "_")).ok()
 }
 
-/// This PC's signing key, made on first use.
+/// This PC's signing key, made on first use. (Another one would end all subscriptions.)
 fn signing_key() -> Result<SecretKey, String> {
     let _g = lock(&FILES);
     let file = dir().join("push-key.txt");
-    if let Some(k) = std::fs::read_to_string(&file).ok().and_then(|s| decode(&s)).and_then(|b| SecretKey::from_slice(&b).ok()) {
+    if let Some(k) = crate::phone::read_key(&file, |s| decode(s).and_then(|b| SecretKey::from_slice(&b).ok()))? {
         return Ok(k);
     }
     let key = loop {
@@ -88,7 +88,7 @@ fn signing_key() -> Result<SecretKey, String> {
         }
     };
     let _ = std::fs::create_dir_all(dir());
-    std::fs::write(&file, B64.encode(key.to_bytes())).map_err(|e| e.to_string())?;
+    crate::util::write_atomic(&file, B64.encode(key.to_bytes()).as_bytes()).map_err(|e| e.to_string())?;
     Ok(key)
 }
 
@@ -123,25 +123,39 @@ pub fn valid_endpoint(url: &str) -> bool {
     })
 }
 
-fn load() -> Vec<Sub> {
-    let mut list: Vec<Sub> =
-        std::fs::read_to_string(dir().join("push-subs.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+/// The phones. An error if the list is there but cannot be read right now: whoever saved a new one
+/// then would lose them all.
+fn load() -> Result<Vec<Sub>, String> {
+    use crate::util::Loaded;
+    let file = dir().join("push-subs.json");
+    let mut list: Vec<Sub> = match crate::phone::read_key(&file, |s| serde_json::from_str(s).ok())? {
+        Some(list) => list,
+        // None there, or no list in it: the copy, if there is one.
+        None => match crate::util::load_json(&file) {
+            Loaded::Good(list) => list,
+            Loaded::Missing | Loaded::Broken => Vec::new(),
+        },
+    };
     list.retain(|s| valid_endpoint(&s.endpoint)); // also what an older version let in
-    list
+    Ok(list)
 }
 
-/// Nobody is notified any more (a new link: who had the old one must not hear about new clips).
+/// Nobody is notified any more (a new link: who had the old one must not hear about new clips). The
+/// copies go first: they must not bring the list back.
 pub fn forget_all() -> Result<(), String> {
     let _g = lock(&FILES);
-    match std::fs::remove_file(dir().join("push-subs.json")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-        _ => Ok(()),
+    for name in ["push-subs.json.bak", "push-subs.json.bad", "push-subs.json"] {
+        match std::fs::remove_file(dir().join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
     }
+    Ok(())
 }
 
 fn save(list: &[Sub]) -> Result<(), String> {
     let _ = std::fs::create_dir_all(dir());
-    std::fs::write(dir().join("push-subs.json"), serde_json::to_vec_pretty(list).unwrap_or_default()).map_err(|e| e.to_string())
+    crate::util::write_atomic(&dir().join("push-subs.json"), &serde_json::to_vec_pretty(list).unwrap_or_default()).map_err(|e| e.to_string())
 }
 
 /// Add (or change) a phone. Checks the address and the keys.
@@ -155,7 +169,7 @@ pub fn subscribe(sub: Sub) -> Result<(), String> {
         return Err("bad secret".into());
     }
     let _g = lock(&FILES);
-    let mut list = load();
+    let mut list = load()?;
     list.retain(|s| s.endpoint != sub.endpoint);
     list.push(sub);
     let extra = list.len().saturating_sub(MAX_SUBS);
@@ -165,7 +179,7 @@ pub fn subscribe(sub: Sub) -> Result<(), String> {
 
 pub fn unsubscribe(endpoint: &str) -> Result<(), String> {
     let _g = lock(&FILES);
-    let mut list = load();
+    let mut list = load()?;
     let before = list.len();
     list.retain(|s| s.endpoint != endpoint);
     if list.len() != before {
@@ -176,7 +190,7 @@ pub fn unsubscribe(endpoint: &str) -> Result<(), String> {
 
 pub fn subscribed(endpoint: &str) -> Option<Sub> {
     let _g = lock(&FILES);
-    load().into_iter().find(|s| s.endpoint == endpoint)
+    load().unwrap_or_default().into_iter().find(|s| s.endpoint == endpoint)
 }
 
 /// The message encrypted for the phone (RFC 8291, "aes128gcm", one record).
@@ -293,7 +307,7 @@ fn deliver(sub: &Sub, msg: &Message) -> Result<(), String> {
 pub fn notify(msg: Message, highlight: bool) {
     let subs: Vec<Sub> = {
         let _g = lock(&FILES);
-        load().into_iter().filter(|s| highlight || !s.best).collect()
+        load().unwrap_or_default().into_iter().filter(|s| highlight || !s.best).collect()
     };
     if subs.is_empty() {
         return;
@@ -368,6 +382,49 @@ mod tests {
         }
     }
 
+    /// A file that is open in another program must not cost the key or the list of phones; a new
+    /// link forgets the phones for good, also in the copies.
+    #[test]
+    fn files_that_cannot_be_read_right_now() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _g = lock(&TEST_DIR);
+        let d = std::env::temp_dir().join(format!("cliptool-push-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        use_dir(Some(d.clone()));
+        let phone = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let sub = |n: u32| Sub { endpoint: format!("https://web.push.apple.com/{n}"), p256dh: public_of(&phone), auth: B64.encode([5u8; 16]), best: false };
+        let key = public_key().unwrap();
+        // (4: others may not read it, but could replace it.)
+        let hold = |name: &str| std::fs::OpenOptions::new().read(true).share_mode(4).open(d.join(name)).unwrap();
+        let held = hold("push-key.txt");
+        assert!(public_key().is_err());
+        drop(held);
+        assert_eq!(public_key().unwrap(), key);
+
+        subscribe(sub(1)).unwrap();
+        let held = hold("push-subs.json");
+        assert!(subscribe(sub(2)).is_err() && unsubscribe(&sub(1).endpoint).is_err());
+        drop(held);
+        subscribe(sub(2)).unwrap();
+        assert_eq!(load().unwrap(), [sub(1), sub(2)]);
+        // Half written by a power cut: the copy from before.
+        std::fs::write(d.join("push-subs.json"), "[{").unwrap();
+        assert_eq!(load().unwrap(), [sub(1)]);
+        forget_all().unwrap();
+        assert!(load().unwrap().is_empty());
+        subscribe(sub(3)).unwrap();
+        std::fs::write(d.join("push-subs.json"), "[{").unwrap();
+        assert!(load().unwrap().is_empty(), "those from before the new link stay forgotten");
+        forget_all().unwrap();
+        let left: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, ["push-key.txt"]);
+        // Something else in the key file: a new key.
+        std::fs::write(d.join("push-key.txt"), [0u8; 43]).unwrap();
+        assert_ne!(public_key().unwrap(), key);
+        use_dir(None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// Subscribing checks the keys; at most ten phones; the message reaches the push service
     /// encrypted and signed; a phone the service no longer knows is removed.
     #[test]
@@ -387,7 +444,7 @@ mod tests {
         for i in 0..12 {
             subscribe(sub(&format!("https://web.push.apple.com/{i}"), false)).unwrap();
         }
-        assert_eq!(load().len(), 10);
+        assert_eq!(load().unwrap().len(), 10);
         assert!(subscribed("https://web.push.apple.com/0").is_none() && subscribed("https://web.push.apple.com/11").is_some());
         let key = public_key().unwrap();
         assert_eq!(key, public_key().unwrap(), "the key stays");

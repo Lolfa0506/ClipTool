@@ -3,8 +3,10 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 use base64::Engine;
@@ -39,6 +41,237 @@ pub fn hidden_command(program: impl AsRef<OsStr>) -> Command {
     let mut c = Command::new(program);
     c.creation_flags(CREATE_NO_WINDOW);
     c
+}
+
+/// A game is in front or running (game detection): work in the background keeps out of its way.
+pub static GAME_RUNS: AtomicBool = AtomicBool::new(false);
+
+const BELOW_NORMAL_PRIORITY: u32 = 0x0000_4000;
+const IDLE_PRIORITY: u32 = 0x0000_0040;
+
+/// `hidden_command` for everything that is not the recording itself (exports, previews, ...): the game
+/// and the recording come first. While a game runs it only gets the time nobody else wants.
+pub fn background_command(program: impl AsRef<OsStr>) -> Command {
+    let mut c = Command::new(program);
+    c.creation_flags(CREATE_NO_WINDOW | if GAME_RUNS.load(Ordering::SeqCst) { IDLE_PRIORITY } else { BELOW_NORMAL_PRIORITY });
+    c
+}
+
+/// Work that belongs to the recording (reading the kill feed): behind the game, but it must get its turn.
+pub fn low_command(program: impl AsRef<OsStr>) -> Command {
+    let mut c = Command::new(program);
+    c.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY);
+    c
+}
+
+thread_local! {
+    static STOP: std::cell::Cell<Option<&'static AtomicBool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `work`; as soon as `stop` is true, its `run` calls end (the program is killed) with `Interrupted`.
+pub fn stoppable<T>(stop: &'static AtomicBool, work: impl FnOnce() -> T) -> T {
+    let before = STOP.with(|s| s.replace(Some(stop)));
+    let r = work();
+    STOP.with(|s| s.set(before));
+    r
+}
+
+/// Was this thread told to stop (see `stoppable`)?
+pub fn stopped() -> bool {
+    STOP.with(|s| s.get()).is_some_and(|s| s.load(Ordering::SeqCst))
+}
+
+/// Like `Command::output`, but the program ends together with ClipTool, and early if `stoppable` says so.
+pub fn run(cmd: &mut Command) -> std::io::Result<Output> {
+    if stopped() {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    kill_with_app(&child);
+    let Some(stop) = STOP.with(|s| s.get()) else { return child.wait_with_output() };
+    // (Both pipes are read all the time: a full one would hold up the program.)
+    fn all(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut v);
+            }
+            v
+        })
+    }
+    let (out, err) = (all(child.stdout.take()), all(child.stderr.take()));
+    let status = loop {
+        if stop.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(e) => {
+                let _ = child.kill();
+                return Err(e);
+            }
+        }
+    };
+    Ok(Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
+}
+
+/// `path` with another ending behind its name ("config.json" -> "config.json.bak").
+fn beside(path: &Path, end: &str) -> PathBuf {
+    let mut n = path.file_name().unwrap_or_default().to_os_string();
+    n.push(end);
+    path.with_file_name(n)
+}
+
+/// Write `path` so that after a crash or a power cut there is the old file or the new one, never half
+/// of it. What was there before stays as "<name>.bak" (see `load_json`).
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let tmp = beside(path, &format!(".{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let done = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        // Only something that can be read again (a broken file must not push out the good copy).
+        let json = path.extension().is_some_and(|x| x == "json");
+        let good = |b: Vec<u8>| if json { serde_json::from_slice::<serde::de::IgnoredAny>(&b).is_ok() } else { !b.is_empty() };
+        if std::fs::read(path).is_ok_and(good) {
+            let _ = std::fs::copy(path, beside(path, ".bak"));
+        }
+        // A virus scanner or the search index may have it open for a moment.
+        let mut tries = 0;
+        loop {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(_) if tries < 10 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    })();
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// What a settings file was good for.
+pub enum Loaded<T> {
+    /// Its content (or that of its ".bak", if it could not be read).
+    Good(T),
+    /// There is none.
+    Missing,
+    /// There is one, but neither it nor its ".bak" can be read. It is kept as "<name>.bad".
+    Broken,
+}
+
+/// Read a file written by `write_atomic`.
+pub fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Loaded<T> {
+    let read = |p: &Path| -> Result<T, Option<std::io::ErrorKind>> {
+        let mut tries = 0;
+        loop {
+            match std::fs::read_to_string(p) {
+                Ok(s) => return serde_json::from_str(&s).map_err(|_| None),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Some(e.kind())),
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err(None),
+                // Open elsewhere for a moment.
+                Err(_) if tries < 10 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => return Err(Some(e.kind())),
+            }
+        }
+    };
+    match read(path) {
+        Ok(v) => Loaded::Good(v),
+        Err(Some(std::io::ErrorKind::NotFound)) => Loaded::Missing,
+        Err(_) => {
+            log::error!("{} cannot be read", path.display());
+            match read(&beside(path, ".bak")) {
+                Ok(v) => {
+                    log::warn!("{}: taken from the copy", path.display());
+                    Loaded::Good(v)
+                }
+                Err(_) => {
+                    let bad = beside(path, ".bad");
+                    let _ = std::fs::copy(path, &bad);
+                    // (The copy has the date of the file: it says when it was found broken.)
+                    let _ = std::fs::OpenOptions::new().write(true).open(&bad).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+                    Loaded::Broken
+                }
+            }
+        }
+    }
+}
+
+/// Give back what is in memory but not in use, in a few seconds (after the window is gone).
+pub fn trim_memory_soon() {
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    });
+}
+
+/// The browser processes of this program (they draw its window) give back what they do not need right
+/// now; the window is minimized.
+pub fn trim_browser() {
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+    use windows::Win32::System::Threading::PROCESS_QUERY_INFORMATION;
+    let mut all: Vec<(u32, u32, bool)> = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut e).is_ok();
+        while more {
+            let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            let browser = String::from_utf16_lossy(&e.szExeFile[..len]).eq_ignore_ascii_case("msedgewebview2.exe");
+            all.push((e.th32ProcessID, e.th32ParentProcessID, browser));
+            more = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    let mut ours = vec![std::process::id()];
+    let mut i = 0;
+    while i < ours.len() {
+        let parent = ours[i];
+        for (pid, _, _) in all.iter().filter(|(pid, p, browser)| *browser && *p == parent && *pid != parent) {
+            if !ours.contains(pid) {
+                ours.push(*pid);
+            }
+        }
+        i += 1;
+    }
+    for pid in &ours[1..] {
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, false, *pid) {
+                let _ = EmptyWorkingSet(h);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+/// True if no other process holds this name. (Held until this one ends.)
+pub fn only_one(name: &str) -> bool {
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    let n = wide(format!("Local\\{name}-{:x}", md5::compute(crate::config::app_dir().to_string_lossy().as_bytes())));
+    unsafe {
+        match CreateMutexW(None, false, PCWSTR(n.as_ptr())) {
+            Ok(_) => GetLastError() != ERROR_ALREADY_EXISTS,
+            Err(_) => false,
+        }
+    }
 }
 
 /// Switches for tests (other servers, DevTools, ...): only in debug builds, tests and builds with
@@ -259,6 +492,46 @@ pub fn on_fixed_drive(path: &Path) -> bool {
     unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
 }
 
+/// The largest file the recycle bin of this drive takes, in bytes; None if it takes none (turned off, or no
+/// drive of this PC). What does not fit, Windows deletes for good.
+pub fn recycle_bin_limit(path: &Path) -> Option<u64> {
+    use std::path::{Component, Prefix};
+    use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetVolumeNameForVolumeMountPointW};
+    if !on_fixed_drive(path) {
+        return None;
+    }
+    let real = path.canonicalize().or_else(|_| std::path::absolute(path)).ok()?;
+    let letter = match real.components().next()? {
+        Component::Prefix(p) => match p.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => d as char,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let root = wide(format!("{letter}:\\"));
+    let mut name = [0u16; 64];
+    let mut total = 0u64;
+    unsafe {
+        GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut name).ok()?;
+        let _ = GetDiskFreeSpaceExW(PCWSTR(root.as_ptr()), None, Some(&mut total), None);
+    }
+    // "\\?\Volume{...}\" -> "{...}"
+    let name = String::from_utf16_lossy(&name[..name.iter().position(|c| *c == 0).unwrap_or(name.len())]);
+    let guid = name.find('{').and_then(|i| name.get(i..i + 38))?;
+    let key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}"));
+    let (off, mb) = match &key {
+        Ok(k) => (k.get_value::<u32, _>("NukeOnDelete").unwrap_or(0) != 0, k.get_value::<u32, _>("MaxCapacity").ok()),
+        Err(_) => (false, None),
+    };
+    let policy = [winreg::enums::HKEY_CURRENT_USER, winreg::enums::HKEY_LOCAL_MACHINE].into_iter().any(|root| {
+        winreg::RegKey::predef(root).open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer")
+            .and_then(|k| k.get_value::<u32, _>("NoRecycleFiles")).is_ok_and(|v| v != 0)
+    });
+    // (Never set by hand: about a twentieth of the drive.)
+    (!off && !policy).then(|| mb.map_or(total / 20, |m| m as u64 * 1_000_000))
+}
+
 /// Put a file on the clipboard like Explorer does (paste into Discord, Explorer, ...).
 pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
     set_clipboard(path, false)
@@ -282,17 +555,38 @@ unsafe fn global_block(bytes: usize, write: impl FnOnce(*mut u8)) -> Result<HAND
     Ok(HANDLE(mem.0))
 }
 
+/// Open the clipboard; another program may have it open for a moment.
+unsafe fn open_clipboard() -> Result<(), String> {
+    let mut last = String::new();
+    for _ in 0..10 {
+        match OpenClipboard(HWND::default()) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = e.to_string(),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    Err(last)
+}
+
+/// Hand `block` to the clipboard, which owns it then; if it does not take it, it is freed.
+unsafe fn give(format: u32, block: HANDLE) -> Result<(), String> {
+    SetClipboardData(format, block).map(|_| ()).map_err(|e| {
+        let _ = windows::Win32::Foundation::GlobalFree(windows::Win32::Foundation::HGLOBAL(block.0));
+        e.to_string()
+    })
+}
+
 /// Text on the clipboard (a share link).
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     const CF_UNICODETEXT: u32 = 13;
     let w = wide(text);
     unsafe {
-        let block = global_block(w.len() * 2, |ptr| std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, ptr, w.len() * 2))?;
-        OpenClipboard(HWND::default()).map_err(|e| e.to_string())?;
+        open_clipboard()?;
         let _ = EmptyClipboard();
-        let res = SetClipboardData(CF_UNICODETEXT, block);
+        let res = global_block(w.len() * 2, |ptr| std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, ptr, w.len() * 2))
+            .and_then(|block| give(CF_UNICODETEXT, block));
         let _ = CloseClipboard();
-        res.map(|_| ()).map_err(|e| e.to_string())
+        res
     }
 }
 
@@ -303,25 +597,22 @@ fn set_clipboard(path: &Path, with_text: bool) -> Result<(), String> {
     list.push(0);
     let header = std::mem::size_of::<DROPFILES>();
     unsafe {
-        let drop = global_block(header + list.len() * 2, |ptr| {
+        open_clipboard()?;
+        let _ = EmptyClipboard();
+        let res = global_block(header + list.len() * 2, |ptr| {
             let df = ptr as *mut DROPFILES;
             (*df) = DROPFILES { pFiles: header as u32, fWide: true.into(), ..Default::default() };
             std::ptr::copy_nonoverlapping(list.as_ptr() as *const u8, ptr.add(header), list.len() * 2);
-        })?;
-        let text = if with_text {
+        })
+        .and_then(|block| give(CF_HDROP, block));
+        if res.is_ok() && with_text {
             let w = wide(path.as_os_str());
-            Some(global_block(w.len() * 2, |ptr| std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, ptr, w.len() * 2))?)
-        } else {
-            None
-        };
-        OpenClipboard(HWND::default()).map_err(|e| e.to_string())?;
-        let _ = EmptyClipboard();
-        let res = SetClipboardData(CF_HDROP, drop);
-        if let (Ok(_), Some(text)) = (&res, text) {
-            let _ = SetClipboardData(CF_UNICODETEXT, text);
+            if let Ok(block) = global_block(w.len() * 2, |ptr| std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, ptr, w.len() * 2)) {
+                let _ = give(CF_UNICODETEXT, block);
+            }
         }
         let _ = CloseClipboard();
-        res.map(|_| ()).map_err(|e| e.to_string())
+        res
     }
 }
 
@@ -349,7 +640,8 @@ pub fn shell_open(path: &Path) {
 }
 
 pub fn show_in_explorer(path: &Path) {
-    let _ = Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
+    // (Quoted by hand: a comma in the name would end it.)
+    let _ = Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
 }
 
 /// True when ClipTool runs from its MSIX package (Microsoft Store): updates and autostart are then
@@ -408,6 +700,93 @@ pub fn real_path(p: &Path) -> PathBuf {
 pub fn audio_test_turn() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("cliptool-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_broken_settings_file_is_not_the_end() {
+        let d = dir("atomic");
+        let p = d.join("x.json");
+        assert!(matches!(load_json::<Vec<u32>>(&p), Loaded::Missing));
+        write_atomic(&p, b"[1]").unwrap();
+        assert!(matches!(load_json::<Vec<u32>>(&p), Loaded::Good(v) if v == [1]));
+        assert!(!d.join("x.json.bak").exists(), "nothing was there before");
+        write_atomic(&p, b"[1,2]").unwrap();
+        // Half written, full of zeros, empty: the copy from before counts.
+        for bad in [&b"[1,"[..], &[0u8; 64][..], b"", b"\xff\xfe"] {
+            std::fs::write(&p, bad).unwrap();
+            assert!(matches!(load_json::<Vec<u32>>(&p), Loaded::Good(v) if v == [1]), "{bad:?}");
+        }
+        // What is broken does not push out the good copy.
+        write_atomic(&p, b"[9]").unwrap();
+        assert!(matches!(load_json::<Vec<u32>>(&p), Loaded::Good(v) if v == [9]));
+        assert!(!d.join("x.json.bad").exists(), "nothing was lost");
+        assert_eq!(std::fs::read(d.join("x.json.bak")).unwrap(), b"[1]");
+        std::fs::write(d.join("x.json.bak"), "no").unwrap();
+        std::fs::write(&p, "no").unwrap();
+        assert!(matches!(load_json::<Vec<u32>>(&p), Loaded::Broken));
+        assert_eq!(std::fs::read(d.join("x.json.bad")).unwrap(), b"no");
+        // It says when, not how old the file was.
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+        std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(long_ago).unwrap();
+        assert!(matches!(load_json::<Vec<u32>>(&p), Loaded::Broken));
+        let age = d.join("x.json.bad").metadata().unwrap().modified().unwrap().elapsed().unwrap_or_default();
+        assert!(age < std::time::Duration::from_secs(3600), "{age:?}");
+        // Open in another program (which allows reading only): written as soon as it is free.
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&p).unwrap();
+        let t = std::thread::spawn({ let p = p.clone(); move || write_atomic(&p, b"[3]") });
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        drop(held);
+        t.join().unwrap().unwrap();
+        assert!(matches!(load_json::<Vec<u32>>(&p), Loaded::Good(v) if v == [3]));
+        // Nothing else lies around.
+        let mut names: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["x.json", "x.json.bad", "x.json.bak"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn what_the_recycle_bin_takes() {
+        let limit = recycle_bin_limit(&std::env::temp_dir());
+        assert!(limit.is_none_or(|l| l > 0), "{limit:?}");
+        // A folder in the network has none.
+        assert_eq!(recycle_bin_limit(Path::new(r"\\localhost\no-such-share\x")), None);
+    }
+
+    #[test]
+    fn work_stops_when_told() {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let ping = || { let mut c = background_command("ping"); c.args(["-n", "30", "127.0.0.1"]); c };
+        let t = std::time::Instant::now();
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            STOP.store(true, Ordering::SeqCst);
+        });
+        let r = stoppable(&STOP, || run(&mut ping()));
+        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+        // Told before: it does not even start.
+        assert!(!stopped() && stoppable(&STOP, stopped));
+        let t = std::time::Instant::now();
+        assert!(stoppable(&STOP, || run(&mut ping())).is_err() && t.elapsed() < std::time::Duration::from_millis(40));
+        // Without it (and with one that stays false) everything arrives.
+        let mut c = background_command("cmd");
+        c.args(["/c", "echo out& echo err 1>&2"]);
+        for r in [run(&mut c).unwrap(), { STOP.store(false, Ordering::SeqCst); stoppable(&STOP, || run(&mut c)).unwrap() }] {
+            assert!(r.status.success() && r.stdout.starts_with(b"out") && r.stderr.starts_with(b"err"), "{r:?}");
+        }
+    }
 }
 
 #[cfg(test)]

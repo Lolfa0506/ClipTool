@@ -64,17 +64,18 @@ pub fn choose(mut all: Vec<(Candidate, f64, f64)>, max_len: f64, overlap: f64) -
 /// watermark from `opts`; its size is set to 1080 x 1920 here).
 pub fn render(ffmpeg: &Path, video_args: &[String], pieces: &[Piece], dst: &Path, opts: MontageOpts, work: &Path) -> Result<(), String> {
     std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
-    let mut parts = Vec::new();
-    for (i, p) in pieces.iter().enumerate() {
-        let out = work.join(format!("part{i}.mp4"));
-        exports::vertical(ffmpeg, video_args, &p.path, &out, p.start, p.end, 0.5, None)?;
-        parts.push(out);
-    }
-    let opts = MontageOpts { size: (1080, 1920), ..opts };
-    let r = exports::montage(ffmpeg, video_args, &parts, dst, &opts);
-    for p in parts {
-        let _ = std::fs::remove_file(p);
-    }
+    let parts: Vec<PathBuf> = (0..pieces.len()).map(|i| work.join(format!("part{i}.mp4"))).collect();
+    // (Also before: the folder is ours, but one of a ClipTool that was killed may have had the same name.)
+    let clean = || parts.iter().for_each(|p| { let _ = std::fs::remove_file(p); });
+    clean();
+    let r = (|| {
+        for (p, out) in pieces.iter().zip(&parts) {
+            exports::vertical_part(ffmpeg, video_args, &p.path, out, p.start, p.end, 0.5)?;
+        }
+        let opts = MontageOpts { size: (1080, 1920), ..opts };
+        exports::montage(ffmpeg, video_args, &parts, dst, &opts)
+    })();
+    clean();
     r
 }
 

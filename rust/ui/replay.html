@@ -32,14 +32,18 @@
     const bar = document.getElementById("bar");
     const time = document.getElementById("time");
     const fmt = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
-    event.listen("replay", (e) => {
-      document.getElementById("title").textContent = e.payload.title;
+    function play(p) {
+      document.getElementById("title").textContent = p.title;
       progress();
-      video.src = core.convertFileSrc(e.payload.path);
+      video.src = core.convertFileSrc(p.path);
       video.currentTime = 0;
       video.play().catch(() => {});
       box.classList.add("show");
-    });
+    }
+    event.listen("replay", (e) => play(e.payload))
+      // The window was made for this replay: the event came before the page was there.
+      .then(() => core.invoke("replay_playing"))
+      .then((p) => { if (p && !video.hasAttribute("src")) play(p); });
     event.listen("replay-stop", () => {
       box.classList.remove("show");
       video.pause();

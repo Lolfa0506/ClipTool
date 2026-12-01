@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -20,7 +21,8 @@ use crate::config::{self, Config, MAX_MBPS};
 use crate::display;
 use crate::games;
 use crate::i18n::{t, tf};
-use crate::util::{find_ffmpeg, foreground_app_name, hidden_command, kill_with_app};
+use crate::perf::{FrameFeed, PerfSampler};
+use crate::util::{background_command, find_ffmpeg, foreground_app_name, hidden_command, kill_with_app};
 
 pub const SEGMENT_S: u32 = 2; // keyframe interval = segment length
 
@@ -31,6 +33,8 @@ pub enum RecEvent {
     SessionSaved(PathBuf),
     SessionFailed(String),
     StreamFailed(String),
+    /// The clip folder cannot be used: the clip is in this one.
+    OtherFolder(PathBuf),
 }
 pub type EventFn = Arc<dyn Fn(RecEvent) + Send + Sync>;
 
@@ -54,19 +58,70 @@ fn stream_reason(line: &str) -> String {
     text.chars().take(200).collect()
 }
 
-/// Copy ffmpeg's messages to its log with the stream address (and the key alone) replaced.
-fn mask_log(err: impl Read, mut logf: std::fs::File, url: &str) {
+/// A line of the "metadata" filter (see `frame_filter`): the time of a frame in µs.
+fn frame_time(line: &[u8]) -> Option<i64> {
+    let rest = line.strip_prefix(b"frame:")?;
+    let at = rest.windows(4).position(|w| w == b"pts:")? + 4;
+    let digits = std::str::from_utf8(&rest[at..]).ok()?.split_whitespace().next()?;
+    digits.parse().ok()
+}
+
+/// Makes ffmpeg tell the time of every new picture of the game (for the frame rate, see perf.rs).
+fn frame_filter() -> &'static str {
+    "settb=1/1000000,metadata=mode=add:key=f:value=1,metadata=mode=print:file='pipe\\:2':direct=1"
+}
+
+/// How many pictures per second are taken from a window at most: more than any monitor shows, so none is
+/// left out, and the most ffmpeg takes. Asked for no more than are recorded, Windows leaves out every one
+/// that comes a moment too early: at 240 FPS a third of all pictures was missing and another one there
+/// twice, a recording of 60 FPS of a game with 90 had every tenth twice. (Which of them are recorded,
+/// ffmpeg decides by the clock.)
+const CAPTURE_RATE: u32 = 1000;
+
+/// One picture for each place in the recording, the others go: before they are copied into memory, which
+/// takes the processor a while. The places are counted (variable 1: the next one) like ffmpeg does that for
+/// a constant frame rate: a picture may be nearly a place early. (Pictures come now a moment before, now
+/// after the border of two places: with a rule for the distance, some were missing and others there twice.)
+fn thin_out(fps: u32) -> String {
+    format!("select='if(gte(t*{fps},ld(1)-1),st(1,max(ld(1)+1,floor(t*{fps})))+1,0)'")
+}
+
+/// Read what ffmpeg says: its messages go into its log, with the stream address (`url`) and the key
+/// alone replaced; the times of the frames to the performance data.
+fn read_messages(err: impl Read, mut logf: std::fs::File, url: Option<&str>, frames: &Mutex<Option<FrameFeed>>) {
     use std::io::BufRead;
-    let key = url.rsplit('/').next().unwrap_or("").to_string();
-    for line in std::io::BufReader::new(err).split(b'\n') {
-        let Ok(line) = line else { break };
-        let mut text = String::from_utf8_lossy(&line).replace(url, "[stream]");
-        if key.len() >= 8 {
-            text = text.replace(&key, "[key]");
+    let key = url.map(|u| u.rsplit('/').next().unwrap_or("").to_string()).unwrap_or_default();
+    let mut written = 0usize;
+    let mut reader = std::io::BufReader::new(err);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
         }
-        if logf.write_all(text.as_bytes()).and_then(|_| logf.write_all(b"\n")).is_err() {
-            break;
+        if let Some(t) = frame_time(&line) {
+            if let Some(f) = frames.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                f.frame(t);
+            }
+            continue;
         }
+        if line.starts_with(b"f=1") {
+            continue;
+        }
+        // (Read on in any case: ffmpeg must not wait for this. A message repeated for ever must not fill the disk.)
+        if written > 4_000_000 {
+            continue;
+        }
+        let mut text = String::from_utf8_lossy(&line).into_owned();
+        if let Some(u) = url {
+            text = text.replace(u, "[stream]");
+            if key.len() >= 8 {
+                text = text.replace(&key, "[key]");
+            }
+        }
+        written += text.len();
+        let _ = logf.write_all(text.as_bytes());
     }
 }
 
@@ -158,6 +213,121 @@ impl Pace {
     }
 }
 
+/// Notices that a capture no longer brings anything although nothing ends: ffmpeg goes on with the
+/// sound alone.
+struct CaptureWatch {
+    window: Option<isize>,
+    size: Option<(u32, u32)>,
+    newest: Option<(u64, Instant)>,
+    /// The last look (a long gap: the PC was asleep).
+    last: Option<(Instant, SystemTime)>,
+    /// Since when the window is gone, and since when it has another size: (size, since).
+    gone: Option<Instant>,
+    other: Option<((u32, u32), Instant)>,
+    /// Since when there should be a first picture.
+    blind: Option<Instant>,
+}
+
+impl CaptureWatch {
+    /// A monitor is recorded without a break: so long without a new chunk, and it is broken.
+    const STALL: f64 = 12.0;
+    /// So long a window is gone (its game may just be closing, which ends the recording).
+    const GONE: f64 = 8.0;
+    /// So long the first picture of a window takes at most.
+    const BLIND: f64 = 20.0;
+    /// So long a window has its new size.
+    const SIZE: f64 = 1.5;
+    /// The PC was asleep.
+    const SLEPT: f64 = 15.0;
+
+    fn new(window: Option<isize>, size: Option<(u32, u32)>) -> Self {
+        CaptureWatch { window, size, newest: None, last: None, gone: None, other: None, blind: None }
+    }
+
+    /// Why the recording has to start again, if it has to.
+    fn look(&mut self, newest: Option<u64>, now: Instant, clock: SystemTime) -> Option<&'static str> {
+        let unseen = |h| display::minimized(h) || !display::visible(h) || display::capture_blocked(h);
+        let state = self.window.map(|h| (display::window_alive(h), unseen(h), display::window_size(h)));
+        self.judge(newest, now, clock, state)
+    }
+
+    /// `window`: (is there, cannot be seen, size).
+    fn judge(&mut self, newest: Option<u64>, now: Instant, clock: SystemTime, window: Option<(bool, bool, Option<(u32, u32)>)>) -> Option<&'static str> {
+        let secs = |t: Instant| now.duration_since(t).as_secs_f64();
+        if let Some((t, c)) = self.last.replace((now, clock)) {
+            let gap = secs(t).max(clock.duration_since(c).map_or(0.0, |d| d.as_secs_f64()));
+            if gap > Self::SLEPT {
+                return Some("the PC was asleep");
+            }
+        }
+        match window {
+            None => {
+                match (self.newest, newest) {
+                    (Some((n, _)), Some(m)) if n == m => {}
+                    (_, Some(m)) => self.newest = Some((m, now)),
+                    (None, None) => self.newest = Some((u64::MAX, now)),
+                    _ => {}
+                }
+                self.newest.is_some_and(|(_, t)| secs(t) > Self::STALL).then_some("the screen brings no pictures")
+            }
+            Some((false, _, _)) => (secs(*self.gone.get_or_insert(now)) > Self::GONE).then_some(GONE_WINDOW),
+            Some((true, hidden, size)) => {
+                self.gone = None;
+                // It can be seen, but not one picture came.
+                if newest.is_some() || hidden {
+                    self.blind = None;
+                } else if secs(*self.blind.get_or_insert(now)) > Self::BLIND {
+                    return Some("the window brings no pictures");
+                }
+                let changed = size.filter(|s| !hidden && self.size.is_some_and(|o| o != *s));
+                match (changed, self.other) {
+                    (Some(s), Some((o, t))) if s == o => (secs(t) > Self::SIZE).then_some("the window has another size"),
+                    (Some(s), _) => {
+                        self.other = Some((s, now));
+                        None
+                    }
+                    (None, _) => {
+                        self.other = None;
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// So many more segments stay while a clip is being saved.
+const SPARE: usize = 15;
+
+const GONE_WINDOW: &str = "the window is gone";
+
+/// Part of the name of a session's raw file, with the number of the part behind it.
+const SESSION: &str = "_session";
+
+/// The name of a new file that nobody else takes until this goes: the file itself is there only later.
+struct Reserved<'a>(PathBuf, &'a Mutex<HashSet<PathBuf>>);
+
+impl<'a> Reserved<'a> {
+    fn new(taken: &'a Mutex<HashSet<PathBuf>>, dir: &Path, base: &str, ext: &str) -> Self {
+        let mut t = taken.lock().unwrap();
+        let mut out = dir.join(format!("{base}.{ext}"));
+        let mut i = 2;
+        while out.exists() || t.contains(&out) {
+            out = dir.join(format!("{base}_{i}.{ext}"));
+            i += 1;
+        }
+        t.insert(out.clone());
+        drop(t);
+        Reserved(out, taken)
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        self.1.lock().unwrap().remove(&self.0);
+    }
+}
+
 /// Counts something that is going on (clips being saved: their chunks are still needed).
 struct Busy<'a>(&'a AtomicU32);
 
@@ -218,12 +388,62 @@ struct MemState {
     current: Option<(u64, SystemTime)>,
 }
 
-/// One file of a session recording (a new part starts when the recording restarts).
+/// One file of a session recording (a new part starts when the recording restarts). A thread of its
+/// own writes it: a slow drive must not hold up the recording.
 struct Part {
     ts: PathBuf,
-    file: std::fs::File,
+    tx: SyncSender<Arc<Vec<u8>>>,
+    writer: JoinHandle<std::io::Result<()>>,
     first: Option<u64>,
     markers: Vec<f64>,
+}
+
+impl Part {
+    /// How many chunks may wait to be written, and how long one waits for its place.
+    const WAITING: usize = 8;
+    const PATIENCE: Duration = Duration::from_millis(1500);
+
+    fn create(ts: PathBuf, header: &[u8], first: u64, markers: Vec<f64>) -> std::io::Result<Part> {
+        let mut file = std::fs::File::create(&ts)?;
+        file.write_all(header)?;
+        let (tx, rx) = sync_channel::<Arc<Vec<u8>>>(Self::WAITING);
+        let writer = std::thread::Builder::new().name("session-write".into()).spawn(move || {
+            while let Ok(data) = rx.recv() {
+                file.write_all(&data)?;
+            }
+            file.flush()
+        })?;
+        Ok(Part { ts, tx, writer, first: Some(first), markers })
+    }
+
+    /// False: the drive is full, gone or far too slow.
+    fn write(&self, data: Arc<Vec<u8>>) -> bool {
+        let until = Instant::now() + Self::PATIENCE;
+        let mut data = data;
+        loop {
+            match self.tx.try_send(data) {
+                Ok(()) => return true,
+                Err(TrySendError::Disconnected(_)) => return false,
+                Err(TrySendError::Full(d)) => {
+                    if Instant::now() > until {
+                        return false;
+                    }
+                    data = d;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    /// Everything is in the file. (file, markers, an error while writing)
+    fn close(self) -> (PathBuf, Vec<f64>, Option<std::io::Error>) {
+        drop(self.tx);
+        let err = match self.writer.join() {
+            Ok(r) => r.err(),
+            Err(_) => Some(std::io::ErrorKind::Other.into()),
+        };
+        (self.ts, self.markers, err)
+    }
 }
 
 struct Session {
@@ -242,6 +462,8 @@ struct Inner {
     child: Option<Child>,
     mixer: Option<AudioMixer>,
     reader: Option<JoinHandle<()>>,
+    /// Reads ffmpeg's messages.
+    messages: Option<JoinHandle<()>>,
 }
 
 pub struct Recorder {
@@ -261,8 +483,17 @@ pub struct Recorder {
     pub current_monitor: Mutex<Option<u32>>,
     /// Name of the detected game, used for clip file names.
     pub game_name: Mutex<Option<String>>,
-    /// Process of the detected game (its sound only, see audio.rs).
+    /// Process of the detected game (its sound only, see audio.rs), and that of the running recording.
     pub game_pid: Mutex<Option<u32>>,
+    pub current_pid: Mutex<Option<u32>>,
+    /// Size of the recorded window when the recording started.
+    started_size: Mutex<Option<(u32, u32)>>,
+    /// Clips being written: their names are taken, although the files are not there yet.
+    reserved: Mutex<HashSet<PathBuf>>,
+    /// Upper limit of the bitrate (Mbit/s) of the running recording.
+    bitrate: AtomicU32,
+    /// Where the frames of the recorded window are counted.
+    frames: Arc<Mutex<Option<FrameFeed>>>,
     /// Window of the detected game (recorded alone when capture_window is on).
     pub window_override: Mutex<Option<isize>>,
     /// Upper limit of the bitrate for this recording (see start).
@@ -276,7 +507,7 @@ pub struct Recorder {
     /// Restarts going on.
     restarting: AtomicU32,
     /// When the recording restarted itself.
-    restarts: Mutex<Vec<Instant>>,
+    restarts: Mutex<Vec<(Instant, bool)>>,
     /// Window of the running recording (None = whole monitor).
     pub current_window: Mutex<Option<isize>>,
     /// Window whose capture failed (recorded as monitor instead; not retried).
@@ -293,12 +524,13 @@ pub struct Recorder {
     session: Mutex<Option<Session>>,
     /// Disk buffer: last segment handed to the session.
     last_emitted: Mutex<Option<u64>>,
+    handing: Mutex<()>,
     stream: Mutex<Option<StreamTarget>>,
     stream_since: Mutex<Option<Instant>>,
     pub stream_error: Mutex<Option<String>>,
     events: Mutex<Option<EventFn>>,
-    /// FPS, CPU and GPU while recording: (monitor, game, sampler). Goes on through restarts.
-    perf: Mutex<Option<(u32, Option<u32>, crate::perf::PerfSampler)>>,
+    /// FPS, CPU and GPU while recording: (monitor if that is recorded, game, sampler). Goes on through restarts.
+    perf: Mutex<Option<(Option<u32>, Option<u32>, PerfSampler)>>,
 }
 
 impl Recorder {
@@ -318,6 +550,11 @@ impl Recorder {
             current_monitor: Mutex::new(None),
             game_name: Mutex::new(None),
             game_pid: Mutex::new(None),
+            current_pid: Mutex::new(None),
+            started_size: Mutex::new(None),
+            reserved: Mutex::new(HashSet::new()),
+            bitrate: AtomicU32::new(0),
+            frames: Arc::new(Mutex::new(None)),
             window_override: Mutex::new(None),
             rate_limit: AtomicU32::new(MAX_MBPS),
             started_minimized: AtomicBool::new(false),
@@ -334,6 +571,7 @@ impl Recorder {
             hdr_active: AtomicBool::new(false),
             session: Mutex::new(None),
             last_emitted: Mutex::new(None),
+            handing: Mutex::new(()),
             stream: Mutex::new(None),
             stream_since: Mutex::new(None),
             stream_error: Mutex::new(None),
@@ -404,7 +642,8 @@ impl Recorder {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        if let Some(fam) = saved.get(&disk_key) {
+        // (What was only a way out counts until ClipTool ends: the graphics card may just have been busy.)
+        if let Some(fam) = saved.get(&disk_key).filter(|f| cfg.encoder != "auto" || !Self::way_out(f)) {
             self.encoder_cache.lock().unwrap().insert(key, fam.clone());
             return Ok((fam.clone(), encoder_for(fam, &cfg.codec).into()));
         }
@@ -414,9 +653,11 @@ impl Recorder {
             let enc = encoder_for(fam, &cfg.codec);
             if Self::encoder_works(&ffmpeg, enc) {
                 self.encoder_cache.lock().unwrap().insert(key, fam.to_string());
-                saved.insert(disk_key, fam.to_string());
-                let _ = std::fs::create_dir_all(config::local_dir());
-                let _ = std::fs::write(Self::cache_file(), serde_json::to_string(&saved).unwrap_or_default());
+                if !Self::way_out(fam) {
+                    saved.insert(disk_key, fam.to_string());
+                    let _ = std::fs::create_dir_all(config::local_dir());
+                    let _ = crate::util::write_atomic(&Self::cache_file(), serde_json::to_string(&saved).unwrap_or_default().as_bytes());
+                }
                 return Ok((fam.to_string(), enc.to_string()));
             }
         }
@@ -427,21 +668,32 @@ impl Recorder {
         })
     }
 
-    /// Store `family` as the choice for the current encoder/codec settings.
-    fn remember_family(&self, family: &str) {
-        let Ok(ffmpeg) = self.ensure_ffmpeg() else { return };
-        let cfg = self.cfg();
-        self.encoder_cache.lock().unwrap().insert((cfg.encoder.clone(), cfg.codec.clone()), family.into());
-        let mut saved: HashMap<String, String> = std::fs::read_to_string(Self::cache_file())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        saved.insert(format!("{}|{}|{}", ffmpeg.display(), cfg.encoder, cfg.codec), family.into());
-        let _ = std::fs::write(Self::cache_file(), serde_json::to_string(&saved).unwrap_or_default());
+    /// Not what the graphics card can do at its best: the processor, or frames copied through memory.
+    fn way_out(family: &str) -> bool {
+        family == "cpu" || family.ends_with("-dl")
     }
 
-    /// Drop cached encoder choices (e.g. after the graphics card changed).
+    /// Take `family` for the current encoder/codec settings, until ClipTool ends.
+    fn remember_family(&self, family: &str) {
+        let cfg = self.cfg();
+        self.encoder_cache.lock().unwrap().insert((cfg.encoder.clone(), cfg.codec.clone()), family.into());
+    }
+
+    /// A new game: what did not work for the one before may work now.
+    pub fn forget_failures(&self) {
+        self.hdr_failed.store(false, Ordering::SeqCst);
+        *self.window_failed.lock().unwrap() = None;
+    }
+
+    /// Drop cached encoder choices (e.g. after the graphics card changed). The test of all encoders takes
+    /// seconds: at most every ten minutes.
     pub fn forget_encoder(&self) {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap();
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
+            return;
+        }
+        *last = Some(Instant::now());
         self.encoder_cache.lock().unwrap().clear();
         let _ = std::fs::remove_file(Self::cache_file());
     }
@@ -458,7 +710,8 @@ impl Recorder {
     }
 
     /// Encoder settings of the recording. `profile`: "performance", "balanced" or "quality".
-    pub fn video_args(cfg: &Config, fam: &str, enc: &str, bitrate: u32, frames: Frames) -> Vec<String> {
+    /// `first`: filters for the pictures as they come from the capture.
+    pub fn video_args(cfg: &Config, fam: &str, enc: &str, bitrate: u32, frames: Frames, first: &[String]) -> Vec<String> {
         let q = cfg.quality.to_string();
         let bitrate = if enc == "libsvtav1" { bitrate.min(100) } else { bitrate }; // it takes no more
         let maxrate = format!("{bitrate}M");
@@ -466,8 +719,9 @@ impl Recorder {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let profile = cfg.perf_profile.as_str();
         let mut a: Vec<String> = Vec::new();
-        if let Some(f) = Self::video_filter(fam, frames) {
-            a.extend(s(&["-vf", &f]));
+        let chain: Vec<String> = first.iter().cloned().chain(Self::video_filter(fam, frames)).collect();
+        if !chain.is_empty() {
+            a.extend(s(&["-vf", &chain.join(",")]));
         }
         a.extend(s(&["-c:v", enc]));
         match fam.trim_end_matches("-dl") {
@@ -512,22 +766,26 @@ impl Recorder {
     /// scaled to the stream height. `w`/`h`: size of the captured picture.
     /// Encoder settings of the stream. `overlay`: drawtext filters (chat, alerts, own text) on
     /// the stream picture; they need the frames in memory.
-    pub fn stream_args(fam: &str, frames: Frames, w: u32, h: u32, fps: u32, st: &StreamTarget, overlay: Option<&str>) -> Vec<String> {
+    /// `rate`: pictures per second that come from the capture (at most).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_args(fam: &str, frames: Frames, w: u32, h: u32, fps: u32, rate: u32, st: &StreamTarget, overlay: Option<&str>) -> Vec<String> {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let height = st.height.min(h).max(240) / 2 * 2;
         let width = ((w as f64 * height as f64 / h.max(1) as f64).round() as u32 / 2 * 2).max(2);
         let sfps = st.fps.clamp(10, 240).min(fps);
         let mut chain: Vec<String> = Vec::new();
-        if sfps < fps {
-            chain.push(format!("fps={sfps}"));
+        // (Not the filter "fps": with it and sound from a pipe, ffmpeg sometimes never begins.)
+        if sfps < rate {
+            chain.push(thin_out(sfps));
         }
         let gpu_frames = matches!(frames, Frames::D3d11) && fam == "nvenc";
         if gpu_frames {
-            if height != h {
-                chain.push(format!("scale_d3d11=width={width}:height={height}"));
-            }
-            if overlay.is_some() {
+            // (scale_d3d11 does not take these frames since ffmpeg 9.)
+            if overlay.is_some() || height != h {
                 chain.push("hwdownload,format=bgra".into());
+            }
+            if height != h {
+                chain.push(format!("scale={width}:{height}:flags=bicubic"));
             }
         } else {
             if let Some(f) = Self::video_filter(fam, frames) {
@@ -578,15 +836,19 @@ impl Recorder {
         }
         let mut inner = self.inner.lock().unwrap();
         if self.running() {
+            drop(inner);
+            self.report_running(); // (somebody else was quicker; the status says "starting")
             return;
         }
         if self.stops.load(Ordering::SeqCst) != stops {
             drop(inner);
+            self.give_up(None);
             (self.on_status)("stopped", t("status_off"));
             return;
         }
         self.stopping.store(false, Ordering::SeqCst);
         self.rate_limit.store(MAX_MBPS, Ordering::SeqCst);
+        let (hdr_failed, window_failed) = (self.hdr_failed.load(Ordering::SeqCst), *self.window_failed.lock().unwrap());
         let mut result = self.start_locked(&mut inner, true);
         let cfg = self.cfg();
         let much = !cfg.bitrate_auto && cfg.max_bitrate_mbps > SAFE_MBPS;
@@ -630,8 +892,12 @@ impl Recorder {
         if let Err(e) = result {
             log::error!("start failed: {e}");
             Self::cleanup(&mut inner);
+            // None of the ways out helped: none of them counts.
+            self.encoder_cache.lock().unwrap().retain(|(encoder, _), f| !f.ends_with("-dl") && (encoder != "auto" || !Self::way_out(f)));
+            (self.hdr_failed.store(hdr_failed, Ordering::SeqCst), *self.window_failed.lock().unwrap() = window_failed);
             self.forget_encoder(); // next start tests the encoders again
             drop(inner);
+            self.give_up(Some(&e));
             (self.on_status)("error", &e);
             return;
         }
@@ -642,6 +908,12 @@ impl Recorder {
         self.report_running();
 
         self.start_perf(&cfg);
+        if self.stops.load(Ordering::SeqCst) != stops && !self.running() {
+            // Stopped in the meantime.
+            self.stop_perf();
+            (self.on_status)("stopped", t("status_off"));
+            return;
+        }
         let me = self.clone();
         std::thread::spawn(move || me.watch(gen));
         let me = self.clone();
@@ -651,6 +923,52 @@ impl Recorder {
             *self.stream_error.lock().unwrap() = None;
             let me = self.clone();
             std::thread::spawn(move || me.stream_watch(gen));
+        }
+    }
+
+    /// The recording is over and does not go on: nothing may go on as if it did. (`error`: why; the
+    /// next game must not go live unasked.)
+    fn give_up(self: &Arc<Self>, error: Option<&str>) {
+        self.stop_perf();
+        let streamed = self.stream.lock().unwrap().take().is_some();
+        *self.stream_since.lock().unwrap() = None;
+        self.end_session_part(false);
+        if let (true, Some(e)) = (streamed, error) {
+            *self.stream_error.lock().unwrap() = Some(e.to_string());
+            self.event(RecEvent::StreamFailed(e.to_string()));
+        }
+        self.free_buffer();
+    }
+
+    /// The buffer of a recording that ended takes no memory and no space on the disk. (A clip that is
+    /// being saved still needs it.)
+    fn free_buffer(self: &Arc<Self>) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500)); // a hotkey pressed right before
+            me.wait_saved(Duration::from_secs(120));
+            let inner = me.inner.lock().unwrap();
+            if me.running() || inner.child.is_some() || me.saving.load(Ordering::SeqCst) > 0 {
+                return;
+            }
+            *me.mem.lock().unwrap() = None;
+            Self::clean_buffer();
+        });
+    }
+
+    /// Remove the files of the disk buffer.
+    pub fn clean_buffer() {
+        let dir = config::buffer_dir();
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Wait until no clip is being saved, at most `max`.
+    pub fn wait_saved(&self, max: Duration) {
+        let until = Instant::now() + max;
+        while self.saving.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -725,12 +1043,20 @@ impl Recorder {
             None
         };
         self.started_minimized.store(window.is_some_and(display::minimized), Ordering::SeqCst);
+        *self.started_size.lock().unwrap() = window.and_then(display::window_size);
         *self.current_window.lock().unwrap() = window;
+        *self.current_pid.lock().unwrap() = *self.game_pid.lock().unwrap();
         let cursor = if cfg.draw_mouse { 1 } else { 0 };
+        let source = Self::test_source(cfg.fps).is_some();
+        let rate = match window {
+            Some(_) if !source => CAPTURE_RATE,
+            _ => cfg.fps,
+        };
         let (grab, (w, h), frames) = match (Self::test_source(cfg.fps), window) {
             (Some((src, frames)), _) => (src, (1280, 720), frames),
             (None, Some(hwnd)) => (
-                format!("gfxcapture=hwnd={hwnd}:max_framerate={}:capture_cursor={cursor}:width=-2:height=-2", cfg.fps),
+                // (scale_aspect: a window that changes its size is seen as a whole until the recording starts again.)
+                format!("gfxcapture=hwnd={hwnd}:max_framerate={rate}:capture_cursor={cursor}:width=-2:height=-2:resize_mode=scale_aspect"),
                 display::window_size(hwnd).unwrap_or_else(|| display::size_of(monitor)),
                 Frames::D3d11,
             ),
@@ -745,6 +1071,7 @@ impl Recorder {
         let (w, h) = (w - w % 2, h - h % 2);
         let bitrate = if cfg.bitrate_auto { display::auto_bitrate(cfg.fps, w, h) } else { cfg.max_bitrate_mbps.min(MAX_MBPS) };
         let bitrate = bitrate.min(self.rate_limit.load(Ordering::SeqCst));
+        self.bitrate.store(bitrate, Ordering::SeqCst);
         let ram = buffer::use_ram(&cfg.buffer_mode, cfg.buffer_seconds, bitrate, buffer::total_ram());
         self.ram_mode.store(ram, Ordering::SeqCst);
         let stream = self.stream.lock().unwrap().clone();
@@ -759,8 +1086,21 @@ impl Recorder {
 
         let use_audio = audio::enabled(&cfg);
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
-        let mut args = s(&["-hide_banner", "-loglevel", "warning", "-nostats", "-y", "-f", "lavfi", "-i"]);
+        let mut args = s(&["-hide_banner", "-loglevel", "warning", "-nostats", "-y"]);
+        // Nothing to calculate on the processor: one thread instead of one per core, each with its own memory.
+        if frames == Frames::D3d11 && fam == "nvenc" && stream.is_none() {
+            args.extend(s(&["-filter_threads", "1"]));
+        }
+        args.extend(s(&["-filter_complex_threads", "1", "-f", "lavfi", "-i"]));
         args.push(grab);
+        // The times of all pictures of the game, not only of those that are recorded.
+        let mut first = Vec::new();
+        if window.is_some() && !source && cfg.perf_data {
+            first.push(frame_filter().to_string());
+        }
+        if rate > cfg.fps && fam != "nvenc" {
+            first.push(thin_out(cfg.fps));
+        }
         let channels = audio::channels(&cfg);
         if use_audio {
             let layout = match channels { 8 => "octagonal", 6 => "6.0", _ => "stereo" };
@@ -805,7 +1145,7 @@ impl Recorder {
             }
             args.extend(s(&["-c:a", "aac", "-b:a", &format!("{}k", cfg.audio_bitrate_kbps)]));
         }
-        args.extend(Self::video_args(&cfg, &fam, &enc, bitrate, frames));
+        args.extend(Self::video_args(&cfg, &fam, &enc, bitrate, frames, &first));
         args.extend(s(&["-fps_mode", "cfr", "-r", &cfg.fps.to_string()]));
         if ram {
             args.extend(s(&["-f", "mpegts", "-mpegts_start_pid", "256", "pipe:1"]));
@@ -836,7 +1176,7 @@ impl Recorder {
             if overlay.is_some() {
                 overlay_dir = Some(crate::chat::dir());
             }
-            args.extend(Self::stream_args(&fam, frames, w, h, cfg.fps, st, overlay.as_deref()));
+            args.extend(Self::stream_args(&fam, frames, w, h, cfg.fps, rate, st, overlay.as_deref()));
             args.extend(s(&["-f", "tee", "-flags", "+global_header"]));
             args.push(format!("[f=flv:onfail=ignore:flvflags=no_duration_filesize]{}|[f=null]-", st.url.replace('|', "%7C")));
         }
@@ -849,13 +1189,6 @@ impl Recorder {
         }).collect();
         let _ = writeln!(logf, "{} {}\n", ffmpeg.display(), shown.join(" "));
         log::info!("starting ffmpeg: {} {}", ffmpeg.display(), shown.join(" "));
-        // While streaming, ffmpeg's messages go through a filter: its errors name the stream
-        // address, and with it the key.
-        let (err_out, mask) = match &stream {
-            Some(st) => (Stdio::piped(), Some((logf, st.url.clone()))),
-            None => (Stdio::from(logf), None),
-        };
-
         let mut cmd = hidden_command(&ffmpeg);
         if let Some(d) = &overlay_dir {
             cmd.current_dir(d);
@@ -864,16 +1197,21 @@ impl Recorder {
             .args(&args)
             .stdin(if use_audio { Stdio::piped() } else { Stdio::null() })
             .stdout(if ram { Stdio::piped() } else { Stdio::null() })
-            .stderr(err_out)
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| tf("ffmpeg_start", &[("e", &e.to_string())]))?;
         kill_with_app(&child);
-        if let (Some((logf, url)), Some(err)) = (mask, child.stderr.take()) {
-            std::thread::spawn(move || mask_log(err, logf, &url));
+        // (While streaming, its errors name the stream address, and with it the key.)
+        if let Some(err) = child.stderr.take() {
+            let (url, frames) = (stream.as_ref().map(|st| st.url.clone()), self.frames.clone());
+            inner.messages = std::thread::Builder::new().name("ffmpeg-log".into())
+                .spawn(move || read_messages(err, logf, url.as_deref(), &frames)).ok();
+            if inner.messages.is_none() {
+                let _ = child.kill(); // nobody would read them, and ffmpeg would wait for that
+            }
         }
         if ram {
-            let keep = (cfg.buffer_seconds as f64 / SEGMENT_S as f64).ceil() as usize + 2;
-            let max = (buffer::estimate_bytes(cfg.buffer_seconds, bitrate) as usize).max(64 << 20) * 2;
+            let (keep, max) = Self::ring_size(&cfg, bitrate);
             *self.mem.lock().unwrap() = Some(MemState { ring: Ring::new(keep, max), header: Vec::new(), current: None });
             if let Some(out) = child.stdout.take() {
                 let mem = self.mem.clone();
@@ -902,13 +1240,38 @@ impl Recorder {
         // Fail fast if ffmpeg dies right away (wrong monitor, encoder error, ...).
         std::thread::sleep(Duration::from_millis(1500));
         if let Some(Ok(Some(_))) = inner.child.as_mut().map(|c| c.try_wait()) {
+            inner.messages.take().map(|m| m.join()); // all it said is in the log
             return Err(tf("ffmpeg_died", &[("e", &Self::last_ffmpeg_error())]));
         }
         Ok(())
     }
 
+    /// How many chunks and bytes the buffer in memory holds.
+    fn ring_size(cfg: &Config, bitrate: u32) -> (usize, usize) {
+        let keep = (cfg.buffer_seconds as f64 / SEGMENT_S as f64).ceil() as usize + 2;
+        let bytes = buffer::estimate_bytes(cfg.buffer_seconds, bitrate).max(64 << 20) * 2;
+        let half = match buffer::total_ram() { 0 => u64::MAX, n => n / 2 };
+        (keep, bytes.min(half) as usize)
+    }
+
+    /// Another buffer length: at once, with what is in it. (The disk buffer looks at the settings.)
+    /// False: that is too much for the memory, the recording has to start again with files.
+    pub fn resize_buffer(&self, cfg: &Config) -> bool {
+        if let Some((_, _, p)) = self.perf.lock().unwrap().as_ref() {
+            p.keep_seconds(cfg.buffer_seconds);
+        }
+        if self.in_ram() && self.running()
+            && !buffer::use_ram(&cfg.buffer_mode, cfg.buffer_seconds, self.bitrate.load(Ordering::SeqCst), buffer::total_ram()) {
+            return false;
+        }
+        if let Some(st) = self.mem.lock().unwrap().as_mut() {
+            (st.ring.keep, st.ring.max_bytes) = Self::ring_size(cfg, self.bitrate.load(Ordering::SeqCst));
+        }
+        true
+    }
+
     /// RAM buffer: read ffmpeg's stream, cut it into chunks, keep the newest.
-    fn read_stream(rec: &Recorder, mut out: impl Read, mem: Arc<Mutex<Option<MemState>>>) {
+    fn read_stream(rec: &Arc<Recorder>, mut out: impl Read, mem: Arc<Mutex<Option<MemState>>>) {
         let mut splitter = Splitter::new();
         let mut buf = vec![0u8; 256 * 1024];
         loop {
@@ -924,13 +1287,14 @@ impl Recorder {
                 if st.header.is_empty() && !header.is_empty() {
                     st.header = header.clone();
                 }
+                st.ring.spare = if rec.saving.load(Ordering::SeqCst) > 0 { SPARE } else { 0 };
                 for c in &done {
                     st.ring.push(c.clone());
                 }
                 st.current = splitter.current();
             }
             for c in done {
-                rec.chunk_done(c.num, &c.data, &header);
+                rec.chunk_done(c.num, c.data, &header);
             }
         }
         // ffmpeg ended: the last chunk is complete as far as it goes.
@@ -940,7 +1304,7 @@ impl Recorder {
                 st.ring.push(c.clone());
                 st.current = None;
             }
-            rec.chunk_done(c.num, &c.data, &header);
+            rec.chunk_done(c.num, c.data, &header);
         }
     }
 
@@ -955,26 +1319,41 @@ impl Recorder {
     }
 
     fn watch(self: Arc<Self>, gen: u64) {
-        let mut pace = Some(Pace::new(Instant::now()));
+        let mut pace = Pace::new(Instant::now());
+        let mut rest = None::<Instant>;
         // Minimized when the recording started: ffmpeg took the size of the minimized window.
         let shrunk = if self.started_minimized.load(Ordering::SeqCst) { *self.current_window.lock().unwrap() } else { None };
         let restored = || shrunk.is_some_and(|h| display::window_alive(h) && !display::minimized(h));
+        let mut capture = CaptureWatch::new(*self.current_window.lock().unwrap(), *self.started_size.lock().unwrap());
+        // (The test picture may pause as it likes.)
+        let screen = Self::test_source(30).is_none();
         loop {
             std::thread::sleep(Duration::from_millis(500));
             let back = restored();
             let newest = self.newest_chunk();
-            let lost = pace.as_mut().is_some_and(|p| p.lost(newest, Instant::now()));
+            let lost = pace.lost(newest, Instant::now());
+            let broken = if screen { capture.look(newest, Instant::now(), SystemTime::now()) } else { None };
+            // Too many restarts: it is asked again later.
+            let (back, lost, broken) = if rest.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) { (false, false, None) } else { (back, lost, broken) };
             // A clip that is being saved keeps its chunks.
-            if (back || lost) && self.saving.load(Ordering::SeqCst) == 0 {
-                if back || self.may_restart() {
-                    log::info!("{}, restarting recording", if back { "the window is there again" } else { "nothing to record for a while" });
-                    self.restart_if(Some(gen));
+            if (back || lost || broken.is_some()) && self.saving.load(Ordering::SeqCst) == 0 {
+                if back || self.may_restart(broken.is_some() || pace.late) {
+                    // The game is ending: what was about to become a clip needs this buffer.
+                    if broken == Some(GONE_WINDOW) && crate::events::flush() {
+                        std::thread::sleep(Duration::from_millis(300));
+                        self.wait_saved(Duration::from_secs(20));
+                    }
+                    log::info!("{}, restarting recording", if back { "the window is there again" } else { broken.unwrap_or("nothing to record for a while") });
+                    self.heal(gen);
                     return;
                 }
-                log::warn!("too many restarts, the recording goes on as it is");
-                pace = None;
+                if rest.is_none() {
+                    log::warn!("too many restarts, the recording goes on as it is for a while");
+                }
+                rest = Some(Instant::now());
             }
             let mut inner = self.inner.lock().unwrap();
+            let stops = self.stops.load(Ordering::SeqCst); // (before `stopping`: `stop` sets that one first)
             // Stopped on purpose, or replaced by a restart: nothing to report.
             if self.stopping.load(Ordering::SeqCst) || gen != self.gen.load(Ordering::SeqCst) {
                 return;
@@ -986,31 +1365,67 @@ impl Recorder {
             if exited && restored() {
                 drop(inner); // it did not survive the window's change of size
                 log::info!("the window is there again, restarting recording");
-                self.restart_if(Some(gen));
+                self.heal(gen);
                 return;
             }
             if exited {
+                Self::cleanup(&mut inner); // (and with it, all that ffmpeg said is in its log)
                 let err = Self::last_ffmpeg_error();
                 log::error!("ffmpeg exited: {err}");
-                Self::cleanup(&mut inner);
                 self.running.store(false, Ordering::SeqCst);
+                self.hand_over(true);
                 drop(inner);
-                self.end_session_part(false);
-                (self.on_status)("error", &tf("rec_aborted", &[("e", &err)]));
+                let err = tf("rec_aborted", &[("e", &err)]);
+                self.give_up(Some(&err));
+                (self.on_status)("error", &err);
+                // (The graphics driver started again, the screen was gone.)
+                if screen && self.may_restart(true) {
+                    self.revive(stops);
+                }
                 return;
             }
         }
     }
 
-    pub fn stop(&self) {
-        self.stops.fetch_add(1, Ordering::SeqCst);
+    /// Restart a recording that no longer works. If that fails (the screen is locked, the graphics driver
+    /// starts again), it is tried again for a while.
+    fn heal(self: &Arc<Self>, gen: u64) {
+        let stops = self.stops.load(Ordering::SeqCst);
+        if self.restart_if(Some(gen)) {
+            self.revive(stops);
+        }
+    }
+
+    /// As long as nothing is recorded and nobody stops it: start it again, now and then, for an hour.
+    fn revive(self: &Arc<Self>, stops: u64) {
+        for wait in [10, 20, 30].into_iter().chain(std::iter::repeat(60)).take(60) {
+            for _ in 0..wait * 2 {
+                if self.running() || self.stops.load(Ordering::SeqCst) != stops {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            if self.running() || self.stops.load(Ordering::SeqCst) != stops {
+                return;
+            }
+            // (Then the game detection does that.)
+            if self.cfg().auto_game && crate::util::GAME_RUNS.load(Ordering::SeqCst) {
+                continue;
+            }
+            (self.on_status)("starting", t("status_restarting"));
+            self.begin(stops);
+        }
+    }
+
+    pub fn stop(self: &Arc<Self>) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.stops.fetch_add(1, Ordering::SeqCst);
         self.halt(false, None);
     }
 
     /// `goes_on`: for a restart. `gen`: only that recording (None if it is no longer there).
     /// Returns whether it was running.
-    fn halt(&self, goes_on: bool, gen: Option<u64>) -> Option<bool> {
+    fn halt(self: &Arc<Self>, goes_on: bool, gen: Option<u64>) -> Option<bool> {
         let mut inner = self.inner.lock().unwrap();
         if gen.is_some_and(|g| g != self.gen.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst)) {
             return None;
@@ -1018,12 +1433,12 @@ impl Recorder {
         self.stopping.store(true, Ordering::SeqCst);
         let was = self.running.swap(false, Ordering::SeqCst);
         Self::cleanup(&mut inner);
+        self.hand_over(true); // the last seconds of the disk buffer belong to the session, too
         drop(inner);
+        *self.frames.lock().unwrap() = None;
         // Session: the current part is done; it goes on after a restart, ends otherwise.
         if !goes_on {
-            if let Some((_, _, p)) = self.perf.lock().unwrap().take() {
-                p.stop();
-            }
+            self.stop_perf();
         }
         self.end_session_part(goes_on);
         *self.stream_since.lock().unwrap() = None;
@@ -1035,16 +1450,22 @@ impl Recorder {
         }
         if !goes_on {
             (self.on_status)("stopped", t("status_off"));
+            self.free_buffer();
         }
         Some(was)
     }
 
-    /// The recording restarts itself at most three times in five minutes.
-    fn may_restart(&self) -> bool {
+    /// The recording restarts itself, but not all the time: a capture that does not work at most three times
+    /// in five minutes; after pauses of the window (it is behind then, every clip would show the wrong
+    /// moment) as often as they come, with some time in between.
+    fn may_restart(&self, broken: bool) -> bool {
         let mut r = self.restarts.lock().unwrap();
-        r.retain(|t| t.elapsed() < Duration::from_secs(300));
-        r.push(Instant::now());
-        r.len() <= 3
+        r.retain(|(t, _)| t.elapsed() < Duration::from_secs(300));
+        let ok = if broken { r.iter().filter(|(_, b)| *b).count() < 3 } else { r.last().is_none_or(|(t, _)| t.elapsed() >= Duration::from_secs(15)) };
+        if ok {
+            r.push((Instant::now(), broken));
+        }
+        ok
     }
 
     fn cleanup(inner: &mut Inner) {
@@ -1059,28 +1480,41 @@ impl Recorder {
         if let Some(r) = inner.reader.take() {
             let _ = r.join();
         }
+        if let Some(m) = inner.messages.take() {
+            let _ = m.join();
+        }
     }
 
-    /// Measure FPS, CPU and GPU of the recorded monitor and game (setting "perf_data").
+    fn stop_perf(&self) {
+        *self.frames.lock().unwrap() = None;
+        let old = self.perf.lock().unwrap().take();
+        if let Some((_, _, p)) = old {
+            p.stop();
+        }
+    }
+
+    /// Measure FPS, CPU and GPU of the recorded game (setting "perf_data").
     fn start_perf(&self, cfg: &Config) {
-        let mut p = self.perf.lock().unwrap();
         // Not with the test picture, unless a test wants it (CLIPTOOL_TEST_PERF; counts screen updates only).
         let test = Self::test_source(cfg.fps).is_some() && crate::util::test_env("CLIPTOOL_TEST_PERF").is_none();
         if !cfg.perf_data || test {
-            if let Some((_, _, old)) = p.take() {
-                old.stop();
-            }
-            return;
+            return self.stop_perf();
         }
-        let monitor = self.current_monitor.lock().unwrap().or_else(crate::display::primary_output).unwrap_or(0);
+        // The frames of a window come from the recording, those of a monitor have to be counted.
+        let monitor = match *self.current_window.lock().unwrap() {
+            Some(_) => None,
+            None => Some(self.current_monitor.lock().unwrap().or_else(display::primary_output).unwrap_or(0)),
+        };
         let pid = *self.game_pid.lock().unwrap();
-        if p.as_ref().map(|(m, g, _)| *m == monitor && *g == pid).unwrap_or(false) {
-            return;
+        let same = self.perf.lock().unwrap().as_ref().is_some_and(|(m, g, _)| *m == monitor && *g == pid);
+        if !same {
+            self.stop_perf();
+            *self.perf.lock().unwrap() = Some((monitor, pid, PerfSampler::start(monitor, pid, cfg.buffer_seconds)));
         }
-        if let Some((_, _, old)) = p.take() {
-            old.stop();
+        if monitor.is_none() {
+            let feed = self.perf.lock().unwrap().as_ref().map(|(_, _, p)| p.feed());
+            *self.frames.lock().unwrap() = feed;
         }
-        *p = Some((monitor, pid, crate::perf::PerfSampler::start(monitor, pid)));
     }
 
     /// Keep the performance data of the chunks `nums` for the clip `key`.
@@ -1151,22 +1585,11 @@ impl Recorder {
                 return;
             }
             if self.in_ram() {
-                continue; // the ring drops old chunks itself
+                return; // the ring drops old chunks itself
             }
-            let segs = Self::segments();
-            // Hand finished segments to a running session.
-            if let Some((last, _)) = segs.last() {
-                let from = *self.last_emitted.lock().unwrap();
-                for (num, path) in segs.iter().filter(|(n, _)| n < last && from.map_or(true, |f| *n > f)) {
-                    if self.session.lock().unwrap().is_some() {
-                        if let Ok(data) = std::fs::read(path) {
-                            self.chunk_done(*num, &data, &[]);
-                        }
-                    }
-                    *self.last_emitted.lock().unwrap() = Some(*num);
-                }
-            }
-            let keep = (self.cfg().buffer_seconds as f64 / SEGMENT_S as f64).ceil() as usize + 2;
+            let segs = self.hand_over(false);
+            let spare = if self.saving.load(Ordering::SeqCst) > 0 { SPARE } else { 0 };
+            let keep = (self.cfg().buffer_seconds as f64 / SEGMENT_S as f64).ceil() as usize + 2 + spare;
             if segs.len() > keep {
                 let protected = self.protected.lock().unwrap().clone();
                 let emitted = self.last_emitted.lock().unwrap().unwrap_or(0);
@@ -1179,8 +1602,32 @@ impl Recorder {
         }
     }
 
+    /// Disk buffer: finished segments go to a running session (`all`: the one being written as well,
+    /// ffmpeg has ended). Returns the segments there are.
+    fn hand_over(self: &Arc<Self>, all: bool) -> Vec<(u64, PathBuf)> {
+        if self.in_ram() {
+            return Vec::new();
+        }
+        let _one = self.handing.lock().unwrap(); // (the loop and the end of a recording: no segment twice)
+        let segs = Self::segments();
+        if let Some((last, _)) = segs.last() {
+            let from = *self.last_emitted.lock().unwrap();
+            for (num, path) in segs.iter().filter(|(n, _)| (all || n < last) && from.map_or(true, |f| *n > f)) {
+                if self.session.lock().unwrap().is_some() {
+                    if let Ok(data) = std::fs::read(path) {
+                        self.chunk_done(*num, Arc::new(data), &[]);
+                    }
+                }
+                *self.last_emitted.lock().unwrap() = Some(*num);
+            }
+        }
+        segs
+    }
+
     pub fn buffered_seconds(&self) -> u32 {
-        (self.chunk_index().len().saturating_sub(1) as u32) * SEGMENT_S
+        // (Asked every second by the page: without looking at every file.)
+        let chunks = if self.in_ram() { self.chunk_index().len() } else { Self::segments().len() };
+        (chunks.saturating_sub(1) as u32) * SEGMENT_S
     }
 
     /// Memory the buffer uses right now (0 for the disk buffer).
@@ -1231,62 +1678,43 @@ impl Recorder {
             let segs = Self::segments();
             Src::Files(segs.into_iter().filter(|(n, _)| nums.contains(n)).map(|(_, p)| p).collect())
         };
-        if av1::is_av1(&src) {
-            return av1::save(ffmpeg, &src, None, out).map_err(|e| tf("save_failed", &[("e", &e)]));
-        }
+        let cfg = self.cfg();
+        let index = av1::index_size(nums.len() as f64 * SEGMENT_S as f64, cfg.fps);
+        av1::finish(out, |tmp| {
+            if av1::is_av1(&src) {
+                return av1::write(ffmpeg, &src, None, tmp, index);
+            }
+            Self::join(ffmpeg, &src, tmp, index)
+        })
+        .map_err(|e| tf("save_failed", &[("e", &e)]))
+    }
+
+    /// The stream as MP4. `index`: space to keep free for the index of the file at its front.
+    fn join(ffmpeg: &Path, src: &Src, out: &Path, index: u64) -> Result<(), String> {
         let mut last_err = String::new();
         // Second try without audio: if the audio feed died, the audio track has no packets and
-        // the MP4 muxer refuses it.
-        for maps in [&["-map", "0:v", "-map", "0:a?"][..], &["-map", "0:v"][..]] {
-            let mut child = hidden_command(ffmpeg)
-                .args(["-hide_banner", "-loglevel", "error", "-y"])
-                .args(buffer::TS_INPUT)
-                .args(["-i", "pipe:0"])
-                .args(maps)
-                .args(["-c", "copy", "-movflags", "+faststart"])
-                .arg(out)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            let mut stdin = child.stdin.take().ok_or("no stdin")?;
-            let feed: Result<(), std::io::Error> = (|| {
-                match &src {
-                    Src::Mem(header, data) => {
-                        stdin.write_all(header)?;
-                        for d in data {
-                            stdin.write_all(d)?;
-                        }
-                    }
-                    Src::Files(paths) => {
-                        for p in paths {
-                            stdin.write_all(&std::fs::read(p)?)?;
-                        }
-                    }
-                }
-                Ok(())
-            })();
-            drop(stdin);
-            let r = child.wait_with_output().map_err(|e| e.to_string())?;
-            if feed.is_ok() && r.status.success() && out.exists() {
+        // the MP4 muxer refuses it. And the index may need more space than thought.
+        for (maps, index) in [(&["-map", "0:v", "-map", "0:a?"][..], Some(index)), (&["-map", "0:v", "-map", "0:a?"], None), (&["-map", "0:v"], None)] {
+            let mut cmd = hidden_command(ffmpeg);
+            cmd.args(["-hide_banner", "-loglevel", "error", "-y"]).args(buffer::TS_INPUT).args(["-i", "pipe:0"]).args(maps)
+                .args(["-c", "copy"]).args(av1::index_args(index)).arg(out);
+            let (ok, said) = av1::run_with(&mut cmd, |mut stdin| src.copy_to(&mut stdin))?;
+            if ok && out.exists() {
                 return Ok(());
             }
-            last_err = String::from_utf8_lossy(&r.stderr).chars().rev().take(300).collect::<String>().chars().rev().collect();
-            if let Err(e) = feed {
-                last_err = format!("{e} {last_err}");
-            }
-            log::warn!("joining chunks failed ({maps:?}): {last_err}");
+            log::warn!("joining chunks failed ({maps:?}, index {index:?}): {said}");
+            last_err = said;
             let _ = std::fs::remove_file(out);
         }
-        Err(tf("save_failed", &[("e", &last_err)]))
+        Err(last_err)
     }
 
     /// The last `seconds` before this call into `out`. Returns the chunk numbers used.
-    fn save_range(&self, seconds: u32, out: &Path) -> Result<Vec<u64>, String> {
+    /// `current`: the chunk that was being written then (if it took a moment to get here).
+    fn save_range(&self, seconds: u32, out: &Path, current: Option<u64>) -> Result<Vec<u64>, String> {
         let _saving = Busy::new(&self.saving);
         let ffmpeg = self.ensure_ffmpeg()?;
-        let current = self.newest_chunk().ok_or_else(|| t("buffer_empty").to_string())?;
+        let current = current.or_else(|| self.newest_chunk()).ok_or_else(|| t("buffer_empty").to_string())?;
         // Wait until the chunk that contains "now" is closed, so the moment the hotkey was
         // pressed is in the clip.
         let deadline = Instant::now() + Duration::from_millis(SEGMENT_S as u64 * 1000 + 2500);
@@ -1295,6 +1723,9 @@ impl Recorder {
             && self.newest_chunk().unwrap_or(0) <= current
         {
             std::thread::sleep(Duration::from_millis(50));
+        }
+        if !self.running() {
+            drop(self.inner.lock().unwrap()); // stopped meanwhile: its last chunk is there as soon as that is done
         }
         let count = (seconds as f64 / SEGMENT_S as f64).ceil() as usize;
         // If ffmpeg stopped meanwhile, the last chunk may be cut short; still usable.
@@ -1319,16 +1750,13 @@ impl Recorder {
         let cfg = self.cfg();
         let name = self.clip_name();
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-        let out_dir = PathBuf::from(&cfg.output_dir);
-        std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+        // Before the folder is looked at: its drive may have to wake up first.
+        let current = self.newest_chunk();
+        let out_dir = self.clip_folder(&cfg)?;
         let base = match label { Some(l) => format!("{name}_{stamp}_{l}"), None => format!("{name}_{stamp}") };
-        let mut out = out_dir.join(format!("{base}.mp4"));
-        let mut i = 2;
-        while out.exists() {
-            out = out_dir.join(format!("{base}_{i}.mp4"));
-            i += 1;
-        }
-        let nums = self.save_range(seconds.unwrap_or(cfg.clip_seconds), &out)?;
+        let name = Reserved::new(&self.reserved, &out_dir, &base, "mp4");
+        let out = name.0.clone();
+        let nums = self.save_range(seconds.unwrap_or(cfg.clip_seconds), &out, current)?;
         log::info!("clip saved: {} ({} chunks)", out.display(), nums.len());
         self.save_perf(&crate::library::key(&out_dir, &out), &nums);
         if let (Some(first), Some(last)) = (nums.first(), nums.last()) {
@@ -1338,6 +1766,20 @@ impl Recorder {
             }
         }
         Ok(out)
+    }
+
+    /// The clip folder. If it cannot be used (its drive is gone, say), the usual one: a clip in another
+    /// folder is better than none.
+    fn clip_folder(&self, cfg: &Config) -> Result<PathBuf, String> {
+        let dir = PathBuf::from(&cfg.output_dir);
+        let Err(e) = std::fs::create_dir_all(&dir) else { return Ok(dir) };
+        let usual = PathBuf::from(Config::default().output_dir);
+        if usual == dir || std::fs::create_dir_all(&usual).is_err() {
+            return Err(e.to_string());
+        }
+        log::warn!("clip folder {}: {e}; saving to {}", dir.display(), usual.display());
+        self.event(RecEvent::OtherFolder(usual.clone()));
+        Ok(usual)
     }
 
     /// The last `seconds` into a temporary file (instant replay over the game).
@@ -1352,7 +1794,7 @@ impl Recorder {
             }
         }
         let out = dir.join(format!("replay-{stamp}.mp4"));
-        self.save_range(seconds, &out)?;
+        self.save_range(seconds, &out, None)?;
         Ok(out)
     }
 
@@ -1394,7 +1836,7 @@ impl Recorder {
     }
 
     /// Stop the session: its file is finished in the background (RecEvent::SessionSaved).
-    pub fn stop_session(&self) {
+    pub fn stop_session(self: &Arc<Self>) {
         self.end_session_part(false);
     }
 
@@ -1404,7 +1846,7 @@ impl Recorder {
     }
 
     /// A finished chunk: into the session file, if one runs.
-    fn chunk_done(&self, num: u64, data: &[u8], header: &[u8]) {
+    fn chunk_done(self: &Arc<Self>, num: u64, data: Arc<Vec<u8>>, header: &[u8]) {
         let mut s = self.session.lock().unwrap();
         let Some(sess) = s.as_mut() else { return };
         if num < sess.from {
@@ -1413,22 +1855,19 @@ impl Recorder {
         if sess.current.is_none() {
             let dir = PathBuf::from(&self.cfg().output_dir);
             let _ = std::fs::create_dir_all(&dir);
-            let ts = dir.join(format!(".{}_{}_session{}.ts", sess.name, sess.stamp, sess.part));
-            match std::fs::File::create(&ts) {
-                Ok(mut file) => {
-                    let _ = file.write_all(header);
-                    // Markers set before the first chunk arrived.
-                    let mut early = Vec::new();
-                    self.markers.lock().unwrap().retain(|(k, t)| {
-                        if *k > u64::MAX / 2 {
-                            early.push(*t);
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    sess.current = Some(Part { ts, file, first: Some(num), markers: early });
+            let ts = dir.join(format!(".{}_{}{SESSION}{}.ts", sess.name, sess.stamp, sess.part));
+            // Markers set before the first chunk arrived.
+            let mut early = Vec::new();
+            self.markers.lock().unwrap().retain(|(k, t)| {
+                if *k > u64::MAX / 2 {
+                    early.push(*t);
+                    false
+                } else {
+                    true
                 }
+            });
+            match Part::create(ts, header, num, early) {
+                Ok(p) => sess.current = Some(p),
                 Err(e) => {
                     log::error!("session file: {e}");
                     *s = None;
@@ -1442,21 +1881,26 @@ impl Recorder {
                 }
             }
         }
-        if let Some(p) = sess.current.as_mut() {
-            if let Err(e) = p.file.write_all(data) {
-                log::error!("session write: {e}");
+        if let Some(p) = sess.current.as_ref() {
+            let size = data.len() as u64;
+            if p.write(data) {
+                sess.bytes += size;
+            } else {
+                // The drive is full, gone or too slow: what there is becomes the file, and the user hears of it.
+                log::error!("the session cannot be written, it ends here");
+                let me = self.clone();
+                std::thread::spawn(move || me.end_session_part(false));
             }
-            sess.bytes += data.len() as u64;
         }
     }
 
     /// Close the current part (it becomes an MP4 in the background). `goes_on`: the recording
     /// restarts and the session continues in a new part.
-    fn end_session_part(&self, goes_on: bool) {
+    fn end_session_part(self: &Arc<Self>, goes_on: bool) {
         let mut s = self.session.lock().unwrap();
         let Some(sess) = s.as_mut() else { return };
         let part = sess.current.take();
-        let (name, stamp, no) = (sess.name.clone(), sess.stamp.clone(), sess.part);
+        let (name, stamp, no, secs) = (sess.name.clone(), sess.stamp.clone(), sess.part, sess.started.elapsed().as_secs_f64());
         if goes_on {
             sess.part += 1;
             sess.from = 0; // chunk numbers start again
@@ -1467,55 +1911,101 @@ impl Recorder {
         let Some(p) = part else { return };
         FINISHING.fetch_add(1, Ordering::SeqCst); // before anyone sees that the session is over: quitting waits for this
         drop(s);
-        let Ok(ffmpeg) = self.ensure_ffmpeg() else {
-            FINISHING.fetch_sub(1, Ordering::SeqCst);
-            return;
-        };
-        let dir = PathBuf::from(&self.cfg().output_dir);
-        let events = self.events.lock().unwrap().clone();
+        let me = self.clone();
         std::thread::spawn(move || {
-            drop(p.file);
-            let base = if no > 1 { format!("{name}_{stamp}_Session_{}{no}", t("part_suffix")) } else { format!("{name}_{stamp}_Session") };
-            let mut out = dir.join(format!("{base}.mp4"));
-            let mut i = 2;
-            while out.exists() {
-                out = dir.join(format!("{base}_{i}.mp4"));
-                i += 1;
+            let (ts, markers, err) = p.close();
+            let mut ev = me.finish_session(&ts, &format!("{name}_{stamp}"), no, secs, markers);
+            if let Some(e) = err {
+                log::error!("session write: {e}");
+                ev = RecEvent::SessionFailed(e.to_string());
             }
-            let src = Src::Files(vec![p.ts.clone()]);
-            let ok = if av1::is_av1(&src) {
-                av1::save(&ffmpeg, &src, Some(&dir), &out).is_ok()
-            } else {
-                hidden_command(&ffmpeg)
-                    .args(["-hide_banner", "-loglevel", "error", "-y"])
-                    .args(buffer::TS_INPUT)
-                    .arg("-i")
-                    .arg(&p.ts)
-                    .args(["-map", "0:v", "-map", "0:a?", "-c", "copy", "-movflags", "+faststart"])
-                    .arg(&out)
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false)
-            };
-            let ev = if ok && out.exists() {
-                let _ = std::fs::remove_file(&p.ts);
-                if !p.markers.is_empty() {
-                    let mut m = p.markers.clone();
-                    m.sort_by(|a, b| a.total_cmp(b));
-                    crate::library::set_markers(&crate::library::key(&dir, &out), m);
+            FINISHING.fetch_sub(1, Ordering::SeqCst);
+            me.event(ev);
+        });
+    }
+
+    /// The raw file `ts` of a session as MP4 next to it.
+    fn finish_session(&self, ts: &Path, base: &str, part: u32, secs: f64, mut markers: Vec<f64>) -> RecEvent {
+        let dir = ts.parent().map(Path::to_path_buf).unwrap_or_default();
+        let base = if part > 1 { format!("{base}_Session_{}{part}", t("part_suffix")) } else { format!("{base}_Session") };
+        let name = Reserved::new(&self.reserved, &dir, &base, "mp4");
+        let out = name.0.clone();
+        let done = self.ensure_ffmpeg().and_then(|ffmpeg| {
+            let src = Src::Files(vec![ts.to_path_buf()]);
+            let index = av1::index_size(secs + 10.0, self.cfg().fps);
+            av1::finish(&out, |tmp| {
+                if av1::is_av1(&src) {
+                    return av1::write(&ffmpeg, &src, Some(&dir), tmp, index);
+                }
+                let mut last_err = String::new();
+                for index in [Some(index), None] {
+                    let mut cmd = background_command(&ffmpeg);
+                    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]).args(buffer::TS_INPUT).arg("-i").arg(ts)
+                        .args(["-map", "0:v", "-map", "0:a?", "-c", "copy"]).args(av1::index_args(index)).arg(tmp);
+                    match crate::util::run(&mut cmd) {
+                        Ok(o) if o.status.success() && tmp.exists() => return Ok(()),
+                        Ok(o) => last_err = String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or_default().to_string(),
+                        Err(e) => last_err = e.to_string(),
+                    }
+                    let _ = std::fs::remove_file(tmp);
+                }
+                Err(last_err)
+            })
+        });
+        match done {
+            Ok(()) => {
+                let _ = std::fs::remove_file(ts);
+                if !markers.is_empty() {
+                    markers.sort_by(|a, b| a.total_cmp(b));
+                    crate::library::set_markers(&crate::library::key(&dir, &out), markers);
                 }
                 log::info!("session saved: {}", out.display());
                 RecEvent::SessionSaved(out)
-            } else {
-                // Keep the raw file: it plays in most players and nothing is lost.
-                log::error!("session remux failed, kept {}", p.ts.display());
-                RecEvent::SessionFailed(p.ts.display().to_string())
-            };
-            FINISHING.fetch_sub(1, Ordering::SeqCst);
-            if let Some(f) = events {
-                f(ev);
             }
-        });
+            Err(e) => {
+                // Keep the raw file: it plays in most players and nothing is lost.
+                log::error!("session remux failed ({e}), kept {}", ts.display());
+                RecEvent::SessionFailed(ts.display().to_string())
+            }
+        }
+    }
+
+    /// At start: sessions whose file was not finished (ClipTool or Windows ended in the middle of it).
+    /// Waits while a game runs.
+    /// `since`: when ClipTool started (what was made later is being recorded right now).
+    pub fn recover_sessions(self: &Arc<Self>, dir: &Path, since: SystemTime) {
+        let mut found: Vec<(PathBuf, String, u32)> = Vec::new();
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let file = e.file_name().to_string_lossy().into_owned();
+            let parts = file.strip_prefix('.').and_then(|f| f.strip_suffix(".ts")).and_then(|f| f.rsplit_once(SESSION));
+            let before = e.metadata().and_then(|m| m.created()).is_ok_and(|t| t < since);
+            if let (Some((base, Ok(no))), true) = (parts.map(|(b, n)| (b, n.parse::<u32>())), before) {
+                found.push((e.path(), base.to_string(), no));
+            }
+        }
+        for (ts, base, no) in found {
+            std::thread::sleep(Duration::from_secs(if cfg!(test) { 0 } else { 45 }));
+            while crate::util::GAME_RUNS.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_secs(10));
+            }
+            // Somebody else is recording it right now (the folder is shared by two PCs or two users).
+            use std::os::windows::fs::OpenOptionsExt;
+            if std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&ts).is_err() {
+                log::info!("session {} is in use", ts.display());
+                continue;
+            }
+            let size = ts.metadata().map(|m| m.len()).unwrap_or(0);
+            if size < 100_000 {
+                let _ = std::fs::remove_file(&ts); // nothing was recorded yet
+                continue;
+            }
+            log::info!("finishing the session {}", ts.display());
+            // (How long it is, is not known: enough space for the index of two hours.)
+            let ev = self.finish_session(&ts, &base, no, 7200.0, Vec::new());
+            if matches!(ev, RecEvent::SessionSaved(_)) {
+                self.event(ev);
+            }
+        }
     }
 
     // -------------------------------------------------------------- stream
@@ -1526,6 +2016,11 @@ impl Recorder {
         if self.running() {
             self.restart();
         }
+    }
+
+    /// The stream is about to start.
+    pub fn note_stream(&self, target: StreamTarget) {
+        *self.stream.lock().unwrap() = Some(target);
     }
 
     pub fn streaming(&self) -> bool {
@@ -1570,14 +2065,10 @@ impl Recorder {
         let cfg = self.cfg();
         let name = self.clip_name();
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-        let dir = PathBuf::from(&cfg.output_dir).join("Screenshots");
+        let dir = self.clip_folder(&cfg)?.join("Screenshots");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let mut out = dir.join(format!("{name}_{stamp}.png"));
-        let mut i = 2;
-        while out.exists() {
-            out = dir.join(format!("{name}_{stamp}_{i}.png"));
-            i += 1;
-        }
+        let taken = Reserved::new(&self.reserved, &dir, &format!("{name}_{stamp}"), "png");
+        let out = taken.0.clone();
         let window = if cfg.capture_window {
             self.window_override.lock().unwrap().filter(|h| display::window_alive(*h))
         } else {
@@ -1693,20 +2184,107 @@ mod marker_tests {
     #[test]
     fn restarts_itself_only_a_few_times() {
         let r = Recorder::new(Arc::new(Mutex::new(Config::default())), Arc::new(|_: &str, _: &str| {}));
-        assert_eq!((0..5).map(|_| r.may_restart()).collect::<Vec<_>>(), vec![true, true, true, false, false]);
-        *r.restarts.lock().unwrap() = vec![Instant::now() - Duration::from_secs(301); 9];
-        assert!(r.may_restart());
+        assert_eq!((0..5).map(|_| r.may_restart(true)).collect::<Vec<_>>(), vec![true, true, true, false, false]);
+        assert!(!r.may_restart(false), "not right after another one");
+        // (The clock of a PC that has just started does not go back that far.)
+        let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(301)) else { return };
+        *r.restarts.lock().unwrap() = vec![(long_ago, true); 9];
+        assert!(r.may_restart(true));
+        // After pauses: as often as they come.
+        for ago in [200, 150, 100, 60, 20] {
+            r.restarts.lock().unwrap().push((Instant::now() - Duration::from_secs(ago), false));
+        }
+        assert!(r.may_restart(false) && !r.may_restart(false) && r.may_restart(true));
+    }
+
+    #[test]
+    fn notices_a_capture_that_is_over() {
+        let (t0, c0) = (Instant::now(), SystemTime::now());
+        let at = |s: f64| (t0 + Duration::from_secs_f64(s), c0 + Duration::from_secs_f64(s));
+        // When does it say something? `f`: time -> (chunk, window).
+        type W = Option<(bool, bool, Option<(u32, u32)>)>;
+        let said = |window: Option<isize>, size, f: &dyn Fn(f64) -> (Option<u64>, W)| {
+            let mut w = CaptureWatch::new(window, size);
+            (1..1200).map(|i| i as f64 * 0.5).find_map(|s| {
+                let ((now, clock), (n, win)) = (at(s), f(s));
+                w.judge(n, now, clock, win).map(|why| (s, why))
+            })
+        };
+        let chunk = |s: f64| Some((s / 2.0) as u64);
+        let full = Some((1920, 1080));
+        // A monitor: fine, stalls from 30 s on, never begins.
+        assert_eq!(said(None, None, &|s| (chunk(s), None)), None);
+        assert_eq!(said(None, None, &|s| (chunk(s.min(30.0)), None)).map(|x| x.0), Some(42.5));
+        assert_eq!(said(None, None, &|_| (None, None)).map(|x| x.0), Some(13.0));
+        // A window that can be seen and never brings a picture (one that is hidden may).
+        assert_eq!(said(Some(1), full, &|_| (None, Some((true, false, full)))).map(|x| x.0), Some(21.0));
+        assert_eq!(said(Some(1), full, &|_| (None, Some((true, true, full)))), None);
+        // A window may pause as long as it likes, be minimized or hidden.
+        assert_eq!(said(Some(1), full, &|_| (Some(3), Some((true, false, full)))), None);
+        assert_eq!(said(Some(1), full, &|s| (chunk(s), Some((true, s > 20.0, if s > 20.0 { Some((160, 28)) } else { full })))), None);
+        // It is gone, or has another size for good.
+        assert_eq!(said(Some(1), full, &|s| (chunk(s), Some((s < 10.0, false, full)))).map(|x| x.0), Some(18.5));
+        assert_eq!(said(Some(1), full, &|s| (chunk(s), Some((true, false, if s < 10.0 { full } else { Some((1280, 720)) })))).map(|x| x.0), Some(12.0));
+        // Being dragged: not yet. (Every half second another size.)
+        assert_eq!(said(Some(1), full, &|s| (chunk(s), Some((true, false, Some((800 + (s * 2.0) as u32, 600)))))), None);
+        // For a moment only.
+        assert_eq!(said(Some(1), full, &|s| (chunk(s), Some((true, false, if (10.0..11.0).contains(&s) { None } else { full })))), None);
+        // Asleep: either of the clocks may show it.
+        let mut w = CaptureWatch::new(None, None);
+        let ((a, b), (c, d)) = (at(1.0), at(2.0));
+        assert_eq!(w.judge(Some(1), a, b, None), None);
+        assert_eq!(w.judge(Some(1), c, d + Duration::from_secs(3600), None), Some("the PC was asleep"));
+        let mut w = CaptureWatch::new(None, None);
+        assert_eq!((w.judge(Some(1), a, b, None), w.judge(Some(1), a + Duration::from_secs(20), b, None)), (None, Some("the PC was asleep")));
+    }
+
+    #[test]
+    fn names_are_taken_until_the_file_is_there() {
+        let dir = std::env::temp_dir().join(format!("cliptool-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let taken = Mutex::new(HashSet::new());
+        let a = Reserved::new(&taken, &dir, "Game_2026", "mp4");
+        let b = Reserved::new(&taken, &dir, "Game_2026", "mp4");
+        assert_eq!((a.0.file_name().unwrap(), b.0.file_name().unwrap()), ("Game_2026.mp4".as_ref(), "Game_2026_2.mp4".as_ref()));
+        std::fs::write(&a.0, b"x").unwrap();
+        drop(a);
+        let c = Reserved::new(&taken, &dir, "Game_2026", "mp4");
+        assert_eq!(c.0.file_name().unwrap(), "Game_2026_3.mp4");
+        drop(b);
+        assert_eq!(Reserved::new(&taken, &dir, "Game_2026", "mp4").0.file_name().unwrap(), "Game_2026_2.mp4");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pictures_of_the_capture() {
+        // ffmpeg takes it (beyond its limit, no window could be recorded at all).
+        if let Ok(ff) = find_ffmpeg("") {
+            let try_rate = |rate: u32| {
+                let source = format!("gfxcapture=hwnd=1:max_framerate={rate}");
+                let o = hidden_command(&ff).args(["-hide_banner", "-v", "error", "-f", "lavfi", "-i", &source, "-frames:v", "1", "-f", "null", "-"]).output().unwrap();
+                String::from_utf8_lossy(&o.stderr).into_owned()
+            };
+            let (good, bad) = (try_rate(CAPTURE_RATE), try_rate(1_000_000));
+            assert!(!good.contains("out of range"), "{good}");
+            assert!(bad.contains("out of range") || bad.contains("No such filter"), "{bad}");
+        }
+        let cfg = Config::default();
+        let first = [frame_filter().to_string(), thin_out(60)];
+        let a = Recorder::video_args(&cfg, "amf", "h264_amf", 50, Frames::D3d11, &first);
+        let vf = &a[a.iter().position(|x| x == "-vf").unwrap() + 1];
+        assert!(vf.starts_with("settb=") && vf.ends_with("floor(t*60)))+1,0)',hwdownload,format=bgra,format=nv12"), "{vf}");
+        assert!(!Recorder::video_args(&cfg, "nvenc", "h264_nvenc", 50, Frames::D3d11, &[]).contains(&"-vf".to_string()));
     }
 
     #[test]
     fn processor_encoders() {
         let cfg = Config::default();
-        let a = |enc: &str, rate: u32| Recorder::video_args(&cfg, "cpu", enc, rate, Frames::Soft).join(" ");
+        let a = |enc: &str, rate: u32| Recorder::video_args(&cfg, "cpu", enc, rate, Frames::Soft, &[]).join(" ");
         assert!(a("libsvtav1", 400).contains("-maxrate 100M -bufsize 200M") && a("libsvtav1", 60).contains("-maxrate 60M"), "SVT-AV1 takes no more than 100");
         assert!(a("libx264", 400).contains("-maxrate 400M -bufsize 800M") && a("libx264", 400).contains("-sc_threshold 0"));
         assert!(a("libx265", 400).contains("scenecut=0"));
-        assert!(Recorder::video_args(&cfg, "amf", "av1_amf", 50, Frames::D3d11).join(" ").contains("-header_insertion_mode gop"));
-        assert!(!Recorder::video_args(&cfg, "amf", "hevc_amf", 50, Frames::D3d11).join(" ").contains("header_insertion"));
+        assert!(Recorder::video_args(&cfg, "amf", "av1_amf", 50, Frames::D3d11, &[]).join(" ").contains("-header_insertion_mode gop"));
+        assert!(!Recorder::video_args(&cfg, "amf", "hevc_amf", 50, Frames::D3d11, &[]).join(" ").contains("header_insertion"));
     }
 
     #[test]
@@ -1721,25 +2299,28 @@ mod marker_tests {
     #[test]
     fn stream_output_args() {
         let st = StreamTarget { url: "rtmp://x/app/key".into(), bitrate_k: 6000, height: 1080, fps: 60 };
-        let a = Recorder::stream_args("nvenc", Frames::D3d11, 2560, 1440, 60, &st, None).join(" ");
-        assert!(a.contains("scale_d3d11=width=1920:height=1080") && a.contains("-b:v 6000k") && a.contains("-g 120"), "{a}");
-        let a = Recorder::stream_args("amf", Frames::D3d11, 1920, 1080, 144, &StreamTarget { fps: 60, ..st.clone() }, None).join(" ");
-        assert!(a.starts_with("-vf fps=60,hwdownload") && !a.contains("scale=") && a.contains("-r 60"), "{a}");
-        let a = Recorder::stream_args("nvenc", Frames::Hdr, 3840, 2160, 60, &st, None).join(" ");
+        let a = Recorder::stream_args("nvenc", Frames::D3d11, 2560, 1440, 60, 60, &st, None).join(" ");
+        assert!(a.contains("hwdownload,format=bgra,scale=1920:1080:flags=bicubic") && a.contains("-b:v 6000k") && a.contains("-g 120"), "{a}");
+        let a = Recorder::stream_args("amf", Frames::D3d11, 1920, 1080, 144, 144, &StreamTarget { fps: 60, ..st.clone() }, None).join(" ");
+        assert!(a.starts_with(&format!("-vf {},hwdownload", thin_out(60))) && !a.contains("scale=") && a.contains("-r 60"), "{a}");
+        let a = Recorder::stream_args("nvenc", Frames::Hdr, 3840, 2160, 60, 60, &st, None).join(" ");
         assert!(a.contains("libplacebo") && a.contains("scale=1920:1080"), "{a}");
         // A server of one's own: as much as the recording has, never more.
         let own = StreamTarget { fps: 240, height: 2160, bitrate_k: 500_000, ..st.clone() };
-        let a = Recorder::stream_args("nvenc", Frames::D3d11, 3840, 2160, 240, &own, None).join(" ");
+        let a = Recorder::stream_args("nvenc", Frames::D3d11, 3840, 2160, 240, 240, &own, None).join(" ");
         assert!(a.contains("-b:v 500000k -maxrate 500000k -bufsize 1000000k") && a.contains("-r 240") && a.contains("-g 480") && a.contains("-preset p1")
                 && !a.contains("-vf"), "{a}");
-        let a = Recorder::stream_args("nvenc", Frames::D3d11, 1920, 1080, 60, &own, None).join(" ");
+        let a = Recorder::stream_args("nvenc", Frames::D3d11, 1920, 1080, 60, 60, &own, None).join(" ");
         assert!(a.contains("-r 60") && a.contains("-preset p4") && !a.contains("-vf"), "{a}");
-        let a = Recorder::stream_args("nvenc", Frames::D3d11, 3840, 2160, 240, &StreamTarget { fps: 144, height: 1440, ..own }, None).join(" ");
-        assert!(a.starts_with("-vf fps=144,scale_d3d11=width=2560:height=1440") && a.contains("-r 144"), "{a}");
+        let a = Recorder::stream_args("nvenc", Frames::D3d11, 3840, 2160, 240, 240, &StreamTarget { fps: 144, height: 1440, ..own }, None).join(" ");
+        assert!(a.starts_with(&format!("-vf {},hwdownload,format=bgra,scale=2560:1440", thin_out(144))) && a.contains("-r 144"), "{a}");
+        // More pictures come than are sent (see CAPTURE_RATE): only those are scaled.
+        let a = Recorder::stream_args("amf", Frames::D3d11, 1920, 1080, 60, 288, &st, None).join(" ");
+        assert!(a.starts_with(&format!("-vf {},hwdownload", thin_out(60))) && !a.contains("fps="), "{a}");
         // Overlays need the frames in memory: after the GPU scaling.
-        let a = Recorder::stream_args("nvenc", Frames::D3d11, 2560, 1440, 60, &st, Some("drawtext=textfile=chat.txt")).join(" ");
-        assert!(a.contains("scale_d3d11=width=1920:height=1080,hwdownload,format=bgra,drawtext=textfile=chat.txt"), "{a}");
-        let a = Recorder::stream_args("amf", Frames::D3d11, 1920, 1080, 60, &st, Some("drawtext=x")).join(" ");
+        let a = Recorder::stream_args("nvenc", Frames::D3d11, 2560, 1440, 60, 60, &st, Some("drawtext=textfile=chat.txt")).join(" ");
+        assert!(a.contains("-vf hwdownload,format=bgra,scale=1920:1080:flags=bicubic,drawtext=textfile=chat.txt"), "{a}");
+        let a = Recorder::stream_args("amf", Frames::D3d11, 1920, 1080, 60, 60, &st, Some("drawtext=x")).join(" ");
         assert!(a.contains("hwdownload,format=bgra,format=nv12,drawtext=x"), "{a}");
     }
 
@@ -1755,10 +2336,17 @@ mod marker_tests {
         let path = std::env::temp_dir().join(format!("cliptool-mask-test-{}.log", std::process::id()));
         let url = "rtmp://live.twitch.tv/app/live_123456_secretkey";
         let input = format!("[tee] Slave '[f=flv]{url}': error opening\nrtmp: failed for live_123456_secretkey\nother line\n");
-        mask_log(input.as_bytes(), std::fs::File::create(&path).unwrap(), url);
+        let none = Mutex::new(None);
+        read_messages(input.as_bytes(), std::fs::File::create(&path).unwrap(), Some(url), &none);
         let out = std::fs::read_to_string(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
         assert!(!out.contains("secretkey") && out.contains("[stream]") && out.contains("[key]") && out.contains("other line"), "{out}");
+        // The times of the frames do not land there.
+        assert_eq!(frame_time(b"frame:12   pts:208333  pts_time:0.208333\r\n"), Some(208_333));
+        assert_eq!((frame_time(b"frame:x"), frame_time(b"f=1\n"), frame_time(b"[tee] pts:5")), (None, None, None));
+        let times = "frame:0    pts:0       pts_time:0\nf=1\nother line\nframe:1    pts:16667   pts_time:0.016667\nf=1\n";
+        read_messages(times.as_bytes(), std::fs::File::create(&path).unwrap(), None, &none);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "other line\n");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// These tests set environment variables: one at a time.

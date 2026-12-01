@@ -493,11 +493,35 @@ impl Engine {
                     match self.restart(rx, on_heard, &mut budget) {
                         Some(true) => since = Instant::now(),
                         Some(false) => {
-                            log::error!("voice: gave up after {MAX_RESTARTS} restart attempts")
+                            log::error!("voice: gave up after {MAX_RESTARTS} restart attempts, trying again every minute");
+                            if !self.wait_for_microphone(rx) {
+                                return;
+                            }
+                            budget = MAX_RESTARTS;
+                            since = Instant::now();
                         }
                         None => return,
                     }
                 }
+            }
+        }
+    }
+
+    /// The microphone is away (unplugged, the PC asleep): once a minute, until it listens again.
+    /// False: Stop arrived.
+    fn wait_for_microphone(&self, rx: &Receiver<Ctl>) -> bool {
+        loop {
+            let next = Instant::now() + Duration::from_secs(60);
+            loop {
+                match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                    Ok(Ctl::Stop) | Err(RecvTimeoutError::Disconnected) => return false,
+                    Ok(_) => {}
+                    Err(RecvTimeoutError::Timeout) => break,
+                }
+            }
+            if start_session(&self.session).is_ok() {
+                log::info!("voice: listening again");
+                return true;
             }
         }
     }

@@ -36,7 +36,7 @@ impl Src {
                 }
             }
             Src::Files(paths) => {
-                let mut buf = vec![0u8; PKT * 8192];
+                let mut buf = vec![0u8; PKT * 4096];
                 for p in paths {
                     let mut file = File::open(p)?;
                     loop {
@@ -52,6 +52,11 @@ impl Src {
             }
         }
         Ok(())
+    }
+
+    /// All of it into `out`.
+    pub fn copy_to(&self, out: &mut impl Write) -> io::Result<()> {
+        self.read(|d| out.write_all(d).map(|_| true))
     }
 
     /// Packet by packet. `f` returns false to stop early.
@@ -283,27 +288,92 @@ const UNFINISHED: &str = ".cliptool.mp4";
 const SOUND: &str = ".cliptool-sound";
 
 /// Remove what a ClipTool that was ended while saving left in `dir`.
-pub fn clean(dir: &Path) {
+/// `since`: when ClipTool started (what is newer is being written right now).
+pub fn clean(dir: &Path, since: std::time::SystemTime) {
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') && (name.ends_with(UNFINISHED) || name.ends_with(SOUND)) {
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < since);
+        if old && name.starts_with('.') && (name.ends_with(UNFINISHED) || name.ends_with(SOUND)) {
             let _ = std::fs::remove_file(e.path());
         }
     }
 }
 
-/// The stream as MP4 (nothing is encoded again). `dir`: where the sound is kept meanwhile
-/// (default: the temporary folder).
-pub fn save(ffmpeg: &Path, src: &Src, dir: Option<&Path>, out: &Path) -> Result<(), String> {
+/// Write `out` through `write`, which gets another (hidden) name in the same folder: nobody sees half a
+/// file, and a crash leaves none that looks finished.
+pub fn finish(out: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
     let tmp = unfinished(out);
-    let r = write_mp4(ffmpeg, src, dir, &tmp).and_then(|_| std::fs::rename(&tmp, out).map_err(|e| e.to_string()));
+    let r = write(&tmp).and_then(|_| {
+        // (A virus scanner may have the new file open for a moment.)
+        let mut tries = 0;
+        loop {
+            match std::fs::rename(&tmp, out) {
+                Ok(()) => return Ok(()),
+                Err(_) if tries < 20 => tries += 1,
+                Err(e) => return Err(e.to_string()),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     r
 }
 
-fn write_mp4(ffmpeg: &Path, src: &Src, dir: Option<&Path>, out: &Path) -> Result<(), String> {
+/// Space the index of an MP4 needs, generously: `secs` of video and up to four sound tracks.
+pub fn index_size(secs: f64, fps: u32) -> u64 {
+    65_536 + (secs * (fps as f64 * 14.0 + 4.0 * 50.0 * 20.0)) as u64
+}
+
+/// The index goes to the front of the file, into space kept free for it. Without (None) ffmpeg writes
+/// the whole file a second time to make room.
+pub fn index_args(space: Option<u64>) -> Vec<String> {
+    match space {
+        Some(n) => vec!["-moov_size".into(), n.min(i32::MAX as u64).to_string()],
+        None => vec!["-movflags".into(), "+faststart".into()],
+    }
+}
+
+/// Run ffmpeg; `feed` writes what it reads. Its messages are read along, so it never waits for that
+/// while this waits for it. Returns (it worked, the end of its messages).
+pub fn run_with(cmd: &mut std::process::Command, feed: impl FnOnce(std::process::ChildStdin) -> io::Result<()>) -> Result<(bool, String), String> {
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    crate::util::kill_with_app(&child);
+    let err = child.stderr.take();
+    let err = std::thread::spawn(move || {
+        let mut s = Vec::new();
+        if let Some(e) = err {
+            // (Not without limit: a message for every packet of a long recording is a lot.)
+            let mut e = e.take(1 << 20);
+            let _ = e.read_to_end(&mut s);
+            let _ = io::copy(&mut e.into_inner(), &mut io::sink());
+        }
+        String::from_utf8_lossy(&s).into_owned()
+    });
+    let fed = match child.stdin.take() {
+        Some(stdin) => feed(stdin),
+        None => Err(io::ErrorKind::BrokenPipe.into()),
+    };
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let said = err.join().unwrap_or_default();
+    let mut tail: String = said.chars().rev().take(300).collect::<String>().chars().rev().collect();
+    if let Err(e) = &fed {
+        tail = format!("{e} {tail}");
+    }
+    Ok((fed.is_ok() && status.success(), tail))
+}
+
+/// The stream as MP4 (nothing is encoded again). `dir`: where the sound is kept meanwhile
+/// (default: the temporary folder). `index`: see `index_size`.
+pub fn write(ffmpeg: &Path, src: &Src, dir: Option<&Path>, out: &Path, index: u64) -> Result<(), String> {
+    match write_mp4(ffmpeg, src, dir, out, Some(index)) {
+        Err(e) if e.contains("moov") || e.contains("trailer") => write_mp4(ffmpeg, src, dir, out, None),
+        r => r,
+    }
+}
+
+fn write_mp4(ffmpeg: &Path, src: &Src, dir: Option<&Path>, out: &Path, index: Option<u64>) -> Result<(), String> {
     static N: AtomicU32 = AtomicU32::new(0);
     let name = format!(".{}-{}{SOUND}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
     // The folder may be missing or full: then next to the clip, and without sound rather than not at all.
@@ -344,30 +414,12 @@ fn write_mp4(ffmpeg: &Path, src: &Src, dir: Option<&Path>, out: &Path) -> Result
         } else {
             cmd.args(["-map", "0:v"]);
         }
-        cmd.args(["-c", "copy", "-movflags", "+faststart"]).arg(out);
-        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-        // Its messages are read along, so it never waits for that while this waits for it.
-        let err = child.stderr.take();
-        let err = std::thread::spawn(move || {
-            let mut s = Vec::new();
-            if let Some(mut e) = err {
-                let _ = e.read_to_end(&mut s);
-            }
-            String::from_utf8_lossy(&s).into_owned()
-        });
-        let feed = match child.stdin.take() {
-            Some(stdin) => write_ivf(src, BufWriter::with_capacity(1 << 20, stdin)),
-            None => Err(io::ErrorKind::BrokenPipe.into()),
-        };
-        let status = child.wait().map_err(|e| e.to_string())?;
-        let said = err.join().unwrap_or_default();
-        if feed.is_ok() && status.success() && out.exists() {
+        cmd.args(["-c", "copy"]).args(index_args(index)).arg(out);
+        let (ok, said) = run_with(&mut cmd, |stdin| write_ivf(src, BufWriter::with_capacity(1 << 20, stdin)))?;
+        if ok && out.exists() {
             return Ok(());
         }
-        last_err = said.chars().rev().take(300).collect::<String>().chars().rev().collect();
-        if let Err(e) = feed {
-            last_err = format!("{e} {last_err}");
-        }
+        last_err = said;
         log::warn!("saving AV1 failed (sound: {}): {last_err}", audio.is_some());
         let _ = std::fs::remove_file(out);
         if audio.is_none() {
@@ -382,6 +434,10 @@ mod tests {
     use super::*;
     use crate::buffer::Splitter;
     use std::time::SystemTime;
+
+    fn save(ffmpeg: &Path, src: &Src, dir: Option<&Path>, out: &Path) -> Result<(), String> {
+        finish(out, |tmp| write(ffmpeg, src, dir, tmp, index_size(12.0, 60)))
+    }
 
     /// 11 s of test picture with `tracks` tones, as the recorder writes it.
     fn stream(ff: &Path, codec: &[&str], tracks: usize) -> Vec<u8> {
@@ -468,7 +524,10 @@ mod tests {
             std::fs::write(n, b"x").unwrap();
         }
         assert!(names[0].file_name().unwrap().to_string_lossy().starts_with(".VALORANT_2026-12-01_1K."));
-        clean(&dir);
+        let soon = std::time::Duration::from_secs(60);
+        clean(&dir, std::time::SystemTime::now() - soon); // (being written right now)
+        assert!(names.iter().all(|n| n.exists()));
+        clean(&dir, std::time::SystemTime::now() + soon);
         assert_eq!(names.iter().map(|n| n.exists()).collect::<Vec<_>>(), [false, false, true, true, true, true]);
         // What is being written is no clip yet.
         assert_eq!(crate::library::files(&dir).len(), 2);

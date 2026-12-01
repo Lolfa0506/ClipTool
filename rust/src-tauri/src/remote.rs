@@ -25,8 +25,14 @@ const MAX_CONNECTIONS: usize = 8;
 const ACTIONS_PER_SEC: usize = 4;
 /// The same action again within this time is a double tap: it runs only once.
 const SAME_ACTION: Duration = Duration::from_millis(400);
-/// How often the accept loop looks at the stop flag.
-const POLL: Duration = Duration::from_millis(40);
+/// Pause of the accept loop when Windows has no connection to give (too many are open, ...).
+const PAUSE: Duration = Duration::from_millis(40);
+/// The accept loop ends at once when the server does; at most this long.
+const STOP_WITHIN: Duration = Duration::from_secs(2);
+/// A download goes on if the phone takes nothing for this long (weak Wi-Fi). Only some of them at a
+/// time: the others, and videos being played, give their place back sooner.
+const PATIENCE: Duration = Duration::from_secs(60);
+const MAX_PATIENT: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -98,8 +104,9 @@ pub struct Status {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RemoteInfo {
+    /// The link; without a network a text that says so (the window shows it in the link's place).
     pub url: String,
-    /// QR code of `url` as an SVG element.
+    /// QR code of `url` as an SVG element; empty without a network.
     pub qr: String,
 }
 
@@ -332,6 +339,8 @@ struct Shared {
     stop: AtomicBool,
     cfg: Mutex<Cfg>,
     gate: Mutex<Gate>,
+    /// Downloads that may wait for a slow phone.
+    patient: AtomicUsize,
 }
 
 impl Shared {
@@ -343,7 +352,10 @@ impl Shared {
 struct Server {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
-    info: RemoteInfo,
+    /// The last link asked for (the QR code takes a moment to make).
+    info: Mutex<Option<RemoteInfo>>,
+    /// The address it only listens on (tests); else it is reached at any address of this PC.
+    only: Option<IpAddr>,
     port: u16,
     /// Where this PC itself reaches the server (the relay tunnel forwards to it).
     local: SocketAddr,
@@ -354,8 +366,34 @@ impl Server {
     fn shutdown(mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            if crate::phone::wake(self.local, &t, STOP_WITHIN) {
+                let _ = t.join();
+            } else {
+                // It answers nobody any more and ends with the next connection.
+                log::warn!("remote control: port {} is still open", self.port);
+            }
         }
+    }
+
+    /// The link as it is now: the PC may have got another address, or its first one.
+    fn info(&self) -> RemoteInfo {
+        self.info_at(self.only.or_else(lan_ip))
+    }
+
+    fn info_at(&self, host: Option<IpAddr>) -> RemoteInfo {
+        let Some(host) = host else {
+            return RemoteInfo { url: crate::i18n::t("phone_no_network").into(), qr: String::new() };
+        };
+        let url = format!("http://{}/{}/", SocketAddr::new(host, self.port), self.shared.token);
+        let mut last = lock(&self.info);
+        if let Some(i) = last.as_ref().filter(|i| i.url == url) {
+            return i.clone();
+        }
+        let qr = qr_svg(&url).unwrap_or_else(|e| {
+            log::warn!("remote control: {e}");
+            String::new()
+        });
+        last.insert(RemoteInfo { url, qr }).clone()
     }
 }
 
@@ -408,23 +446,36 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// the phone keeps working across restarts. `lang`: "de" or "en" for the page.
 #[allow(dead_code)] // called from the settings UI once the remote is wired in
 pub fn start(token_file: &Path, lang: &str, on_action: ActionFn, status: StatusFn) -> Result<RemoteInfo, String> {
-    let token = load_token(token_file)?;
+    let token = load_token(token_file);
     let cfg = Cfg { lang: Lang::parse(lang), on_action, status };
     let mut guard = lock(&SERVER);
     if let Some(s) = guard.as_mut() {
-        if s.shared.token == token {
+        // (A file that cannot be read right now is no reason to end what runs.)
+        if token.as_ref().map_or(true, |t| s.shared.token == *t) {
             // Already running with this link: only take the new callbacks and language.
             *lock(&s.shared.cfg) = cfg;
-            return Ok(s.info.clone());
+            return Ok(s.info());
         }
     }
+    let token = token?;
     if let Some(old) = guard.take() {
         old.shutdown();
     }
     let server = launch(token, cfg, None)?;
-    let info = server.info.clone();
+    let info = server.info();
     *guard = Some(server);
+    if !cfg!(test) {
+        // (Not the folder of this PC's ClipTool in tests.)
+        let _ = std::thread::Builder::new().name("phone-tidy".into()).spawn(tidy_small);
+    }
     Ok(info)
+}
+
+/// What a crash left of phone versions, and too many of them (unless one is being made right now).
+fn tidy_small() {
+    if let Ok(_turn) = MAKING_SMALL.try_lock() {
+        crate::mobile::tidy(&crate::mobile::cache_dir());
+    }
 }
 
 #[allow(dead_code)] // called from the settings UI and on exit once the remote is wired in
@@ -439,7 +490,7 @@ pub fn stop() {
 /// Address and QR code while the server runs.
 #[allow(dead_code)] // called from the settings UI once the remote is wired in
 pub fn info() -> Option<RemoteInfo> {
-    lock(&SERVER).as_ref().map(|s| s.info.clone())
+    lock(&SERVER).as_ref().map(|s| s.info())
 }
 
 /// Address of the server on this PC and its token, while it runs.
@@ -458,7 +509,7 @@ pub fn new_link(token_file: &Path) -> Result<Option<RemoteInfo>, String> {
     old.shutdown();
     log::info!("remote control: new link");
     let server = launch(token, cfg, Some(port))?;
-    let info = server.info.clone();
+    let info = server.info();
     *guard = Some(server);
     Ok(Some(info))
 }
@@ -469,11 +520,8 @@ fn valid_token(s: &str) -> bool {
 
 /// The token from `file`, or a new one (written to `file`) if there is none or it is broken.
 fn load_token(file: &Path) -> Result<String, String> {
-    if let Ok(s) = std::fs::read_to_string(file) {
-        let s = s.trim();
-        if valid_token(s) {
-            return Ok(s.to_ascii_lowercase());
-        }
+    if let Some(token) = crate::phone::read_key(file, |s| valid_token(s).then(|| s.to_ascii_lowercase()))? {
+        return Ok(token);
     }
     let token = crate::phone::token()?;
     save_token(file, &token)?;
@@ -484,7 +532,12 @@ fn save_token(file: &Path, token: &str) -> Result<(), String> {
     if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    std::fs::write(file, token).map_err(|e| format!("{}: {e}", file.display()))
+    crate::util::write_atomic(file, token.as_bytes()).map_err(|e| format!("{}: {e}", file.display()))?;
+    // No copy of the one before: its link was ended on purpose.
+    let mut copy = file.as_os_str().to_os_string();
+    copy.push(".bak");
+    let _ = std::fs::remove_file(copy);
+    Ok(())
 }
 
 /// Compares without stopping at the first different byte.
@@ -519,24 +572,19 @@ fn bind_port(ip: IpAddr, prefer: Option<u16>) -> Result<TcpListener, String> {
 
 fn launch(token: String, cfg: Cfg, prefer: Option<u16>) -> Result<Server, String> {
     // CLIPTOOL_PHONE_BIND=127.0.0.1 keeps the server on this PC (tests; no firewall prompt).
-    let bind = crate::util::test_env("CLIPTOOL_PHONE_BIND");
-    let (host, bind_ip): (IpAddr, IpAddr) = match &bind {
-        Some(ip) => {
-            let ip: IpAddr = ip.parse().map_err(|_| format!("CLIPTOOL_PHONE_BIND: {ip}"))?;
-            (ip, ip)
-        }
-        None => (lan_ip().ok_or_else(|| crate::i18n::t("phone_no_network").to_string())?, Ipv4Addr::UNSPECIFIED.into()),
+    let only: Option<IpAddr> = match crate::util::test_env("CLIPTOOL_PHONE_BIND") {
+        Some(ip) => Some(ip.parse().map_err(|_| format!("CLIPTOOL_PHONE_BIND: {ip}"))?),
+        None => None,
     };
-    let listener = bind_port(bind_ip, prefer)?;
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    // Also without a network: it may come later (Wi-Fi after sleep), and the relay needs none here.
+    let listener = bind_port(only.unwrap_or(Ipv4Addr::UNSPECIFIED.into()), prefer)?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let url = format!("http://{}/{token}/", SocketAddr::new(host, port));
-    let qr = qr_svg(&url)?;
     let shared = Arc::new(Shared {
         token,
         stop: AtomicBool::new(false),
         cfg: Mutex::new(cfg),
         gate: Mutex::new(Gate::default()),
+        patient: AtomicUsize::new(0),
     });
     let s = shared.clone();
     let thread = std::thread::Builder::new()
@@ -544,21 +592,25 @@ fn launch(token: String, cfg: Cfg, prefer: Option<u16>) -> Result<Server, String
         .spawn(move || serve(listener, s))
         .map_err(|e| e.to_string())?;
     log::info!("remote control: listening on port {port}");
-    let local = SocketAddr::new(if bind_ip.is_unspecified() { Ipv4Addr::LOCALHOST.into() } else { bind_ip }, port);
-    Ok(Server { shared, thread: Some(thread), info: RemoteInfo { url, qr }, port, local })
+    let local = SocketAddr::new(only.unwrap_or(Ipv4Addr::LOCALHOST.into()), port);
+    Ok(Server { shared, thread: Some(thread), info: Mutex::new(None), only, port, local })
 }
 
 fn serve(listener: TcpListener, shared: Arc<Shared>) {
     let active = Arc::new(AtomicUsize::new(0));
     let peers = Arc::new(crate::phone::Peers::default());
-    while !shared.stop.load(Ordering::SeqCst) {
-        match listener.accept() {
+    loop {
+        let next = listener.accept();
+        if shared.stop.load(Ordering::SeqCst) {
+            break; // (`shutdown` connects to wake it)
+        }
+        match next {
             Ok((stream, peer)) => {
                 if !is_local_client(peer.ip()) {
                     log::debug!("remote control: refused {}", peer.ip());
                     continue; // dropped = closed
                 }
-                if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS || stream.set_nonblocking(false).is_err() {
+                if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
                     continue;
                 }
                 let Some(place) = peers.take(peer.ip(), MAX_CONNECTIONS - 2) else { continue };
@@ -577,7 +629,7 @@ fn serve(listener: TcpListener, shared: Arc<Shared>) {
                     active.fetch_sub(1, Ordering::SeqCst);
                 }
             }
-            Err(_) => std::thread::sleep(POLL),
+            Err(_) => std::thread::sleep(PAUSE),
         }
     }
 }
@@ -636,8 +688,12 @@ pub struct Library {
 }
 
 static LIBRARY: Mutex<Option<Library>> = Mutex::new(None);
-/// The list for a few seconds: a playing video asks for many pieces of the file.
+/// The list, and when it was made (reading the folder takes a while).
 static LIST: Mutex<Option<(Instant, Vec<ClipEntry>)>> = Mutex::new(None);
+/// How old it may be for the phone's gallery, and for finding the file of an id: a playing video
+/// asks for many pieces of the same file.
+const LIST_FRESH: Duration = Duration::from_secs(3);
+const IDS_FRESH: Duration = Duration::from_secs(30);
 
 /// The clips the phone may show (None: no gallery).
 pub fn set_library(lib: Option<Library>) {
@@ -645,25 +701,29 @@ pub fn set_library(lib: Option<Library>) {
     *lock(&LIST) = None;
 }
 
-fn clips() -> Vec<ClipEntry> {
-    let mut cache = lock(&LIST);
-    if let Some((at, list)) = cache.as_ref() {
-        if at.elapsed() < Duration::from_secs(3) {
-            return list.clone();
-        }
+/// The list, made again if it is older than `fresh` (empty without a gallery).
+fn list_in(cache: &mut Option<(Instant, Vec<ClipEntry>)>, fresh: Duration) -> &[ClipEntry] {
+    if cache.as_ref().map_or(true, |(at, _)| at.elapsed() >= fresh) {
+        let lib = lock(&LIBRARY).clone();
+        *cache = lib.map(|l| {
+            let list = (l.list)();
+            (Instant::now(), list)
+        });
     }
-    let Some(lib) = lock(&LIBRARY).clone() else { return Vec::new() };
-    let list = (lib.list)();
-    *cache = Some((Instant::now(), list.clone()));
-    list
+    cache.as_ref().map_or(&[][..], |(_, list)| list.as_slice())
 }
 
-/// Only files of the list can be reached, by their id.
+fn clips() -> Vec<ClipEntry> {
+    list_in(&mut lock(&LIST), LIST_FRESH).to_vec()
+}
+
+/// Only files of the list can be reached, by their id. (One that is not in it may be new.)
 fn clip(id: &str) -> Option<ClipEntry> {
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    clips().into_iter().find(|c| c.id == id)
+    let mut cache = lock(&LIST);
+    [IDS_FRESH, LIST_FRESH].iter().find_map(|fresh| list_in(&mut cache, *fresh).iter().find(|c| c.id == id).cloned())
 }
 
 // ------------------------------------------------------------------- work
@@ -687,6 +747,10 @@ struct Job {
     /// The same work asked for twice runs once.
     key: String,
     at: Instant,
+    /// When the phone last asked how it goes.
+    asked: Instant,
+    /// Not finished because it did not.
+    unwanted: bool,
     info: JobInfo,
 }
 
@@ -695,6 +759,16 @@ static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
 /// so a montage does not hold up watching.
 static WORKING: Mutex<()> = Mutex::new(());
 static MAKING_SMALL: Mutex<()> = Mutex::new(());
+/// Ends the phone version being made (there is only one at a time).
+static STOP_SMALL: AtomicBool = AtomicBool::new(false);
+/// A phone that waits for a phone version asks every second or two. One that has not asked for this
+/// long is gone, and the version is not made. (A cut or a montage is: it is a new clip on the PC.)
+const GONE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+/// Clips (by id) that got no phone version, and when that was said last. The page then plays the
+/// original; if the phone cannot, the page asks for the phone version again, and so on without end.
+/// So within `SAID` the answer is "done", and `small/<id>` is the original, which ends that.
+static NO_SMALL: Mutex<VecDeque<(String, Instant)>> = Mutex::new(VecDeque::new());
+const SAID: Duration = Duration::from_secs(30);
 /// Work that is not done yet, at most: the rest is refused (it all runs next to a game).
 const MAX_WAITING: usize = 8;
 
@@ -708,11 +782,76 @@ fn job_info(id: &str) -> Option<JobInfo> {
     lock(&JOBS).iter().find(|j| j.info.id == id).map(|j| j.info.clone())
 }
 
+/// The phone asks how the job goes: it still wants it. (Or again, after it was locked for a while:
+/// then it gets a new job, which the page goes on with.)
+fn asked_job(id: &str, lang: Lang) -> Option<JobInfo> {
+    let mut jobs = lock(&JOBS);
+    let j = jobs.iter_mut().find(|j| j.info.id == id)?;
+    j.asked = Instant::now();
+    let info = j.info.clone();
+    let again = j.key.strip_prefix("small:").filter(|_| j.unwanted).map(|c| Make::Small(c.to_string()));
+    drop(jobs);
+    let Some(mut new) = again.and_then(|m| make(m, "", lang).ok()) else { return Some(info) };
+    if new.id.is_empty() {
+        new.id = info.id; // (made already; the page wants an id here)
+    }
+    Some(new)
+}
+
+fn phone_gone(id: &str) -> bool {
+    lock(&JOBS).iter().find(|j| j.info.id == id).map_or(true, |j| j.asked.elapsed() >= GONE)
+}
+
+/// Why a phone version was not made: no fault of the clip.
+const UNWANTED: &str = "not asked for any more";
+
+/// A phone version, which ends early when no phone wants it any more. (With `MAKING_SMALL` held.)
+fn make_small(job: &str, work: impl FnOnce() -> Result<PathBuf, String>) -> Result<PathBuf, String> {
+    if phone_gone(job) {
+        return Err(UNWANTED.into());
+    }
+    STOP_SMALL.store(false, Ordering::SeqCst);
+    let (done, rest) = std::sync::mpsc::channel::<()>();
+    let res = std::thread::scope(|s| {
+        // It ends before the next version begins, so it can only stop this one.
+        let _ = std::thread::Builder::new().name("phone-work-end".into()).spawn_scoped(s, move || {
+            while rest.recv_timeout(Duration::from_secs(1)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                if phone_gone(job) {
+                    STOP_SMALL.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+        let res = crate::util::stoppable(&STOP_SMALL, work);
+        drop(done);
+        res
+    });
+    match res {
+        Err(_) if STOP_SMALL.load(Ordering::SeqCst) => Err(UNWANTED.into()),
+        res => res,
+    }
+}
+
+/// `id` got no phone version.
+fn no_small(id: &str) {
+    let mut l = lock(&NO_SMALL);
+    l.retain(|(i, _)| i != id);
+    l.push_back((id.to_string(), Instant::now()));
+    if l.len() > 64 {
+        l.pop_front();
+    }
+}
+
+/// When it was said last that `id` gets no phone version.
+fn no_small_since(id: &str) -> Option<Duration> {
+    lock(&NO_SMALL).iter().find(|(i, _)| i == id).map(|(_, at)| at.elapsed())
+}
+
 /// Starts `work` in the background (or finds it running). `result`: the clip to report when done
 /// (else the file made).
 fn start_job(key: String, work: Work, result: Option<String>, lang: Lang) -> Result<JobInfo, String> {
     let mut jobs = lock(&JOBS);
-    if let Some(j) = jobs.iter().find(|j| j.key == key && !j.info.finished()) {
+    if let Some(j) = jobs.iter_mut().find(|j| j.key == key && !j.info.finished()) {
+        j.asked = Instant::now();
         return Ok(j.info.clone());
     }
     if jobs.iter().filter(|j| !j.info.finished()).count() >= MAX_WAITING {
@@ -725,7 +864,7 @@ fn start_job(key: String, work: Work, result: Option<String>, lang: Lang) -> Res
     }
     let id = crate::phone::token().unwrap_or_else(|_| format!("{:x}", md5::compute(format!("{key}{:?}", Instant::now()))));
     let info = JobInfo { id: id.clone(), state: "waiting", clip: None, error: None };
-    jobs.push(Job { key, at: Instant::now(), info: info.clone() });
+    jobs.push(Job { key, at: Instant::now(), asked: Instant::now(), unwanted: false, info: info.clone() });
     drop(jobs);
     let lib = lock(&LIBRARY).clone();
     let small = matches!(work, Work::Small(_));
@@ -734,17 +873,29 @@ fn start_job(key: String, work: Work, result: Option<String>, lang: Lang) -> Res
         let _turn = lock(if small { &MAKING_SMALL } else { &WORKING });
         set_job(&job, |i| i.state = "running");
         let res = match lib {
+            Some(l) if small => make_small(&job, || (l.work)(work)),
             Some(l) => (l.work)(work),
             None => Err("off".into()),
         };
-        *lock(&LIST) = None;
+        if !small {
+            *lock(&LIST) = None; // (a phone version is no clip of its own)
+        }
         match res {
             Ok(p) => set_job(&job, |i| {
                 i.state = "done";
                 i.clip = Some(result.unwrap_or_else(|| ClipEntry::id_of(&p)));
             }),
+            Err(e) if e == UNWANTED => {
+                log::info!("phone work: {e}");
+                if let Some(j) = lock(&JOBS).iter_mut().find(|j| j.info.id == job) {
+                    (j.info.state, j.info.error, j.unwanted) = ("failed", Some(tr(lang, "failed").into()), true);
+                }
+            }
             Err(e) => {
                 log::warn!("phone work: {e}");
+                if let Some(id) = result.filter(|_| small) {
+                    no_small(&id);
+                }
                 set_job(&job, |i| {
                     i.state = "failed";
                     i.error = Some(e);
@@ -811,6 +962,13 @@ fn make(m: Make, query: &str, lang: Lang) -> Result<JobInfo, String> {
             let lib = lock(&LIBRARY).clone().ok_or_else(|| tr(lang, "failed").to_string())?;
             if (lib.small)(&c.path).is_some() {
                 return Ok(JobInfo { id: String::new(), state: "done", clip: Some(c.id), error: None });
+            }
+            if no_small_since(&c.id).is_some_and(|t| t < SAID) {
+                return Ok(JobInfo { id: String::new(), state: "done", clip: Some(c.id), error: None });
+            }
+            if c.duration.is_some_and(|d| d > crate::mobile::MAX_SECONDS) {
+                no_small(&c.id);
+                return Err(crate::mobile::too_long());
             }
             start_job(format!("small:{id}"), Work::Small(c.path), Some(c.id), lang)
         }
@@ -959,6 +1117,14 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
     // Through the tunnel a phone on the move may take nothing for a while.
     let tunnel = stream.peer_addr().is_ok_and(|a| a.ip().is_loopback());
     stream.set_write_timeout(Some(Duration::from_secs(if tunnel { 30 } else { 10 })))?;
+    // A download in the home network, if there are not too many already (the place is for this answer).
+    let patient = |stream: &TcpStream, download: bool| -> Option<Patient> {
+        let place = if download && !tunnel { Patient::take(shared) } else { None };
+        if place.is_some() {
+            let _ = stream.set_write_timeout(Some(PATIENCE));
+        }
+        place
+    };
     let Some(req) = read_request(&stream) else { return Ok(()) };
     if shared.stop.load(Ordering::SeqCst) {
         return Ok(()); // stopped meanwhile (or a new link): the old address must not answer
@@ -1094,11 +1260,9 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
         Route::Clips => send_json(&mut stream, "200 OK", &clips(), head),
         Route::Thumb(id) => {
             let picture = clip(&id).and_then(|c| {
-                if c.image {
-                    return Some(c.path);
-                }
                 let lib = lock(&LIBRARY).clone()?;
-                (lib.thumb)(&c.path)
+                // (A screenshot itself has several megabytes; the gallery shows many of them.)
+                (lib.thumb)(&c.path).or_else(|| (c.image && c.size <= SMALL_IMAGE).then_some(c.path))
             });
             match picture.and_then(|p| Some((std::fs::read(&p).ok()?, p))) {
                 Some((bytes, p)) => {
@@ -1109,19 +1273,31 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
                 None => send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", head),
             }
         }
-        // The file itself, with ranges (seeking, and Safari asks for pieces before it plays).
-        Route::Media(id) | Route::Download(id) if clip(&id).is_none() => {
-            send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", head)
-        }
-        Route::Media(id) => crate::phone::send_file(&mut stream, &clip(&id).map(|c| c.path).unwrap_or_default(), &req, false, &shared.stop),
+        // The file itself, with ranges (seeking, and Safari asks for pieces before it plays). Without
+        // one it is loaded as a whole (to share it).
+        Route::Media(id) => match clip(&id) {
+            Some(c) => {
+                let _place = patient(&stream, req.range.is_none());
+                crate::phone::send_file(&mut stream, &c.path, &req, false, &shared.stop)
+            }
+            None => send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", head),
+        },
         Route::Small(id) => {
-            let small = clip(&id).and_then(|c| (lock(&LIBRARY).clone()?.small)(&c.path));
+            let small = clip(&id).and_then(|c| {
+                let lib = lock(&LIBRARY).clone()?;
+                // None can be made: the player gets the original (see NO_SMALL). Sharing does not, it
+                // would load hours of video into the phone's memory.
+                (lib.small)(&c.path).or_else(|| (req.range.is_some() && no_small_since(&id).is_some()).then_some(c.path))
+            });
             match small {
-                Some(p) => crate::phone::send_file(&mut stream, &p, &req, false, &shared.stop),
+                Some(p) => {
+                    let _place = patient(&stream, req.range.is_none());
+                    crate::phone::send_file(&mut stream, &p, &req, false, &shared.stop)
+                }
                 None => send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", head),
             }
         }
-        Route::Job(id) => match job_info(&id) {
+        Route::Job(id) => match asked_job(&id, shared.cfg().lang) {
             Some(info) => send_json(&mut stream, "200 OK", &info, head),
             None => send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", head),
         },
@@ -1138,7 +1314,32 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
             let reply = serde_json::json!({ "on": sub.is_some(), "best": sub.map(|s| s.best).unwrap_or(true) });
             send_json(&mut stream, "200 OK", &reply, head)
         }
-        Route::Download(id) => crate::phone::send_file(&mut stream, &clip(&id).map(|c| c.path).unwrap_or_default(), &req, true, &shared.stop),
+        Route::Download(id) => match clip(&id) {
+            Some(c) => {
+                let _place = patient(&stream, true);
+                crate::phone::send_file(&mut stream, &c.path, &req, true, &shared.stop)
+            }
+            None => send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", head),
+        },
+    }
+}
+
+/// A screenshot up to this size may be its own preview.
+const SMALL_IMAGE: u64 = 500_000;
+
+/// One of the downloads that may wait for a slow phone.
+struct Patient<'a>(&'a Shared);
+
+impl<'a> Patient<'a> {
+    fn take(shared: &'a Shared) -> Option<Patient<'a>> {
+        let place = Patient(shared);
+        (shared.patient.fetch_add(1, Ordering::SeqCst) < MAX_PATIENT).then_some(place)
+    }
+}
+
+impl Drop for Patient<'_> {
+    fn drop(&mut self) {
+        self.0.patient.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -2053,6 +2254,295 @@ mod tests {
         Some((code, head, buf[end + 4..].to_vec()))
     }
 
+    fn entry(path: &Path, duration: Option<f64>) -> ClipEntry {
+        let image = path.extension().is_some_and(|x| x == "png");
+        let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+        ClipEntry { id: ClipEntry::id_of(path), title: "t".into(), game: "g".into(), date: 1, size, duration, favorite: false, image, path: path.into() }
+    }
+
+    /// A gallery of these files; `scans` counts how often the folder is read.
+    fn library(files: Vec<(PathBuf, Option<f64>)>, scans: Arc<AtomicUsize>, work: WorkFn) -> Library {
+        Library {
+            list: Arc::new(move || {
+                scans.fetch_add(1, Ordering::SeqCst);
+                files.iter().filter(|(p, _)| p.exists()).map(|(p, d)| entry(p, *d)).collect()
+            }),
+            thumb: Arc::new(|p| Some(p.with_extension("jpg")).filter(|t| t.exists())),
+            favorite: Arc::new(|_, _| {}),
+            small: Arc::new(|_| None),
+            work,
+            delete: Arc::new(|p| std::fs::remove_file(p).map_err(|e| e.to_string())),
+            rename: Arc::new(|p, _| Ok(p.to_path_buf())),
+        }
+    }
+
+    /// The link is the one of the address this PC has now; without a network there is a text, and
+    /// the server runs all the same.
+    #[test]
+    fn link_follows_the_network() {
+        let _g = setup();
+        let (info, _) = start_test(&token_file("network"));
+        let guard = lock(&SERVER);
+        let s = guard.as_ref().unwrap();
+        let none = s.info_at(None);
+        assert_eq!((none.url.as_str(), none.qr.as_str()), (crate::i18n::t("phone_no_network"), ""));
+        assert_eq!(s.info().url, info.url);
+        let a = s.info_at(Some("192.168.5.6".parse().unwrap()));
+        assert_eq!(a.url, format!("http://192.168.5.6:{}/{}/", s.port, token_of(&info.url)));
+        assert!(a.qr.starts_with("<svg") && a.qr != info.qr);
+        // The same address: the code is not made again (a page asks every two seconds).
+        lock(&s.info).as_mut().unwrap().qr = "kept".into();
+        assert_eq!(s.info_at(Some("192.168.5.6".parse().unwrap())).qr, "kept");
+        assert_eq!(s.info_at(None).qr, "");
+        assert_eq!(s.info().qr, info.qr);
+        drop(guard);
+        assert!(local_link().is_some());
+        stop();
+    }
+
+    /// Something blocks even connections inside this PC: stopping takes a moment, but not for ever.
+    #[test]
+    fn stopping_never_hangs() {
+        let _g = setup();
+        let (info, _) = start_test(&token_file("hang"));
+        let mut s = lock(&SERVER).take().unwrap();
+        let shared = s.shared.clone();
+        s.local.set_port(9); // (nobody is there)
+        let t = Instant::now();
+        s.shutdown();
+        assert!(t.elapsed() < STOP_WITHIN + Duration::from_secs(1), "{:?}", t.elapsed());
+        // Whoever connects then gets no answer, and it ends.
+        assert!(Arc::strong_count(&shared) > 1);
+        assert!(http(&info.url, "GET", &base(&info.url)).is_none());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(Arc::strong_count(&shared), 1);
+    }
+
+    #[test]
+    fn token_file_open_elsewhere() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _g = setup();
+        let file = token_file("held");
+        let (info, _) = start_test(&file);
+        // (4: others may not read it, but could replace it.)
+        let hold = || std::fs::OpenOptions::new().read(true).share_mode(4).open(&file).unwrap();
+        let held = hold();
+        // Running: it goes on with its link. Not running: no new link.
+        assert_eq!(start_test(&file).0.url, info.url);
+        stop();
+        let nothing: StatusFn = Arc::new(Status::default);
+        assert!(start(&file, "de", Arc::new(|a| Ok(a.name().into())), nothing).is_err() && super::info().is_none());
+        drop(held);
+        assert_eq!(start_test(&file).0.url, info.url);
+        // A new link: the old one is nowhere any more.
+        new_link(&file).unwrap().unwrap();
+        stop();
+        let names: Vec<_> = std::fs::read_dir(file.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, ["remote_token.txt"]);
+    }
+
+    /// Previews: also of screenshots the small picture; the browser may keep it.
+    #[test]
+    fn previews() {
+        let _g = setup();
+        let dir = std::env::temp_dir().join(format!("cliptool-remote-{}-previews-clips", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, len: usize| {
+            let p = dir.join(name);
+            std::fs::write(&p, vec![7u8; len]).unwrap();
+            (p, None)
+        };
+        let files = vec![file("shot.png", 2_000_000), file("large.png", 2_000_000), file("little.png", 3000), file("clip.mp4", 3000)];
+        std::fs::write(dir.join("shot.jpg"), b"\xff\xd8 preview").unwrap();
+        let ids: Vec<String> = files.iter().map(|(p, _)| ClipEntry::id_of(p)).collect();
+        set_library(Some(library(files, Arc::default(), Arc::new(|_| Err("no".into())))));
+        let (info, _) = start_test(&token_file("previews"));
+        let get = |i: usize| http_raw(&info.url, "GET", &format!("{}thumb/{}", base(&info.url), ids[i]), "").unwrap();
+        let (code, head, pic) = get(0);
+        assert!(code == 200 && head.contains("image/jpeg") && pic == b"\xff\xd8 preview", "{head}");
+        let cache: Vec<&str> = head.lines().filter(|l| l.starts_with("Cache-Control")).collect();
+        assert_eq!(cache, ["Cache-Control: private, max-age=86400"]);
+        // No preview: the screenshot itself only if it is small. Never a video.
+        assert_eq!(get(1).0, 404);
+        let (code, head, pic) = get(2);
+        assert!(code == 200 && head.contains("image/png") && pic.len() == 3000, "{head}");
+        let (code, head, _) = get(3);
+        assert!(code == 404 && head.contains("Cache-Control: no-store"), "{head}");
+        stop();
+        set_library(None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A playing video asks again and again: the folder is not read for that every time.
+    #[test]
+    fn the_folder_is_not_read_for_every_piece() {
+        let _g = setup();
+        let dir = std::env::temp_dir().join(format!("cliptool-remote-{}-scans-clips", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.mp4"), dir.join("b.mp4"));
+        std::fs::write(&a, b"aaaa").unwrap();
+        let scans = Arc::new(AtomicUsize::new(0));
+        set_library(Some(library(vec![(a.clone(), None), (b.clone(), None)], scans.clone(), Arc::new(|_| Err("no".into())))));
+        let n = || scans.load(Ordering::SeqCst);
+        let older = |by: u64| {
+            if let Some((at, _)) = lock(&LIST).as_mut() {
+                *at -= Duration::from_secs(by);
+            }
+        };
+        let (ida, idb) = (ClipEntry::id_of(&a), ClipEntry::id_of(&b));
+        for _ in 0..50 {
+            assert_eq!(clip(&ida).unwrap().path, a);
+        }
+        assert_eq!(n(), 1);
+        older(20);
+        assert!(clip(&ida).is_some() && n() == 1);
+        // One that is not in the list may be new: looked for, but not for every question.
+        std::fs::write(&b, b"bbbb").unwrap();
+        assert!(clip(&idb).is_some() && n() == 2);
+        std::fs::remove_file(&b).unwrap();
+        *lock(&LIST) = None;
+        for _ in 0..50 {
+            assert!(clip(&idb).is_none());
+        }
+        assert_eq!(n(), 3);
+        older(31);
+        assert!(clip(&ida).is_some() && n() == 4);
+        // The gallery asks for the list: a few seconds at most.
+        assert!(clips().len() == 1 && n() == 4);
+        older(3);
+        assert!(clips().len() == 1 && n() == 5);
+        // No gallery (any more): nothing to find.
+        set_library(None);
+        assert!(clip(&ida).is_none() && clips().is_empty() && n() == 5);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A whole session, or a clip no phone version can be made of: the page plays the original. If
+    /// the phone cannot, the page asks again and gets the original once more, as the phone version:
+    /// then it says so instead of asking for ever.
+    #[test]
+    fn no_phone_version() {
+        let _g = setup();
+        let dir = std::env::temp_dir().join(format!("cliptool-remote-{}-long-clips", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (long, odd) = (dir.join("session.mp4"), dir.join("odd.mp4"));
+        std::fs::write(&long, b"a whole session").unwrap();
+        std::fs::write(&odd, b"no video").unwrap();
+        let made = Arc::new(AtomicUsize::new(0));
+        let m = made.clone();
+        let work: WorkFn = Arc::new(move |_| {
+            m.fetch_add(1, Ordering::SeqCst);
+            Err("no video".into())
+        });
+        set_library(Some(library(vec![(long.clone(), Some(3600.0)), (odd.clone(), Some(20.0))], Arc::default(), work)));
+        let (info, _) = start_test(&token_file("long"));
+        let b = base(&info.url);
+        let post = |id: &str| -> serde_json::Value { serde_json::from_str(&http(&info.url, "POST", &format!("{b}make/small/{id}")).unwrap().2).unwrap() };
+        let small = |id: &str, extra: &str| http_raw(&info.url, "GET", &format!("{b}small/{id}"), extra).unwrap();
+        let (l, o) = (ClipEntry::id_of(&long), ClipEntry::id_of(&odd));
+
+        assert_eq!(small(&l, "Range: bytes=0-\r\n").0, 404);
+        let first = post(&l);
+        assert!(first["ok"] == false && first["message"] == crate::mobile::too_long().as_str(), "{first}");
+        let again = post(&l);
+        assert!(again["state"] == "done" && again["clip"] == l.as_str() && again["id"] == "", "{again}");
+        let (code, head, body) = small(&l, "Range: bytes=0-\r\n");
+        assert!(code == 206 && body == b"a whole session", "{head}");
+        // To share it, hours of video are not loaded.
+        assert_eq!(small(&l, "").0, 404);
+        assert_eq!(made.load(Ordering::SeqCst), 0);
+
+        let job = post(&o);
+        let id = job["id"].as_str().unwrap().to_string();
+        let mut state = job;
+        while state["state"] != "failed" {
+            std::thread::sleep(Duration::from_millis(50));
+            state = serde_json::from_str(&http(&info.url, "GET", &format!("{b}job/{id}")).unwrap().2).unwrap();
+        }
+        assert_eq!(state["error"], "no video");
+        assert!(post(&o)["state"] == "done" && small(&o, "Range: bytes=0-1\r\n").0 == 206);
+        assert_eq!(made.load(Ordering::SeqCst), 1);
+        // Later it is tried again, and the reason said again.
+        for e in lock(&NO_SMALL).iter_mut() {
+            e.1 -= SAID;
+        }
+        assert!(post(&l)["ok"] == false && post(&o)["state"] != "done");
+        stop();
+        set_library(None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The phone is gone: its phone version is not made to the end, and the next one is.
+    #[test]
+    fn nobody_waits_for_it() {
+        let _g = setup();
+        let dir = std::env::temp_dir().join(format!("cliptool-remote-{}-gone-clips", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.mp4"), dir.join("b.mp4"));
+        std::fs::write(&a, b"aaaa").unwrap();
+        let runs = AtomicUsize::new(0);
+        let work: WorkFn = Arc::new(move |w| {
+            let Work::Small(p) = w else { return Err("other work".into()) };
+            // (Only the first one takes long.)
+            let secs = if runs.fetch_add(1, Ordering::SeqCst) == 0 { "60" } else { "2" };
+            let r = crate::util::run(crate::util::background_command("ping").args(["-n", secs, "127.0.0.1"])).map_err(|e| e.to_string());
+            r.map(|_| p)
+        });
+        set_library(Some(library(vec![(a.clone(), None), (b.clone(), None)], Arc::default(), work)));
+        let begin = |p: &Path| start_job(format!("small:{}", ClipEntry::id_of(p)), Work::Small(p.into()), Some(ClipEntry::id_of(p)), Lang::De).unwrap().id;
+        // Asked for all the time, the first one goes on (longer than it would without).
+        let first = begin(&a);
+        let t = Instant::now();
+        while t.elapsed() < GONE + Duration::from_secs(2) {
+            assert!(asked_job(&first, Lang::De).is_some_and(|j| !j.finished() && j.id == first));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let t = Instant::now();
+        while !job_info(&first).unwrap().finished() {
+            assert!(t.elapsed() < GONE + Duration::from_secs(5), "still running");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let end = job_info(&first).unwrap();
+        assert!(end.state == "failed" && end.error.as_deref() == Some(tr(Lang::De, "failed")), "{end:?}");
+        assert!(no_small_since(&ClipEntry::id_of(&a)).is_none(), "no fault of the clip");
+        // The next one, and the same one again.
+        let next = begin(&b);
+        let t = Instant::now();
+        let wait = |id: &str| loop {
+            assert!(t.elapsed() < Duration::from_secs(15));
+            let j = asked_job(id, Lang::De).unwrap();
+            if j.finished() {
+                return j;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert_eq!(wait(&next).state, "done");
+        // The phone was only locked, and asks again: it goes on with a new job.
+        let again = asked_job(&first, Lang::De).unwrap();
+        assert!(again.id != first && !again.finished(), "{again:?}");
+        let end = wait(&again.id);
+        assert!(end.state == "done" && end.clip == Some(ClipEntry::id_of(&a)), "{end:?}");
+        assert!(asked_job("none", Lang::De).is_none());
+        set_library(None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_some_downloads_wait_for_long() {
+        let _g = setup();
+        start_test(&token_file("patient"));
+        let guard = lock(&SERVER);
+        let shared = guard.as_ref().unwrap().shared.clone();
+        drop(guard);
+        let mut places: Vec<_> = (0..MAX_PATIENT).map(|_| Patient::take(&shared).expect("a place")).collect();
+        assert!(Patient::take(&shared).is_none() && MAX_PATIENT + 2 < MAX_CONNECTIONS);
+        places.pop();
+        assert!(Patient::take(&shared).is_some());
+        drop(places);
+        assert_eq!(shared.patient.load(Ordering::SeqCst), 0);
+        stop();
+    }
+
     /// The phone's gallery: list without paths, preview picture, video with ranges, download,
     /// favorite; only files of the list, by id.
     #[test]
@@ -2251,7 +2741,7 @@ mod tests {
         assert_eq!(http(&running.url, "GET", &format!("{}status", base(&running.url))).unwrap().0, 200);
         let t = Instant::now();
         stop();
-        assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_millis(300), "{:?}", t.elapsed());
         assert!(info().is_none());
         assert!(!matches!(http(&running.url, "GET", &base(&running.url)), Some((200, ..))));
     }

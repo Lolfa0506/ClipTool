@@ -54,6 +54,12 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("tip_starting", "Startet …", "Starting …"),
     ("tip_error", "Fehler", "Error"),
     ("tip_off", "Aufnahme aus", "Recording off"),
+    ("tip_quitting", "ClipTool wird beendet …", "ClipTool is ending …"),
+    ("folder_unusable", "In diesen Ordner kann nicht gespeichert werden. Wähl einen anderen Speicherort.",
+     "Nothing can be saved to this folder. Choose another one."),
+    ("folder_fallback", "Der Clip-Ordner ist nicht erreichbar. Gespeichert in: {d}", "The clip folder cannot be reached. Saved to: {d}"),
+    ("update_not_started", "Der Installer wurde nicht ausgeführt (Code {e}). ClipTool läuft in der alten Version weiter.",
+     "The installer did not run (code {e}). ClipTool goes on in the old version."),
     ("err_title", "ClipTool – Fehler", "ClipTool – Error"),
     ("hotkey_taken_title", "Hotkey belegt", "Hotkey in use"),
     ("hotkey_taken", "Hotkey „{hk}“ ist schon von einem anderen Programm belegt.",
@@ -193,4 +199,10 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("share_title", "Teilen-Link", "Share link"),
     ("share_too_big", "Der Clip ist zu groß zum Hochladen (höchstens {mb} MB).", "The clip is too big to upload (at most {mb} MB)."),
     ("share_failed", "Hochladen fehlgeschlagen: {e}", "Upload failed: {e}"),
+    // 2.16
+    ("fx_too_many", "Zu viele Effekte: höchstens {n} (davon {s} Sticker und {a} Töne), dazu {t} Texte.",
+     "Too many effects: at most {n} ({s} stickers and {a} sounds among them), plus {t} texts."),
+    ("fx_too_long", "Das sind zu viele Effekte auf einmal. Bitte in zwei Schritten speichern.",
+     "These are too many effects at once. Please save them in two steps."),
+    ("model_loading", "Das Sprachmodell wird gerade schon geladen.", "The speech model is already being downloaded."),
 ];

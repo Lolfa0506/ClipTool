@@ -1,28 +1,32 @@
-//! Performance data while a game is recorded: frame rate and frame times of one monitor, CPU and
-//! GPU load, video memory and GPU temperature. Sampled every 500 ms in the background; the last
-//! 2 hours are kept, so a clip can show a graph of its own time range.
+//! Performance data while a game is recorded: frame rate and frame times, CPU and GPU load, video
+//! memory and GPU temperature. Sampled every 500 ms in the background; what the replay buffer
+//! covers is kept, so a clip can show a graph of its own time range.
 //!
-//! The frame rate comes from DXGI Desktop Duplication. It only tells when the image on the monitor
-//! changed; this module never maps, copies or stores the image itself. So it measures what the
-//! monitor shows, not what the game renders (see `Sample::fps`).
+//! The frame rate of a recorded game window comes from the recording itself: it knows when the game
+//! drew a new picture (`FrameFeed`). Only where a whole monitor is recorded, DXGI Desktop Duplication
+//! tells when the image on it changed (it takes the driver's memory and a second capture; the image
+//! itself is never mapped, copied or stored).
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
-use windows::core::{s, w, Interface, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, FreeLibrary, E_FAIL, FILETIME, HANDLE, HMODULE};
+use windows::core::{w, Interface, PCWSTR};
+use windows::Wdk::Graphics::Direct3D::{
+    D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, D3DKMT_ADAPTER_PERFDATA, D3DKMT_CLOSEADAPTER,
+    D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO, KMTQAITYPE_ADAPTERPERFDATA,
+};
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, FILETIME, HANDLE, HMODULE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
     DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LoadLibraryW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
     QueryPerformanceFrequency, PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W,
@@ -34,8 +38,9 @@ use windows::Win32::System::Threading::{
 };
 
 const INTERVAL: Duration = Duration::from_millis(500);
-/// 2 hours of samples.
-const MAX_SAMPLES: usize = 2 * 60 * 60 * 2;
+/// Samples per second, and how much longer than the buffer they are kept.
+const PER_SECOND: usize = 2;
+const SPARE_SECONDS: usize = 30;
 /// Wait slice for a new screen image, so stop() reacts quickly.
 const ACQUIRE_TIMEOUT_MS: u32 = 100;
 /// A longer pause between two screen updates is an idle screen, not a slow frame.
@@ -46,12 +51,11 @@ const RETRY_MAX: Duration = Duration::from_secs(3);
 /// Wildcard counters only know the instances that existed when they were added.
 const PDH_REFRESH: Duration = Duration::from_secs(10);
 const PROCESS_RETRY: Duration = Duration::from_secs(10);
-const NVML_FALLBACK: PCWSTR = w!("C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll");
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Sample {
-    /// Screen updates per second on the recorded monitor in this interval: 0 when the image did
-    /// not change (static screen), None when desktop duplication did not run the whole interval.
+    /// New pictures per second of the game window (or the recorded monitor) in this interval: 0 when
+    /// nothing changed, None when it was not measured the whole interval.
     pub fps: Option<f32>,
     /// Average and worst time between two screen updates in this interval, milliseconds.
     /// None when there was no update. Pauses over 2 s count for fps but not as frame times.
@@ -66,7 +70,7 @@ pub struct Sample {
     /// Dedicated video memory in use (MB): the GPU using the most, and the game's own.
     pub vram_mb: Option<f32>,
     pub game_vram_mb: Option<f32>,
-    /// GPU temperature (°C, NVIDIA only via NVML).
+    /// GPU temperature (°C).
     pub gpu_temp: Option<f32>,
     /// Every frame time of the interval (ms), for the 1 % low in `summary`. Not serialized.
     #[serde(skip)]
@@ -95,17 +99,18 @@ pub struct PerfSampler {
 }
 
 impl PerfSampler {
-    /// Starts background threads sampling every 500 ms for DXGI output `output_index`
-    /// (outputs of all adapters counted in order, so the outputs of adapter 0 have the same
-    /// numbers as in display.rs) and optionally the game process `game_pid`.
-    /// Never fails: parts that do not work give None.
-    #[allow(dead_code)] // used once recording shows perf graphs
-    pub fn start(output_index: u32, game_pid: Option<u32>) -> PerfSampler {
+    /// Starts background threads sampling every 500 ms, and optionally the game process `game_pid`.
+    /// `output`: count the frames of this DXGI output (outputs of all adapters counted in order, so
+    /// the outputs of adapter 0 have the same numbers as in display.rs); None: they come from `feed`.
+    /// `seconds`: how long samples are kept. Never fails: parts that do not work give None.
+    pub fn start(output: Option<u32>, game_pid: Option<u32>, seconds: u32) -> PerfSampler {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
+            keep: AtomicUsize::new(0),
             samples: Mutex::new(VecDeque::new()),
             frames: Mutex::new(FrameWindow::default()),
         });
+        shared.keep_seconds(seconds);
         let mut threads = Vec::new();
         let s = shared.clone();
         match std::thread::Builder::new().name("perf-sampler".into()).spawn(move || sampler_thread(game_pid, &s)) {
@@ -113,9 +118,9 @@ impl PerfSampler {
             Err(e) => log::warn!("perf: sampler thread not started: {e}"),
         }
         // Without the sampler nobody would take the counted frames.
-        if !threads.is_empty() {
+        if let (Some(index), false) = (output, threads.is_empty()) {
             let s = shared.clone();
-            match std::thread::Builder::new().name("perf-frames".into()).spawn(move || duplication_thread(output_index, &s)) {
+            match std::thread::Builder::new().name("perf-frames".into()).spawn(move || duplication_thread(index, &s)) {
                 Ok(t) => threads.push(t),
                 Err(e) => log::warn!("perf: frame thread not started: {e}"),
             }
@@ -125,16 +130,57 @@ impl PerfSampler {
 
     /// Samples taken at or after `from` (each with its wall-clock time), oldest first.
     /// A sample's time is the end of the 500 ms interval it describes.
-    #[allow(dead_code)] // used once recording shows perf graphs
     pub fn since(&self, from: SystemTime) -> Vec<(SystemTime, Sample)> {
         let samples = self.shared.samples.lock().unwrap_or_else(|e| e.into_inner());
         samples.iter().filter(|(t, _)| *t >= from).cloned().collect()
     }
 
     /// Stops sampling and joins the threads (Drop does the same).
-    #[allow(dead_code)] // used once recording shows perf graphs
     pub fn stop(self) {
         drop(self);
+    }
+
+    /// Where the recording tells its frames.
+    pub fn feed(&self) -> FrameFeed {
+        FrameFeed { shared: self.shared.clone(), last: None }
+    }
+
+    pub fn keep_seconds(&self, seconds: u32) {
+        self.shared.keep_seconds(seconds);
+    }
+}
+
+/// The frames of the recorded window, as the recording sees them.
+pub struct FrameFeed {
+    shared: Arc<Shared>,
+    /// Time of the frame before (µs).
+    last: Option<i64>,
+}
+
+impl FrameFeed {
+    /// A new picture, at `at` µs of the recording.
+    pub fn frame(&mut self, at: i64) {
+        let Some(last) = self.last.replace(at) else {
+            self.shared.set_counting(true);
+            return;
+        };
+        if at <= last {
+            return;
+        }
+        let ms = (at - last) as f32 / 1000.0;
+        let mut w = self.shared.window();
+        w.frames += 1;
+        if ms <= MAX_FRAME_MS {
+            w.times.push(ms);
+        }
+    }
+}
+
+impl Drop for FrameFeed {
+    fn drop(&mut self) {
+        if self.last.is_some() {
+            self.shared.set_counting(false);
+        }
     }
 }
 
@@ -151,7 +197,6 @@ impl Drop for PerfSampler {
 }
 
 /// avg fps, 1 % low fps, worst frame time, avg cpu, avg gpu, max gpu temp over samples.
-#[allow(dead_code)] // used once clips store perf data
 pub fn summary(samples: &[Sample]) -> Summary {
     let mut frames: Vec<f32> = samples.iter().flat_map(|s| s.frames_ms.iter().copied()).collect();
     Summary {
@@ -236,7 +281,7 @@ impl FrameClock {
 /// Screen updates since the last sample, filled by the duplication thread.
 #[derive(Default)]
 struct FrameWindow {
-    /// Desktop duplication is running.
+    /// Frames are being counted.
     active: bool,
     /// It started or stopped during the current interval.
     changed: bool,
@@ -246,6 +291,8 @@ struct FrameWindow {
 
 struct Shared {
     stop: AtomicBool,
+    /// How many samples are kept.
+    keep: AtomicUsize,
     samples: Mutex<VecDeque<(SystemTime, Sample)>>,
     frames: Mutex<FrameWindow>,
 }
@@ -273,7 +320,11 @@ impl Shared {
         self.frames.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn set_duplicating(&self, active: bool) {
+    fn keep_seconds(&self, seconds: u32) {
+        self.keep.store((seconds as usize + SPARE_SECONDS) * PER_SECOND, Ordering::SeqCst);
+    }
+
+    fn set_counting(&self, active: bool) {
         let mut w = self.window();
         w.active = active;
         w.changed = true;
@@ -292,7 +343,8 @@ impl Shared {
 
     fn push(&self, sample: Sample) {
         let mut samples = self.samples.lock().unwrap_or_else(|e| e.into_inner());
-        if samples.len() >= MAX_SAMPLES {
+        let keep = self.keep.load(Ordering::SeqCst);
+        while samples.len() >= keep.max(1) {
             samples.pop_front();
         }
         samples.push_back((SystemTime::now(), sample));
@@ -371,9 +423,9 @@ fn duplication_thread(index: u32, shared: &Shared) {
             }
         };
         last_error = None;
-        shared.set_duplicating(true);
+        shared.set_counting(true);
         let lost = watch(&dup, &mut FrameClock::new(freq), shared);
-        shared.set_duplicating(false);
+        shared.set_counting(false);
         retry = if lost { RETRY_MIN } else { RETRY_MAX };
     }
 }
@@ -588,64 +640,43 @@ unsafe fn counter_array(counter: isize) -> Option<Vec<(String, f64)>> {
     )
 }
 
-type NvmlInit = unsafe extern "C" fn() -> i32;
-type NvmlHandleByIndex = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
-type NvmlTemperature = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
-type NvmlShutdown = unsafe extern "C" fn() -> i32;
+/// Temperature of the first graphics card, as Windows' own task manager reads it. (Not through the
+/// card maker's library: NVIDIA's takes 20 MB, which stay for ever.)
+struct GpuTemp(u32);
 
-struct Library(HMODULE);
-
-impl Drop for Library {
-    fn drop(&mut self) {
+impl GpuTemp {
+    fn open() -> Option<GpuTemp> {
         unsafe {
-            let _ = FreeLibrary(self.0);
-        }
-    }
-}
-
-/// NVIDIA management library, loaded at runtime for the GPU temperature.
-struct Nvml {
-    device: *mut c_void,
-    temperature: NvmlTemperature,
-    shutdown: NvmlShutdown,
-    _lib: Library,
-}
-
-impl Nvml {
-    fn load() -> Option<Nvml> {
-        unsafe {
-            // System32 only, never a nvml.dll from the working directory.
-            let lib = LoadLibraryExW(w!("nvml.dll"), HANDLE::default(), LOAD_LIBRARY_SEARCH_SYSTEM32)
-                .or_else(|_| LoadLibraryW(NVML_FALLBACK))
-                .ok()
-                .map(Library)?;
-            let init: NvmlInit = std::mem::transmute(GetProcAddress(lib.0, s!("nvmlInit_v2"))?);
-            let by_index: NvmlHandleByIndex = std::mem::transmute(GetProcAddress(lib.0, s!("nvmlDeviceGetHandleByIndex_v2"))?);
-            let temperature: NvmlTemperature = std::mem::transmute(GetProcAddress(lib.0, s!("nvmlDeviceGetTemperature"))?);
-            let shutdown: NvmlShutdown = std::mem::transmute(GetProcAddress(lib.0, s!("nvmlShutdown"))?);
-            if init() != 0 {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+            let luid = factory.EnumAdapters1(0).ok()?.GetDesc1().ok()?.AdapterLuid;
+            let mut o = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: luid, hAdapter: 0 };
+            if D3DKMTOpenAdapterFromLuid(&mut o).is_err() || o.hAdapter == 0 {
                 return None;
             }
-            // From here Drop shuts NVML down again.
-            let mut nvml = Nvml { device: std::ptr::null_mut(), temperature, shutdown, _lib: lib };
-            if by_index(0, &mut nvml.device) != 0 || nvml.device.is_null() {
-                return None;
-            }
-            Some(nvml)
+            let t = GpuTemp(o.hAdapter);
+            t.read().is_some().then_some(t)
         }
     }
 
-    fn temperature(&self) -> Option<f32> {
-        let mut t = 0u32;
-        // Sensor 0 = NVML_TEMPERATURE_GPU.
-        (unsafe { (self.temperature)(self.device, 0, &mut t) } == 0).then_some(t as f32)
+    /// °C
+    fn read(&self) -> Option<f32> {
+        let mut data = D3DKMT_ADAPTER_PERFDATA::default();
+        let mut q = D3DKMT_QUERYADAPTERINFO {
+            hAdapter: self.0,
+            Type: KMTQAITYPE_ADAPTERPERFDATA,
+            pPrivateDriverData: &mut data as *mut _ as *mut c_void,
+            PrivateDriverDataSize: std::mem::size_of::<D3DKMT_ADAPTER_PERFDATA>() as u32,
+        };
+        // In tenths of a degree; 0 if the card does not tell.
+        let ok = unsafe { D3DKMTQueryAdapterInfo(&mut q) }.is_ok();
+        (ok && data.Temperature > 0 && data.Temperature < 2000).then(|| data.Temperature as f32 / 10.0)
     }
 }
 
-impl Drop for Nvml {
+impl Drop for GpuTemp {
     fn drop(&mut self) {
         unsafe {
-            (self.shutdown)();
+            let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: self.0 });
         }
     }
 }
@@ -658,12 +689,12 @@ fn sampler_thread(pid: Option<u32>, shared: &Shared) {
     let mut process_tried = Instant::now();
     let mut gpu = GpuQuery::open(pid.is_some());
     let mut gpu_opened = Instant::now();
-    let nvml = Nvml::load();
+    let temp = GpuTemp::open();
     if gpu.is_none() {
         log::info!("perf: GPU performance counters not available");
     }
-    if nvml.is_none() {
-        log::info!("perf: NVML not available, no GPU temperature");
+    if temp.is_none() {
+        log::info!("perf: no GPU temperature");
     }
 
     let mut cpu_prev = cpu_times();
@@ -721,7 +752,7 @@ fn sampler_thread(pid: Option<u32>, shared: &Shared) {
             game_gpu: values.as_ref().and_then(|v| v.game_gpu),
             vram_mb: values.as_ref().and_then(|v| v.vram_mb),
             game_vram_mb: values.as_ref().and_then(|v| v.game_vram_mb),
-            gpu_temp: nvml.as_ref().and_then(Nvml::temperature),
+            gpu_temp: temp.as_ref().and_then(GpuTemp::read),
             frames_ms: frames_ms.into(),
         });
     }
@@ -884,7 +915,7 @@ mod tests {
     fn perf_sampler_live() {
         let _turn = crate::util::audio_test_turn();
         let started = SystemTime::now();
-        let sampler = PerfSampler::start(0, Some(std::process::id()));
+        let sampler = PerfSampler::start(Some(0), Some(std::process::id()), 60);
         // Keep this process a bit busy so its CPU share is not 0.
         let until = Instant::now() + Duration::from_secs(3);
         let mut x = 0u64;

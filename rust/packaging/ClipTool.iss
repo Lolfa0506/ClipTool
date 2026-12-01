@@ -56,13 +56,19 @@ Source: "LIZENZEN.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
+; (Only at the installation: an update must not bring back what the user has removed or turned off.)
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon; Check: FirstTime
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; \
-    ValueData: """{app}\{#AppExe}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
+    ValueData: """{app}\{#AppExe}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart; Check: FirstTime
 
 [Run]
+; ffmpeg is big. Windows keeps it compressed on the disk and unpacks what is needed while it loads (as it
+; does with its own programs): less than half the space, and it starts as fast. Does nothing on other
+; file systems than NTFS.
+Filename: "{sys}\compact.exe"; Parameters: "/c /i /q /exe:xpress16k ""{app}\ffmpeg\ffmpeg.exe"" ""{app}\{#AppExe}"""; \
+    Flags: runhidden; StatusMsg: "Platz sparen …"
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 ; In-app update (/UPDATE=1, silent): start the new version again, as the normal user.
 Filename: "{app}\{#AppExe}"; Parameters: "--updated"; Flags: nowait runasoriginaluser; Check: IsUpdate
@@ -74,6 +80,7 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM {#AppExe}"; Flags: runhid
 ; Settings, logs, thumbnails and the replay buffer. Saved clips in the Videos folder stay.
 Type: filesandordirs; Name: "{userappdata}\{#AppName}"
 Type: filesandordirs; Name: "{localappdata}\{#AppName}"
+Type: filesandordirs; Name: "{localappdata}\app.cliptool.desktop"
 
 [Code]
 const
@@ -87,6 +94,15 @@ var
 function IsUpdate: Boolean;
 begin
   Result := ExpandConstant('{param:UPDATE|0}') = '1';
+end;
+
+{ Not an update: neither the one of ClipTool itself nor one that runs without a window (winget). }
+function FirstTime: Boolean;
+var
+  Key: String;
+begin
+  Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F0C2B7E-8E4B-4D47-9A0B-6C1D3B5E2A91}_is1';
+  Result := not IsUpdate and not (WizardSilent and (RegKeyExists(HKCU, Key) or RegKeyExists(HKLM, Key)));
 end;
 
 function HasVersion(Root: Integer; Key: String): Boolean;

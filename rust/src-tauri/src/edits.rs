@@ -5,23 +5,32 @@
 //! the speed, backwards and zoom effects; every segment is its own seeked input (so nothing is
 //! buffered in memory), gets its zoom, speed and direction, and the segments are joined again.
 //! Texts and stickers are drawn on the joined video, sound effects mixed into its sound, all at
-//! the times they end up at after the speed changes.
+//! the times they end up at after the speed changes. Pictures that play backwards are turned
+//! round before, in short pieces: that takes every picture of a piece into memory.
 
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::exports::{probe, Probe};
-use crate::i18n::t;
-use crate::util::{hidden_command, input};
-use crate::watermark::Mark;
+use crate::exports::{decoder_args, finish, graph_args, output, probe, Probe, STOPPED};
+use crate::i18n::{t, tf};
+use crate::util::{background_command, input};
+use crate::watermark::{Mark, Work};
 
+/// Most effects, not counting the texts.
 pub const MAX_EFFECTS: usize = 60;
+/// Most texts (subtitles).
+pub const MAX_TEXTS: usize = 1000;
 const MAX_TEXT: usize = 300;
 const MAX_STICKERS: usize = 12;
 const MAX_SOUNDS: usize = 24;
-/// Longest stretch that plays backwards (ffmpeg keeps it in memory).
+/// Longest stretch that plays backwards.
 const MAX_REVERSE: f64 = 10.0;
+/// It is turned round in pieces: at most this long, with pictures that take at most this much memory.
+const MAX_PIECE: f64 = 0.5;
+const MAX_PIECE_BYTES: f64 = 256e6;
+/// Most characters that ffmpeg is started with (Windows allows 32767).
+const MAX_COMMAND: usize = 30_000;
 /// Shortest effect and shortest segment, in seconds.
 const MIN_LEN: f64 = 0.1;
 
@@ -114,11 +123,24 @@ fn safe_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 80 && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && !s.starts_with('.')
 }
 
+/// Err if there are more effects than can be rendered (nothing is left out silently).
+fn check_count(effects: &[Effect]) -> Result<(), String> {
+    let count = |f: &dyn Fn(&Effect) -> bool| effects.iter().filter(|e| f(e)).count();
+    let texts = count(&|e| matches!(e, Effect::Text { .. }));
+    let stickers = count(&|e| matches!(e, Effect::Sticker { .. }));
+    let sounds = count(&|e| matches!(e, Effect::Sound { .. }));
+    if texts > MAX_TEXTS || effects.len() - texts > MAX_EFFECTS || stickers > MAX_STICKERS || sounds > MAX_SOUNDS {
+        return Err(tf("fx_too_many", &[("n", &MAX_EFFECTS.to_string()), ("s", &MAX_STICKERS.to_string()),
+                                       ("a", &MAX_SOUNDS.to_string()), ("t", &MAX_TEXTS.to_string())]));
+    }
+    Ok(())
+}
+
 /// Valid effects only, clamped to the clip: ranges inside [0, dur], sane factors, short texts.
 pub fn sanitize(effects: &[Effect], dur: f64) -> Vec<Effect> {
     let mut out = Vec::new();
     let (mut stickers, mut sounds) = (0, 0);
-    for e in effects.iter().take(MAX_EFFECTS) {
+    for e in effects {
         if let Effect::Sound { at, sound, volume } = e {
             let ok = SOUNDS.contains(&sound.as_str()) || sound.strip_prefix("file:").map(safe_name).unwrap_or(false);
             if ok && at.is_finite() && *at >= 0.0 && *at < dur && sounds < MAX_SOUNDS {
@@ -273,13 +295,12 @@ pub fn builtin_sound(ffmpeg: &Path, name: &str, out: &Path) -> Result<(), String
                      afade=t=out:st=0.45:d=0.45".to_string(),
         other => return Err(format!("unknown sound {other}")),
     };
-    let ok = hidden_command(ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", &src, "-ac", "2", "-c:a", "pcm_s16le"])
-        .arg(out)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if ok { Ok(()) } else { Err(format!("sound {name} failed")) }
+    let made = output(
+        background_command(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", &src, "-ac", "2", "-c:a", "pcm_s16le", "-f", "wav"])
+            .arg(out),
+    )?;
+    if made.status.success() { Ok(()) } else { Err(format!("sound {name} failed")) }
 }
 
 /// The file of a sound effect: built-in ones are made once into `assets`\sfx, own ones are there.
@@ -292,24 +313,150 @@ pub fn sound_file(ffmpeg: &Path, assets: &Path, sound: &str) -> Result<PathBuf, 
     }
     let p = dir.join(format!("builtin-{sound}.wav"));
     if !p.is_file() {
-        builtin_sound(ffmpeg, sound, &p)?;
+        // (Two edits at once may both make it: the one that is later takes the other's.)
+        finish(&p, |tmp| builtin_sound(ffmpeg, sound, tmp)).or_else(|e| if p.is_file() { Ok(()) } else { Err(e) })?;
     }
     Ok(p)
 }
 
+/// The times of the pictures from `from` (seconds) on, for about `len` seconds, as seen from there. Those of
+/// the keyframe's pictures before it are negative. Nothing is decoded for that.
+fn frame_times(ffmpeg: &Path, src: &Path, from: f64, len: f64) -> Result<Vec<f64>, String> {
+    let out = output(
+        background_command(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-ss", &format!("{from:.3}"), "-t", &format!("{:.3}", len + 1.0)])
+            .args(input(src))
+            .args(["-map", "0:v:0", "-c", "copy", "-copypriorss", "1", "-f", "framecrc", "-"]),
+    )?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let tb = text.lines().find_map(|l| l.strip_prefix("#tb 0: ")).and_then(|b| {
+        let (a, b) = b.trim().split_once('/')?;
+        Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?)
+    });
+    let Some(tb) = tb.filter(|_| out.status.success()) else { return Ok(Vec::new()) };
+    // "stream, dts, pts, duration, size, checksum"
+    let mut times: Vec<f64> = text.lines().filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split(',').nth(2)?.trim().parse::<i64>().ok()).map(|t| t as f64 * tb).collect();
+    times.sort_by(|a, b| a.total_cmp(b));
+    Ok(times)
+}
+
+/// A piece of a stretch that plays backwards: where its pictures start and end in the clip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Piece {
+    start: f64,
+    /// Counted from its first picture on (that is how ffmpeg counts `-t`).
+    len: f64,
+    /// How long it plays.
+    shown: f64,
+}
+
+/// What a stretch that plays backwards looks like, turned round already.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Back {
+    /// List of its pieces (for ffmpeg), in the working folder.
+    list: String,
+    /// The time of its last picture, from its start on.
+    last: f64,
+}
+
+/// What is left of a time when it is written with three decimals, as for ffmpeg.
+fn round_ms(t: f64) -> f64 {
+    (t * 1000.0).round() / 1000.0
+}
+
+/// `s` in pieces of at most `size` pictures at the `times` (see `frame_times`), in the order they play, so the
+/// last one first, and the time of its last picture. `open`: it lasts to the end of the clip, whatever that
+/// is. The borders are between two pictures, so none is in two pieces or in none.
+fn pieces(s: &Segment, times: &[f64], size: usize, open: bool) -> (Vec<Piece>, f64) {
+    // What ffmpeg takes for "-ss start -t length": from the first picture on that is not before the start.
+    let (start, len) = (round_ms(s.start), round_ms(s.end - s.start));
+    let Some(a) = times.iter().position(|t| *t >= -1e-6) else { return (Vec::new(), 0.0) };
+    let n = times[a..].iter().take_while(|t| open || **t - times[a] < len - 1e-6).count();
+    let count = n.div_ceil(size);
+    let t = |i: usize| times.get(a + i).copied().unwrap_or(times[a + n - 1] + 1.0);
+    let border = |i: usize| (times[a + i - 1] + t(i)) / 2.0;
+    let out = (0..count).rev().map(|k| {
+        let (i, j) = (n * k / count, n * (k + 1) / count);
+        // The pictures change their order, the times they show at do not.
+        let shown = t(n - i) - t(n - j);
+        Piece { start: start + if k == 0 { 0.0 } else { border(i) }, len: border(j) - t(i), shown }
+    }).collect();
+    (out, times[a + n - 1] - times[a])
+}
+
+/// How many pictures of a video a piece has at most.
+fn piece_size(p: &Probe) -> usize {
+    let room = MAX_PIECE_BYTES / (p.width as f64 * p.height as f64 * 1.5).max(1.0);
+    (p.fps.parse().unwrap_or(60.0) * MAX_PIECE).min(room).max(4.0) as usize
+}
+
+/// The pictures of every segment that plays backwards, turned round piece by piece, each by a run of its own, into
+/// lossless files in `work`. (As pieces of the one run that makes the result, every one of them would keep some
+/// pictures in memory from the beginning to its turn.) None: the segment is short, or this does not work here.
+fn backwards(ffmpeg: &Path, src: &Path, p: &Probe, segs: &[Segment], work: &Path) -> Result<Vec<Option<Back>>, String> {
+    segs.iter().enumerate().map(|(i, s)| {
+        if !s.reverse {
+            return Ok(None);
+        }
+        match turn_round(ffmpeg, src, p, s, i, i + 1 == segs.len(), work) {
+            Err(e) if e != STOPPED => {
+                log::warn!("edit: backwards in memory ({e})"); // (an ffmpeg without x264, a full drive)
+                Ok(None)
+            }
+            r => r,
+        }
+    }).collect()
+}
+
+fn turn_round(ffmpeg: &Path, src: &Path, p: &Probe, s: &Segment, seg: usize, open: bool, work: &Path) -> Result<Option<Back>, String> {
+    let (all, last) = pieces(s, &frame_times(ffmpeg, src, s.start, s.end - s.start)?, piece_size(p), open);
+    if all.len() < 2 {
+        return Ok(None);
+    }
+    let mut list = String::new();
+    for (k, piece) in all.iter().enumerate() {
+        let name = format!("back{seg}-{k}.mp4");
+        let out = output(
+            background_command(ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-filter_threads", "2", "-threads", "2", "-an"])
+                .args(["-ss", &format!("{:.6}", piece.start), "-t", &format!("{:.6}", piece.len)])
+                .args(input(src))
+                // Every picture with the time it has: nothing is rounded to a frame rate.
+                .args(["-map", "0:v:0", "-vf", "setpts=PTS-STARTPTS,format=yuv420p,reverse", "-fps_mode", "passthrough", "-enc_time_base", "filter"])
+                .args(["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-threads", "2", &name])
+                .current_dir(work),
+        )?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("ffmpeg").to_string());
+        }
+        list += &format!("file {name}\nduration {:.6}\n", piece.shown);
+    }
+    let name = format!("back{seg}.txt");
+    std::fs::write(work.join(&name), list).map_err(|e| e.to_string())?;
+    Ok(Some(Back { list: name, last }))
+}
+
 /// The filter graph. Inputs 0..n are the segments, then one per sticker (looped picture), then
-/// one per sound. Text k is read from "t{k}.txt" and drawn with `font` (both relative to
+/// one per sound, then one for each of `back` (the pictures of a segment, backwards).
+/// Text k is read from "t{k}.txt" and drawn with `font` (both relative to
 /// ffmpeg's working folder, so no path needs escaping).
-pub(crate) fn graph(p: &Probe, segs: &[Segment], effects: &[Effect], font: &str, mix: Option<AudioMix>, mark: Option<&Mark>) -> String {
+pub(crate) fn graph(p: &Probe, segs: &[Segment], back: &[Option<Back>], effects: &[Effect], font: &str, mix: Option<AudioMix>, mark: Option<&Mark>) -> String {
     let fps = &p.fps;
     let fpsv: f64 = fps.parse().unwrap_or(60.0);
     let mut f = String::new();
+    let mut turned = segs.len() + effects.iter().filter(|e| matches!(e, Effect::Sticker { .. } | Effect::Sound { .. })).count();
     for (i, s) in segs.iter().enumerate() {
-        f += &format!("[{i}:v:0]setpts=PTS-STARTPTS,format=yuv420p");
+        let back = back.get(i).and_then(Option::as_ref);
+        f += &format!("[{}:v:0]setpts=PTS-STARTPTS,format=yuv420p", if back.is_some() { turned } else { i });
+        turned += back.is_some() as usize;
         if let Some((zs, ze, factor, x, y)) = s.zoom {
             // Ramp 0..1 over the first and last `r` seconds of the zoom (smoothstep), in clip time.
             let r = ((ze - zs) / 3.0).clamp(0.01, 0.3);
-            let tt = format!("({:.4}+on/{fpsv})", s.start);
+            let tt = match back {
+                Some(b) => format!("({:.4}+({}-on)/{fpsv})", s.start, (b.last * fpsv).round()),
+                None => format!("({:.4}+on/{fpsv})", s.start),
+            };
             // zoompan passes the input timestamps through: give it frame numbers at the clip's
             // rate before, and count the frames again after it.
             f += &format!(
@@ -320,7 +467,7 @@ pub(crate) fn graph(p: &Probe, segs: &[Segment], effects: &[Effect], font: &str,
                 p.height
             );
         }
-        if s.reverse {
+        if s.reverse && back.is_none() {
             f += ",reverse";
         }
         if (s.speed - 1.0).abs() > 0.001 {
@@ -467,6 +614,14 @@ pub(crate) fn copy_font(work: &Path) -> String {
 #[allow(clippy::too_many_arguments)]
 pub fn render(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, effects: &[Effect], mix: Option<AudioMix>,
               mark: Option<&Mark>, assets: &Path) -> Result<(), String> {
+    render_as(ffmpeg, video_args, src, dst, effects, mix, mark, assets, true)
+}
+
+/// `in_pieces`: see `backwards` (without it, what plays backwards is in memory as a whole).
+#[allow(clippy::too_many_arguments)]
+fn render_as(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, effects: &[Effect], mix: Option<AudioMix>,
+             mark: Option<&Mark>, assets: &Path, in_pieces: bool) -> Result<(), String> {
+    check_count(effects)?;
     let p = probe(ffmpeg, src)?;
     let effects = sanitize(effects, p.duration);
     let mix = mix.and_then(AudioMix::clean).filter(|_| p.audio_tracks >= 3);
@@ -474,13 +629,13 @@ pub fn render(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, effe
         return Err(t("fx_none").into());
     }
     let segs = segments(&effects, p.duration);
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let work = std::env::temp_dir().join(format!("ClipTool-Edit-{}-{stamp}", std::process::id()));
-    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-    let result = (|| {
-        let font = copy_font(&work);
+    let dir = Work::new("Edit")?;
+    let work = dir.0.as_path();
+    let back = if in_pieces { backwards(ffmpeg, src, &p, &segs, work)? } else { Vec::new() };
+    finish(dst, |dst| {
+        let font = copy_font(work);
         if let Some(m) = mark {
-            m.prepare(&work)?;
+            m.prepare(work)?;
         }
         let mut k = 0;
         for e in &effects {
@@ -490,7 +645,9 @@ pub fn render(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, effe
             }
         }
         let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y"].map(String::from).to_vec();
+        let threads = decoder_args(segs.len());
         for (i, s) in segs.iter().enumerate() {
+            args.extend(threads.iter().cloned());
             if s.start > 0.0005 {
                 args.extend(["-ss".into(), format!("{:.3}", s.start)]);
             }
@@ -513,30 +670,37 @@ pub fn render(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, effe
             std::fs::copy(&from, work.join(format!("x{j}.{ext}"))).map_err(|e| e.to_string())?;
             args.extend(input(Path::new(&format!("x{j}.{ext}"))));
         }
+        for b in back.iter().flatten() {
+            args.extend(["-threads", "2", "-protocol_whitelist", "file", "-format_whitelist", "concat,mov", "-f", "concat", "-i", &b.list].map(String::from));
+        }
         let has_audio = p.audio || effects.iter().any(|e| matches!(e, Effect::Sound { .. }));
-        args.extend(["-filter_complex".into(), graph(&p, &segs, &effects, &font, mix, mark), "-map".into(), "[vout]".into()]);
+        args.extend(graph_args(work, &graph(&p, &segs, &back, &effects, &font, mix, mark))?);
+        args.extend(["-map".into(), "[vout]".into()]);
         if has_audio {
             args.extend(["-map".into(), "[aout]".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
         }
         args.extend(video_args.iter().cloned());
         args.extend(["-movflags".into(), "+faststart".into(), dst.to_string_lossy().into_owned()]);
-        let out = hidden_command(ffmpeg).args(&args).current_dir(&work).output().map_err(|e| e.to_string())?;
-        if out.status.success() && dst.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        // (Up to two quotes and a space go with each of them.)
+        if args.iter().map(|a| a.encode_utf16().count() + 3).sum::<usize>() > MAX_COMMAND {
+            return Err(t("fx_too_long").into());
+        }
+        let out = output(background_command(ffmpeg).args(&args).current_dir(work))?;
+        if out.status.success() {
             Ok(())
         } else {
-            let _ = std::fs::remove_file(dst);
             let err = String::from_utf8_lossy(&out.stderr);
             log::warn!("edit render failed: {err}");
             Err(err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("ffmpeg").to_string())
         }
-    })();
-    let _ = std::fs::remove_dir_all(&work);
-    result
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::{hidden_command, stoppable};
+    use std::sync::atomic::AtomicBool;
 
     fn slow(a: f64, b: f64, s: f64) -> Effect {
         Effect::Slow { start: a, end: b, speed: s, ramp: false }
@@ -698,5 +862,184 @@ mod tests {
         } else {
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Every picture (time and checksum) and the sound (checksum) of a video.
+    fn content(ff: &Path, p: &Path) -> (Vec<String>, String) {
+        let run = |a: &[&str]| String::from_utf8_lossy(&hidden_command(ff).args(["-v", "error", "-i"]).arg(p).args(a).output().unwrap().stdout).to_string();
+        let frames = run(&["-map", "0:v", "-f", "framemd5", "-"]).lines().filter(|l| !l.starts_with('#')).map(String::from).collect();
+        (frames, run(&["-map", "0:a?", "-f", "md5", "-"]))
+    }
+
+    /// A test clip with B-frames, a keyframe every 2 s and a picture that is never the same twice.
+    fn clip(ff: &Path, p: &Path, fps: &str, secs: &str, extra: &[&str]) {
+        assert!(hidden_command(ff)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", &format!("testsrc2=s=320x180:r={fps}:d={secs}"), "-f", "lavfi", "-i",
+                   &format!("aevalsrc='0.5*sin(2*PI*(200+60*t)*t)':s=48000:d={secs}"), "-c:v", "libx264", "-preset", "veryfast", "-force_key_frames",
+                   "expr:gte(t,n_forced*2)", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .args(extra).arg(p).status().unwrap().success());
+    }
+
+    #[test]
+    fn pieces_take_every_picture_once() {
+        let seg = |start, end| Segment { start, end, speed: 1.0, reverse: true, zoom: None };
+        // 60 pictures per second, the first one 5 ms after the start of the stretch; some before and after it.
+        let times: Vec<f64> = (-30..330).map(|i| 0.005 + i as f64 / 60.0).collect();
+        let (all, last) = pieces(&seg(1.0, 5.0), &times, 50, false);
+        assert_eq!(all.len(), 5);
+        assert!((last - 239.0 / 60.0).abs() < 1e-9, "{last}");
+        assert!(all.windows(2).all(|w| w[0].start > w[1].start), "the last one first: {all:?}");
+        assert_eq!(all[4].start, 1.0);
+        let mut seen = Vec::new();
+        for p in &all {
+            let first = times.iter().position(|t| 1.0 + t >= p.start - 1e-9).unwrap();
+            let taken = times[first..].iter().take_while(|t| **t - times[first] < p.len).count();
+            assert_eq!(taken, 48, "{p:?}");
+            assert!((p.shown - 0.8).abs() < 1e-9, "{p:?}");
+            seen.extend(first..first + taken);
+        }
+        seen.sort();
+        assert_eq!(seen, (30..270).collect::<Vec<_>>());
+        // To the end of the clip: all there is, however long that is said to be.
+        let (all, last) = pieces(&seg(1.0, 3.0), &times, 50, true);
+        assert!((last - 329.0 / 60.0).abs() < 1e-9 && all[0].len > 0.8, "{all:?}");
+        // Nothing known about the pictures; none there.
+        assert!(pieces(&seg(1.0, 5.0), &[], 50, false).0.is_empty());
+        assert!(pieces(&seg(1.0, 5.0), &times[..20], 50, false).0.is_empty());
+        // Half a second, less of large pictures.
+        let video = |width, height, fps: &str| Probe { duration: 9.0, width, height, audio: true, audio_tracks: 1, fps: fps.into(), sample_rate: 48000 };
+        assert_eq!(piece_size(&video(1920, 1080, "60")), 30);
+        assert_eq!(piece_size(&video(2560, 1440, "144")), 46);
+        assert_eq!(piece_size(&video(3840, 2160, "60")), 20);
+        assert_eq!(piece_size(&video(15360, 8640, "60")), 4);
+        assert_eq!(piece_size(&video(0, 0, "x")), 30);
+    }
+
+    /// Backwards in pieces gives the same pictures, times and sound as all at once, also with odd times and
+    /// frame rates, zoom, other speeds and at the end of the clip. Skipped without ffmpeg.
+    #[test]
+    fn backwards_in_pieces_is_the_same() {
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        let dir = std::env::temp_dir().join(format!("cliptool-back-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let args: Vec<String> = ["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p"].map(String::from).to_vec();
+        let back = |start, end| Effect::Reverse { start, end };
+        for (fps, extra, which) in [
+            ("60", &[][..], 0..4),
+            ("60000/1001", &["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"], 1..3),
+            ("144", &["-bf", "3"], 1..2),
+            ("30", &["-bf", "0", "-output_ts_offset", "0.4", "-pix_fmt", "yuv420p10le"], 1..3),
+            ("60", &["-c:v", "libsvtav1", "-preset", "12", "-svtav1-params", "lp=2"], 1..2),
+        ] {
+            let src = dir.join("src.mp4");
+            let _ = std::fs::remove_file(&src);
+            clip(&ff, &src, fps, "5.3", extra);
+            for (i, effects) in [
+                vec![back(1.0, 4.5)],
+                vec![back(1.234, 4.177), zoom(2.0, 5.0)],
+                vec![back(0.0, 2.2), back(3.013, 5.3), zoom(2.5, 5.3), text(1.0, 4.0, "Hi")],
+                vec![back(0.517, 3.0), Effect::Slow { start: 1.5, end: 4.0, speed: 0.5, ramp: true }],
+            ].into_iter().enumerate().filter(|e| which.contains(&e.0)) {
+                let p = probe(&ff, &src).unwrap();
+                let segs = segments(&sanitize(&effects, p.duration), p.duration);
+                let work = Work::new("back-test").unwrap();
+                let back = backwards(&ff, &src, &p, &segs, &work.0).unwrap();
+                assert!(back.iter().zip(&segs).all(|(b, s)| b.is_some() == (s.reverse && s.end - s.start > 0.55)), "{fps} {i}: {back:?}");
+                let (old, new) = (dir.join("old.mp4"), dir.join("new.mp4"));
+                render_as(&ff, &args, &src, &old, &effects, None, None, &dir, false).unwrap();
+                render(&ff, &args, &src, &new, &effects, None, None, &dir).unwrap();
+                let (a, b) = (content(&ff, &old), content(&ff, &new));
+                assert_eq!(a.0.len(), b.0.len(), "{fps} {i}: pictures");
+                for (x, y) in a.0.iter().zip(&b.0) {
+                    assert_eq!(x, y, "{fps} {i}");
+                }
+                assert!(!a.1.is_empty() && a.1 == b.1, "{fps} {i}: sound");
+                std::fs::remove_file(old).unwrap();
+                std::fs::remove_file(new).unwrap();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn says_when_there_are_too_many() {
+        let many = |n: usize, e: Effect| vec![e; n];
+        let sticker = Effect::Sticker { start: 0.0, end: 1.0, image: "a.png".into(), x: 0.5, y: 0.5, size: 0.3 };
+        let sound = Effect::Sound { at: 1.0, sound: "hit".into(), volume: 1.0 };
+        for (n, e) in [(MAX_EFFECTS, zoom(0.0, 1.0)), (MAX_TEXTS, text(0.0, 1.0, "x")), (MAX_STICKERS, sticker), (MAX_SOUNDS, sound)] {
+            assert_eq!(check_count(&many(n, e.clone())), Ok(()), "{e:?}");
+            assert!(check_count(&many(n + 1, e.clone())).is_err(), "{e:?}");
+        }
+        // Texts do not count towards the effects, and none of them is left out.
+        let mut all = many(200, text(0.0, 1.0, "x"));
+        all.extend(many(MAX_EFFECTS, zoom(0.0, 1.0)));
+        assert_eq!(check_count(&all), Ok(()));
+        assert_eq!(sanitize(&all, 5.0).len(), 200 + MAX_EFFECTS);
+        // Allowed, but more pieces than fit into a command: said in our own words, and nothing is left behind.
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        let dir = std::env::temp_dir().join(format!("cliptool-long-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        assert!(hidden_command(&ff).args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=64x36:r=5:d=120", "-c:v", "libx264",
+                                         "-preset", "ultrafast", "-pix_fmt", "yuv420p"]).arg(&src).status().unwrap().success());
+        let ramps: Vec<Effect> = (0..MAX_EFFECTS).map(|i| Effect::Slow { start: i as f64 * 2.0, end: i as f64 * 2.0 + 1.5, speed: 0.5, ramp: true }).collect();
+        let args = ["-c:v".to_string(), "libx264".to_string()];
+        assert_eq!(render(&ff, &args, &src, &dir.join("out.mp4"), &ramps, None, None, &dir), Err(t("fx_too_long").to_string()));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As many subtitles as a long clip has (their filter graph alone is too long for a command), all of them drawn.
+    /// Nothing but the result stays behind. Skipped without ffmpeg.
+    #[test]
+    fn renders_many_texts() {
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        let dir = std::env::temp_dir().join(format!("cliptool-texts-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        assert!(hidden_command(&ff).args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=160x90:r=10:d=40", "-c:v", "libx264",
+                                         "-preset", "ultrafast", "-pix_fmt", "yuv420p"]).arg(&src).status().unwrap().success());
+        let texts: Vec<Effect> = (0..200).map(|k| text(k as f64 * 0.2, k as f64 * 0.2 + 0.2, &format!("MMM {k}"))).collect();
+        let p = probe(&ff, &src).unwrap();
+        let g = graph(&p, &segments(&texts, p.duration), &[], &texts, "fontfile=font.ttf", None, None);
+        assert!(g.len() > 40_000, "{}", g.len());
+        let args: Vec<String> = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"].map(String::from).to_vec();
+        let dst = dir.join("out.mp4");
+        render(&ff, &args, &src, &dst, &texts, None, None, &dir).unwrap();
+        // Text (bright) at the bottom in the middle of every one, in its second picture (it fades in).
+        let out = hidden_command(&ff).args(["-v", "error", "-i"]).arg(&dst)
+            .args(["-vf", "crop=100:20:30:68,format=gray", "-f", "rawvideo", "-"]).output().unwrap().stdout;
+        let frames: Vec<&[u8]> = out.chunks_exact(2000).collect();
+        assert_eq!(frames.len(), 400);
+        let bare = frames.iter().skip(1).step_by(2).filter(|f| f.iter().filter(|v| **v > 120).count() < 20).count();
+        assert_eq!(bare, 0, "pictures without text");
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["out.mp4", "src.mp4"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Told to stop: exactly that comes back, and no file stays behind.
+    #[test]
+    fn stops() {
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let dir = std::env::temp_dir().join(format!("cliptool-edit-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        clip(&ff, &src, "30", "6", &[]);
+        let effects = [slow(0.0, 6.0, 0.25), Effect::Reverse { start: 1.0, end: 5.0 }];
+        // Slow enough to be stopped in the middle.
+        let args: Vec<String> = ["-c:v", "libx264", "-preset", "placebo", "-threads", "1"].map(String::from).to_vec();
+        let t = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let r = stoppable(&STOP, || render(&ff, &args, &src, &dir.join("out.mp4"), &effects, None, None, &dir));
+        t.join().unwrap();
+        assert_eq!(r, Err("stopped".to_string()));
+        let left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, ["src.mp4"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

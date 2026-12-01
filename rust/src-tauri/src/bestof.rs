@@ -115,13 +115,24 @@ fn done_file() -> PathBuf {
     config::app_dir().join("bestof.json")
 }
 
+/// Done in this run of the app (should the file not be writable).
+static DONE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 pub fn is_done(week: &str) -> bool {
-    std::fs::read_to_string(done_file()).ok().and_then(|s| serde_json::from_str::<Done>(&s).ok())
+    if DONE.lock().unwrap().iter().any(|w| w == week) {
+        return true;
+    }
+    let done = std::fs::read_to_string(done_file()).ok().and_then(|s| serde_json::from_str::<Done>(&s).ok())
         .map(|d| d.weeks.iter().any(|w| w == week))
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if done {
+        DONE.lock().unwrap().push(week.to_string()); // (asked every minute)
+    }
+    done
 }
 
 pub fn mark_done(week: &str) {
+    DONE.lock().unwrap().push(week.to_string());
     let mut d: Done = std::fs::read_to_string(done_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     if !d.weeks.iter().any(|w| w == week) {
         d.weeks.push(week.to_string());
@@ -129,7 +140,7 @@ pub fn mark_done(week: &str) {
     let keep = d.weeks.len().saturating_sub(20);
     d.weeks.drain(..keep);
     let _ = std::fs::create_dir_all(config::app_dir());
-    let _ = std::fs::write(done_file(), serde_json::to_string_pretty(&d).unwrap_or_default());
+    let _ = crate::util::write_atomic(&done_file(), serde_json::to_string_pretty(&d).unwrap_or_default().as_bytes());
 }
 
 /// File name for a best-of made now: "Best-of_2026-11-30_10-15-00_Woche 47.mp4".

@@ -9,9 +9,9 @@
 
 use std::f64::consts::PI;
 use std::path::Path;
-use std::process::Stdio;
 
-use crate::util::hidden_command;
+use crate::exports::output;
+use crate::util::background_command;
 
 /// Sample rate the music is decoded to.
 const RATE: u32 = 22050;
@@ -60,13 +60,12 @@ impl Beats {
 
 /// Decode `audio` (mp3/m4a/aac/wav/ogg/opus/flac) with ffmpeg to mono f32 (e.g. 22050 Hz) and analyse it.
 pub fn analyze(ffmpeg: &Path, audio: &Path) -> Result<Beats, String> {
-    let out = hidden_command(ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error"])
-        .args(crate::util::input(audio))
-        .args(["-map", "0:a:0", "-vn", "-ac", "1", "-ar", &RATE.to_string(), "-f", "f32le", "-"])
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| e.to_string())?;
+    let out = output(
+        background_command(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error"])
+            .args(crate::util::input(audio))
+            .args(["-map", "0:a:0", "-vn", "-ac", "1", "-ar", &RATE.to_string(), "-f", "f32le", "-"]),
+    )?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         log::warn!("beats: ffmpeg failed on {}: {}", audio.display(), err.trim());
@@ -502,6 +501,7 @@ impl Fft {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::hidden_command;
 
     const SR: u32 = 22050;
 

@@ -170,6 +170,8 @@ nav { display: flex; flex-direction: column; gap: 2px; }
 .status-detail b, .status-detail span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .buffer { height: 4px; background: var(--surface-3); border-radius: 2px; overflow: hidden; }
 #buffer-fill { height: 100%; width: 0; border-radius: 2px; background: linear-gradient(90deg, var(--accent-2), var(--accent)); transition: width .4s; }
+#hotkey-error { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
+#hotkey-error:empty { display: none; }
 .status .primary { height: 38px; margin-top: 3px; border-radius: 10px; font-size: 13.5px; }
 .status-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--text-3); font-size: 12px; }
 .status-foot .kbd { display: block; min-width: 0; line-height: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -398,6 +400,7 @@ main { flex: 1; min-width: 0; position: relative; margin: 8px 8px 8px 0; backgro
   background: var(--glass); backdrop-filter: blur(20px) saturate(1.4); color: var(--text); border: 1px solid var(--line-strong);
   font-weight: 550; box-shadow: var(--shadow);
   transition: opacity .16s ease-out, transform .2s cubic-bezier(.2, .8, .2, 1), display .2s allow-discrete; }
+.toast button { height: 26px; margin: -3px -4px -3px 4px; padding: 0 10px; border-radius: 7px; }
 /* above the bar of the selection or of changed settings, not on top of it */
 body:has(.view.active .float-bar:not(.hidden)) .toast { bottom: 88px; }
 .toast.hidden { opacity: 0; pointer-events: none; transform: translate(-50%, 8px); }

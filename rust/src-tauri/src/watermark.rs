@@ -6,6 +6,7 @@
 //! and no path needs escaping.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::config::{self, Config};
 
@@ -106,13 +107,15 @@ impl Mark {
     }
 }
 
-/// A fresh working folder for one ffmpeg run; removed again when dropped.
+/// A fresh working folder for one ffmpeg run; removed again when dropped. (A new kind: also in KINDS.)
 pub struct Work(pub PathBuf);
 
 impl Work {
     pub fn new(tag: &str) -> Result<Work, String> {
+        static N: AtomicU32 = AtomicU32::new(0);
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("ClipTool-{tag}-{}-{stamp}", std::process::id()));
+        // (The clock alone may give two threads the same name.)
+        let dir = std::env::temp_dir().join(format!("ClipTool-{tag}-{}-{stamp}{:03}", std::process::id(), N.fetch_add(1, Ordering::Relaxed) % 1000));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         Ok(Work(dir))
     }
@@ -121,6 +124,55 @@ impl Work {
 impl Drop for Work {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The kinds of working folders: those of `Work`, and the one of the recap.
+const KINDS: [&str; 8] = ["Trim", "Share", "Discord", "Export", "Montage", "Edit", "Levels", "Recap"];
+
+/// Remove the working folders of a ClipTool that was killed. For the start: a folder whose process still
+/// runs (another ClipTool) stays.
+pub fn clean_stale() {
+    clean_in(&std::env::temp_dir());
+}
+
+fn clean_in(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Some(pid) = owner(&e.file_name().to_string_lossy()) else { continue };
+        // (A link to a folder is not one here: what it points to belongs to somebody else.)
+        if e.file_type().is_ok_and(|t| t.is_dir()) && !running(pid) {
+            match std::fs::remove_dir_all(e.path()) {
+                Ok(()) => log::info!("removed the leftover {}", e.path().display()),
+                Err(err) => log::warn!("leftover {}: {err}", e.path().display()),
+            }
+        }
+    }
+}
+
+/// The process of a working folder ("ClipTool-<kind>-<pid>", mostly with "-<time>"), None for any other name.
+fn owner(name: &str) -> Option<u32> {
+    let mut parts = name.strip_prefix("ClipTool-")?.split('-');
+    let digits = |s: &&str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    parts.next().filter(|kind| KINDS.contains(kind))?;
+    let pid = parts.next().filter(digits)?.parse().ok()?;
+    (parts.next().map_or(true, |time| digits(&time)) && parts.next().is_none()).then_some(pid)
+}
+
+fn running(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => {
+                // (It can be over while somebody still has it open.)
+                let mut code = 0;
+                let known = GetExitCodeProcess(h, &mut code).is_ok();
+                let _ = CloseHandle(h);
+                !known || code == STILL_ACTIVE.0 as u32
+            }
+            // Not allowed to look at it: then there is one.
+            Err(e) => e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
+        }
     }
 }
 
@@ -203,5 +255,51 @@ mod tests {
             // Outside the corner everything stays black.
             assert!(px(320, 180).iter().all(|&c| c < 10), "{name}: centre changed");
         }
+    }
+
+    #[test]
+    fn leftovers_go() {
+        let w = Work::new("wm-stale-test").unwrap();
+        // (No process has this number: they are multiples of 4.)
+        let (gone, here) = (4_294_967_280u32, std::process::id());
+        assert!(running(here) && !running(gone));
+        let mk = |name: String| {
+            std::fs::create_dir_all(w.0.join(&name).join("sub")).unwrap();
+            std::fs::write(w.0.join(&name).join("sub").join("x.mp4"), "x").unwrap();
+            name
+        };
+        let mut old: Vec<String> = KINDS.iter().map(|k| format!("ClipTool-{k}-{gone}-1764600000000000000123")).collect();
+        old.push(format!("ClipTool-Recap-{gone}"));
+        old.push(format!("ClipTool-Trim-{gone}-17646000000000000")); // (as older versions named it)
+        for n in &old {
+            mk(n.clone());
+        }
+        let mut keep: Vec<String> = [
+            format!("ClipTool-Trim-{here}-1764600000000000000"), format!("ClipTool-Recap-{here}"), "ClipTool-Sound".into(), "ClipTool-Replay".into(),
+            "ClipTool-Update".into(), format!("ClipTool-Other-{gone}-1"), format!("ClipTool-Trim-{gone}-1-2"), format!("ClipTool-Trim-{gone}x-1"),
+            format!("ClipTool-Trim-{gone}-"), "ClipTool-Trim-".into(), "ClipTool-Trim-99999999999-1".into(), format!("xClipTool-Trim-{gone}-1"),
+        ].into_iter().map(mk).collect();
+        std::fs::write(w.0.join(format!("ClipTool-Edit-{gone}-2")), "a file").unwrap();
+        keep.push(format!("ClipTool-Edit-{gone}-2"));
+        clean_in(&w.0);
+        let mut left: Vec<String> = std::fs::read_dir(&w.0).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        keep.sort();
+        assert_eq!(left, keep);
+    }
+
+    /// Every working folder that the app makes is one that `clean_stale` knows, with the name it has.
+    #[test]
+    fn all_kinds_are_known() {
+        let w = Work::new("Trim").unwrap();
+        assert_eq!(owner(&w.0.file_name().unwrap().to_string_lossy()), Some(std::process::id()));
+        let of_source = regex::Regex::new(r#"Work::new\("([^"]+)"\)|"ClipTool-([A-Za-z]+)-\{"#).unwrap();
+        let mut found = Vec::new();
+        for e in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap().flatten() {
+            let text = std::fs::read_to_string(e.path()).unwrap_or_default();
+            found.extend(of_source.captures_iter(&text).map(|c| c.get(1).or(c.get(2)).unwrap().as_str().to_string()));
+        }
+        found.retain(|k| !k.contains("test") && !["wm-run", "Other"].contains(&k.as_str())); // (of tests)
+        assert!(found.len() >= KINDS.len() && found.iter().all(|k| KINDS.contains(&k.as_str())), "{found:?}");
     }
 }

@@ -189,29 +189,96 @@ fn installed_for_all_users() -> bool {
 
 /// Start the downloaded installer silently. It closes ClipTool, updates it in place and
 /// starts the new version (see [Run] in packaging/ClipTool.iss).
-pub fn launch_installer(setup: Setup) -> Result<(), String> {
+pub fn launch_installer(setup: Setup) -> Result<Installer, String> {
     let Setup { path, lock } = setup;
-    let scope = if installed_for_all_users() { "/ALLUSERS" } else { "/CURRENTUSER" };
+    let all = installed_for_all_users();
+    let scope = if all { "/ALLUSERS" } else { "/CURRENTUSER" };
     let args = ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/UPDATE=1", scope];
     log::info!("starting installer {} {}", path.display(), args.join(" "));
-    start_locked(&path, lock, &args).map_err(|e| format!("Installer konnte nicht starten ({e})"))
+    let child = start_locked(&path, lock, &args).map_err(|e| format!("Installer konnte nicht starten ({e})"))?;
+    Ok(Installer { child, name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), asks: all })
+}
+
+/// The installer that was started.
+pub struct Installer {
+    child: std::process::Child,
+    name: String,
+    /// It asks for administrator rights first (and starts itself a second time with them).
+    asks: bool,
+}
+
+impl Installer {
+    /// Wait until it really installs. An error if it ended before that, say because nobody allowed it:
+    /// then ClipTool must not end either.
+    pub fn wait_started(&mut self) -> Result<(), String> {
+        // (Windows takes its question back after two minutes.)
+        let until = std::time::Instant::now() + Duration::from_secs(if self.asks { 180 } else { 2 });
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(s)) if s.success() => return Ok(()),
+                Ok(Some(s)) => return Err(crate::i18n::tf("update_not_started", &[("e", &s.code().unwrap_or(-1).to_string())])),
+                _ => {}
+            }
+            if self.asks && copies(&self.name) > 1 {
+                return Ok(());
+            }
+            if std::time::Instant::now() > until {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// How many processes have this file name.
+fn copies(name: &str) -> usize {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    let mut n = 0;
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return 0 };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut e).is_ok();
+        while more {
+            let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            n += String::from_utf16_lossy(&e.szExeFile[..len]).eq_ignore_ascii_case(name) as usize;
+            more = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    n
 }
 
 /// Start `path` and hand it the lock: it stays locked as long as that program runs, also after
 /// ClipTool has ended. (For all users, the installer starts itself again as administrator, from
 /// the same file.)
-fn start_locked(path: &Path, lock: std::fs::File, args: &[&str]) -> Result<(), String> {
+fn start_locked(path: &Path, lock: std::fs::File, args: &[&str]) -> Result<std::process::Child, String> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
     unsafe { SetHandleInformation(HANDLE(lock.as_raw_handle()), HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }.map_err(|e| e.to_string())?;
-    std::process::Command::new(path).args(args).spawn().map_err(|e| e.to_string())?;
+    let child = std::process::Command::new(path).args(args).spawn().map_err(|e| e.to_string())?;
     std::mem::forget(lock); // and until ClipTool ends in any case
-    Ok(())
+    Ok(child)
 }
 
 #[cfg(test)]
 mod lock_tests {
     use super::*;
+
+    /// Nobody allowed it: the update says so, and ClipTool goes on.
+    #[test]
+    fn an_installer_that_ends_at_once() {
+        let start = |args: &[&str]| std::process::Command::new("cmd").args(args).spawn().unwrap();
+        let of = |child, asks| Installer { child, name: "cliptool-no-such-installer.exe".into(), asks };
+        assert!(of(start(&["/c", "exit 5"]), true).wait_started().unwrap_err().contains('5'));
+        assert!(of(start(&["/c", "exit 0"]), true).wait_started().is_ok());
+        // Without a question it counts as started after a moment.
+        let mut i = of(start(&["/c", "ping -n 6 127.0.0.1 >nul"]), false);
+        let t = std::time::Instant::now();
+        assert!(i.wait_started().is_ok() && t.elapsed() < Duration::from_secs(4));
+        let _ = i.child.kill();
+        assert!(copies("cargo-no-such.exe") == 0 && copies("explorer.exe") > 0);
+    }
 
     #[test]
     fn a_checked_installer_cannot_be_swapped() {

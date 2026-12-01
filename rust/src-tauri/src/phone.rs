@@ -2,14 +2,15 @@
 //!
 //! The phone scans a QR code with a random address (128-bit token). Only the shared files
 //! are reachable, nothing else on the PC. The server stops when the dialog in ClipTool closes,
-//! or after 15 minutes without a request. Range requests are supported, which phones need to
+//! or after 15 minutes without a request or a running download. Range requests are supported, which phones need to
 //! play videos in the browser.
 
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::{IpAddr, Shutdown, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -33,14 +34,67 @@ pub struct ShareInfo {
     pub qr: String,
 }
 
-static RUNNING: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+/// A running share.
+struct Share {
+    stop: AtomicBool,
+    /// When a connection last began or ended, and how many there are now.
+    used: Mutex<(Instant, usize)>,
+    ended: Condvar,
+}
+
+impl Share {
+    fn used(&self) -> MutexGuard<'_, (Instant, usize)> {
+        self.used.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn end(&self) {
+        let _g = self.used();
+        self.stop.store(true, Ordering::SeqCst);
+        self.ended.notify_all();
+    }
+
+    /// Waits until the share is stopped, or ends it when nobody used it for `idle`. A download that
+    /// takes longer than that is use.
+    fn wait(&self, idle: Duration) {
+        let mut used = self.used();
+        while !self.stop.load(Ordering::SeqCst) {
+            let rest = if used.1 > 0 { idle } else { idle.saturating_sub(used.0.elapsed()) };
+            if rest.is_zero() {
+                log::info!("phone share: idle, stopping");
+                self.stop.store(true, Ordering::SeqCst);
+                break;
+            }
+            used = self.ended.wait_timeout(used, rest).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
+
+static RUNNING: Mutex<Option<Arc<Share>>> = Mutex::new(None);
 
 /// Stop the running share (if any).
 pub fn stop() {
-    if let Some(flag) = RUNNING.lock().unwrap().take() {
-        flag.store(true, Ordering::SeqCst);
+    if let Some(share) = RUNNING.lock().unwrap().take() {
+        share.end();
         log::info!("phone share stopped");
     }
+}
+
+/// Ends an accept loop, which waits for connections without looking at anything else: `accept` is
+/// its thread, whose stop flag is set already. Connects to it at `addr` until it has noticed, but
+/// not longer than `within` (something on this PC may block even that). True if it has ended.
+pub(crate) fn wake(addr: SocketAddr, accept: &JoinHandle<()>, within: Duration) -> bool {
+    let end = Instant::now() + within;
+    while !accept.is_finished() {
+        let Some(left) = end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else { return false };
+        let _ = TcpStream::connect_timeout(&addr, left.min(Duration::from_millis(250)));
+        for _ in 0..20 {
+            if accept.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    true
 }
 
 /// Address of this PC in the home network: the one Windows would use to reach the internet.
@@ -65,6 +119,24 @@ pub(crate) fn token() -> Result<String, String> {
     let mut b = [0u8; 16];
     getrandom::getrandom(&mut b).map_err(|e| e.to_string())?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// The key in `file` (`valid` finds it in the text). None if there is no file or no key in it: only
+/// then a new one may be made. A file that cannot be read right now (open in another program, disk
+/// error) is an error after a few tries: a new key would change the phone's link for good.
+pub(crate) fn read_key<T>(file: &std::path::Path, valid: impl Fn(&str) -> Option<T>) -> Result<Option<T>, String> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read(file) {
+            Ok(b) => return Ok(valid(String::from_utf8_lossy(&b).trim())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) if tries < 10 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("{}: {e}", file.display())),
+        }
+    }
 }
 
 pub(crate) fn qr_svg(url: &str) -> Result<String, String> {
@@ -97,48 +169,71 @@ pub fn start(items: Vec<Item>) -> Result<ShareInfo, String> {
     let token = token()?;
     let url = format!("http://{host}:{port}/{token}/");
     let qr = qr_svg(&url)?;
-    let flag = Arc::new(AtomicBool::new(false));
-    *RUNNING.lock().unwrap() = Some(flag.clone());
     log::info!("phone share: {} files on port {port}", items.len());
-    let items = Arc::new(items);
-    std::thread::spawn(move || serve(listener, token, items, flag));
+    *RUNNING.lock().unwrap() = Some(run(listener, token, items, IDLE)?);
     Ok(ShareInfo { url, qr })
 }
 
-fn serve(listener: TcpListener, token: String, items: Arc<Vec<Item>>, stop: Arc<AtomicBool>) {
-    if listener.set_nonblocking(true).is_err() {
-        return;
+/// Serves `items` until it is stopped or nobody used it for `idle`.
+fn run(listener: TcpListener, token: String, items: Vec<Item>, idle: Duration) -> Result<Arc<Share>, String> {
+    let mut local = listener.local_addr().map_err(|e| e.to_string())?;
+    if local.ip().is_unspecified() {
+        local.set_ip(Ipv4Addr::LOCALHOST.into());
     }
-    let last = Arc::new(Mutex::new(Instant::now()));
-    let active = Arc::new(AtomicUsize::new(0));
+    let share = Arc::new(Share { stop: AtomicBool::new(false), used: Mutex::new((Instant::now(), 0)), ended: Condvar::new() });
+    let (s, w) = (share.clone(), share.clone());
+    let accept = std::thread::Builder::new()
+        .name("phone-share".into())
+        .spawn(move || serve(listener, token, Arc::new(items), s))
+        .map_err(|e| e.to_string())?;
+    let watch = std::thread::Builder::new().name("phone-share-end".into()).spawn(move || {
+        w.wait(idle);
+        wake(local, &accept, Duration::from_secs(2));
+    });
+    if let Err(e) = watch {
+        share.end(); // (nobody would do it later)
+        let _ = TcpStream::connect_timeout(&local, Duration::from_millis(250));
+        return Err(e.to_string());
+    }
+    Ok(share)
+}
+
+fn serve(listener: TcpListener, token: String, items: Arc<Vec<Item>>, share: Arc<Share>) {
     let peers = Arc::new(Peers::default());
-    while !stop.load(Ordering::SeqCst) {
-        if last.lock().unwrap().elapsed() > IDLE {
-            log::info!("phone share: idle, stopping");
-            stop.store(true, Ordering::SeqCst);
+    let begun = |s: &Share| {
+        let mut used = s.used();
+        *used = (Instant::now(), used.1 + 1);
+    };
+    let ended = |s: &Share| {
+        let mut used = s.used();
+        *used = (Instant::now(), used.1 - 1);
+    };
+    loop {
+        let next = listener.accept();
+        if share.stop.load(Ordering::SeqCst) {
             break;
         }
-        match listener.accept() {
+        match next {
             Ok((stream, peer)) => {
-                if !may_ask(peer.ip()) || active.load(Ordering::SeqCst) >= MAX_CONNECTIONS
-                    || stream.set_nonblocking(false).is_err() {
+                if !may_ask(peer.ip()) || share.used().1 >= MAX_CONNECTIONS {
                     continue; // dropped
                 }
                 let Some(place) = peers.take(peer.ip(), MAX_CONNECTIONS / 2) else { continue };
-                *last.lock().unwrap() = Instant::now();
-                active.fetch_add(1, Ordering::SeqCst);
-                let (token, items, stop, active) = (token.clone(), items.clone(), stop.clone(), active.clone());
-                std::thread::spawn(move || {
+                begun(&share);
+                let (token, items, s) = (token.clone(), items.clone(), share.clone());
+                let spawned = std::thread::Builder::new().name("phone-share-conn".into()).spawn(move || {
                     let _place = place;
                     let end = stream.try_clone().ok();
-                    let _ = handle(stream, &token, &items, &stop);
-                    if let Some(s) = end {
-                        finish(&s);
+                    let _ = handle(stream, &token, &items, &s.stop);
+                    if let Some(st) = end {
+                        finish(&st);
                     }
-                    active.fetch_sub(1, Ordering::SeqCst);
+                    ended(&s);
                 });
+                if spawned.is_err() {
+                    ended(&share);
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(100)),
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
@@ -149,7 +244,7 @@ pub(crate) struct Request {
     pub(crate) path: String,
     /// What follows "?" in the address (still %-encoded).
     pub(crate) query: String,
-    range: Option<String>,
+    pub(crate) range: Option<String>,
     /// Through ClipTool's server, which somebody else runs (see tunnel.rs).
     pub(crate) away: bool,
 }
@@ -287,7 +382,11 @@ pub(crate) fn finish(stream: &TcpStream) {
 }
 
 pub(crate) fn respond(stream: &mut TcpStream, status: &str, headers: &[(&str, String)], body: &[u8], head: bool) -> std::io::Result<()> {
-    let mut out = format!("HTTP/1.1 {status}\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: {}\r\n", body.len());
+    let mut out = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+    // (Not two of them: browsers take the stricter one.)
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cache-control")) {
+        out += "Cache-Control: no-store\r\n";
+    }
     for (k, v) in headers {
         out += &format!("{k}: {v}\r\n");
     }
@@ -512,6 +611,75 @@ mod tests {
         assert!(p.0.lock().unwrap().is_empty());
         let here: Vec<_> = (0..20).map(|_| p.take("127.0.0.1".parse().unwrap(), 4)).collect();
         assert!(here.iter().all(|x| x.is_some()));
+    }
+
+    /// Not before nobody loads anything any more, and then by itself. Stopped, it is gone at once.
+    #[test]
+    fn idle_share_ends_but_not_during_a_download() {
+        let start = |idle| {
+            let l = TcpListener::bind("127.0.0.77:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            (run(l, "tok".into(), Vec::new(), idle).unwrap(), addr)
+        };
+        let gone = |addr: &SocketAddr| TcpStream::connect_timeout(addr, Duration::from_millis(300)).is_err();
+        let (share, addr) = start(Duration::from_millis(500));
+        let mut slow = TcpStream::connect(addr).unwrap();
+        slow.write_all(b"GET /tok/ HTTP/1.1\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!share.stop.load(Ordering::SeqCst), "a connection is open");
+        slow.write_all(b"\r\n").unwrap();
+        let mut text = String::new();
+        let _ = slow.read_to_string(&mut text);
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        drop(slow);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(share.stop.load(Ordering::SeqCst) && gone(&addr), "idle");
+
+        let (share, addr) = start(IDLE);
+        assert!(!gone(&addr));
+        share.end();
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(gone(&addr), "stopped");
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_read_is_not_a_missing_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::env::temp_dir().join(format!("cliptool-key-{}.txt", std::process::id()));
+        let read = || read_key(&file, |s| (s.len() == 4).then(|| s.to_string()));
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(read(), Ok(None));
+        std::fs::write(&file, "abcd\r\n").unwrap();
+        assert_eq!(read(), Ok(Some("abcd".into())));
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        assert!(read().is_err());
+        // Free again after a moment: read.
+        let t = std::thread::spawn({ let file = file.clone(); move || read_key(&file, |s| Some(s.len())) });
+        std::thread::sleep(Duration::from_millis(120));
+        drop(held);
+        assert_eq!(t.join().unwrap(), Ok(Some(4)));
+        // Something else in it: no key.
+        for bad in [&b""[..], &[0u8; 64], b"\xff\xfe", b"nonsense"] {
+            std::fs::write(&file, bad).unwrap();
+            assert_eq!(read(), Ok(None), "{bad:?}");
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn one_cache_control() {
+        let answer = |headers: &[(&str, String)]| {
+            let l = TcpListener::bind("127.0.0.77:0").unwrap();
+            let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let mut s = l.accept().unwrap().0;
+            respond(&mut s, "200 OK", headers, b"x", false).unwrap();
+            drop(s);
+            let mut text = String::new();
+            c.read_to_string(&mut text).unwrap();
+            text.lines().filter(|l| l.to_lowercase().starts_with("cache-control:")).map(|l| l.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(answer(&[]), ["Cache-Control: no-store"]);
+        assert_eq!(answer(&[("Cache-Control", "private, max-age=86400".into())]), ["Cache-Control: private, max-age=86400"]);
     }
 
     #[test]
