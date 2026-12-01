@@ -374,7 +374,7 @@ pub fn is_packaged() -> bool {
 }
 
 /// Family name of the package ClipTool runs from (Store version), e.g. "12345Name.ClipTool_abc".
-fn package_family_name() -> Option<String> {
+pub fn package_family_name() -> Option<String> {
     use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFamilyName;
     let mut len = 0u32;
     let _ = unsafe { GetCurrentPackageFamilyName(&mut len, PWSTR::null()) };

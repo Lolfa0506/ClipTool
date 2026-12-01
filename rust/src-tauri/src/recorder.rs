@@ -1197,7 +1197,11 @@ impl Recorder {
                     log::error!("session file: {e}");
                     *s = None;
                     drop(s);
-                    self.event(RecEvent::SessionFailed(e.to_string()));
+                    // In its own thread: it may wait for the main thread, which waits for this one when ClipTool quits.
+                    let (f, e) = (self.events.lock().unwrap().clone(), e.to_string());
+                    if let Some(f) = f {
+                        std::thread::spawn(move || f(RecEvent::SessionFailed(e)));
+                    }
                     return;
                 }
             }
@@ -1224,12 +1228,15 @@ impl Recorder {
             *s = None;
             log::info!("session stopped");
         }
-        drop(s);
         let Some(p) = part else { return };
-        let Ok(ffmpeg) = self.ensure_ffmpeg() else { return };
+        FINISHING.fetch_add(1, Ordering::SeqCst); // before anyone sees that the session is over: quitting waits for this
+        drop(s);
+        let Ok(ffmpeg) = self.ensure_ffmpeg() else {
+            FINISHING.fetch_sub(1, Ordering::SeqCst);
+            return;
+        };
         let dir = PathBuf::from(&self.cfg().output_dir);
         let events = self.events.lock().unwrap().clone();
-        FINISHING.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
             drop(p.file);
             let base = if no > 1 { format!("{name}_{stamp}_Session_{}{no}", t("part_suffix")) } else { format!("{name}_{stamp}_Session") };

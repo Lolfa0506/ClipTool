@@ -35,6 +35,9 @@ sha2 = "0.11"
 getrandom = "0.2"
 nnnoiseless = "0.5"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+# The same versions Tauri's web view uses (page_active in main.rs).
+webview2-com = "0.39"
+wcore = { package = "windows-core", version = "0.62" }
 
 [dependencies.windows]
 version = "0.58"

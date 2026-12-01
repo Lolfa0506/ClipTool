@@ -9,14 +9,14 @@ Im Store bekommt ClipTool keine Windows-Warnung beim Installieren: Microsoft sig
   - Sie aktualisiert sich nicht selbst, das übernimmt der Store.
   - „Mit Windows starten“ schaltest du in den Windows-Einstellungen unter Apps → Autostart ein. Dann startet ClipTool unsichtbar im Infobereich.
 - **Datenschutz-Seite:** https://lolfa0506.github.io/ClipTool/privacy.html
-- **Store-Texte und Screenshots:** stehen unten bzw. liegen in `docs/screenshots/`.
+- **Store-Texte:** stehen unten. **Screenshots:** als WebP in `docs/screenshots/`. Der Store nimmt nur PNG, also vorher umwandeln.
 
 ## Was du machen musst
 
 Diese Schritte kann nur der Kontoinhaber erledigen: Konto anlegen, Identität bestätigen und den Bedingungen zustimmen.
 
-1. **Konto anlegen.** https://storedeveloper.microsoft.com öffnen, „Get started“ / „Loslegen“ klicken und **Einzelperson** wählen. Dann mit deinem Microsoft-Konto anmelden. Microsoft prüft deine Identität mit Ausweis und Selfie.
-2. **App anlegen.** Im Partner Center: **Apps und Spiele → Neues Produkt → MSIX- oder PWA-App**. Den Namen **ClipTool** reservieren. Ist er vergeben, nimm zum Beispiel „ClipTool – Game Clips“.
+1. **Konto anlegen.** https://storedeveloper.microsoft.com öffnen, **Einzelentwickler** wählen und mit deinem Microsoft-Konto anmelden. Microsoft prüft deine Identität mit Ausweis und Selfie.
+2. **App anlegen.** Im Partner Center: **Apps und Spiele → Neues Produkt → MSIX- oder PWA-App**. Den Namen **ClipTool** reservieren. Ist er vergeben, nimm einen eigenen Namen ohne Beschreibung darin, zum Beispiel „Lolfa ClipTool“ (Store-Regel 10.1.1: kein beschreibender Text im Namen). Dann muss auch `DisplayName` in `AppxManifest.xml` so heißen.
 3. **Identität eintragen.** Unter **Produktverwaltung → Produktidentität** stehen drei Werte:
    - `Package/Identity/Name`
    - `Package/Identity/Publisher`
@@ -27,18 +27,19 @@ Diese Schritte kann nur der Kontoinhaber erledigen: Konto anlegen, Identität be
 
    ```powershell
    .\rust\build.ps1
-   .\rust\msix.ps1 -Version 2.7.0
+   .\rust\msix.ps1 -Version 2.13.0
    ```
 
 5. **Einreichung ausfüllen:**
-   - **Preise und Verfügbarkeit:** kostenlos, alle Märkte.
+   - **Preise und Verfügbarkeit:** kostenlos, alle Märkte. Beim ersten Mal die Sichtbarkeit auf eine **private Zielgruppe** (nur dein Konto) stellen, wenn Partner Center das anbietet: So testest du die Store-Version, bevor andere sie sehen.
    - **Eigenschaften:** Kategorie „Foto & Video“.
    - **Datenschutz-URL:** siehe oben.
-   - **Altersfreigaben:** Fragebogen ausfüllen. ClipTool hat keine eigenen Inhalte und keinen Chat, das ergibt die niedrigste Stufe.
+   - **Altersfreigaben:** Fragebogen ehrlich ausfüllen. ClipTool bringt keine eigenen Inhalte mit und hat keinen eigenen Chat. Es kann aber Clips ins Internet hochladen (Teilen-Link, Discord), live streamen und dabei den Twitch-Chat anzeigen. Wird danach gefragt, ist die Antwort Ja.
    - **Pakete:** `ClipTool-x.y.z.msix` hochladen.
    - **Funktionen mit Begründung:** Bei `runFullTrust` den Text aus „Begründung für runFullTrust“ unten einfügen.
-   - **Store-Eintrag (Deutsch und Englisch):** Texte von unten einfügen, Screenshots aus `docs/screenshots/de` bzw. `docs/screenshots/en` hochladen.
+   - **Store-Eintrag (Deutsch und Englisch):** Texte von unten einfügen, PNG-Screenshots hochladen.
 6. **Absenden.** Die Prüfung dauert meist ein bis drei Tage.
+7. **Testen und freigeben.** Die Store-Version installieren und prüfen: Aufnahme, Ton vom Mikrofon, Sprachbefehl, Auto-Clips, Handy-App. Erst dann die Sichtbarkeit auf öffentlich stellen.
 
 Für ein Update der Store-Version: Version erhöhen, neues MSIX bauen und in einer neuen Einreichung hochladen.
 
@@ -55,14 +56,16 @@ ClipTool erkennt deine Spiele und nimmt im Hintergrund auf, auf der Grafikkarte 
 • In VALORANT, CS2 und League of Legends clippt ClipTool deine 3Ks, 4Ks und Aces von selbst
 • Marker-Hotkey: Stellen während des Spielens markieren und im Player direkt hinspringen
 • Highlights: ClipTool findet laute Momente und schlägt sie als Clip vor – in jedem Spiel
+• Sofort-Replay über dem Spiel, ganze Sessions aufnehmen, Sprachbefehl „Clip das“
+• Nur Spiel und Sprach-Chat im Clip: Musik und Browser bleiben draußen, jede Quelle auf Wunsch als eigene Tonspur
 • Zuschneiden, Zeitlupe, Zoom, Text und automatische Untertitel (Spracherkennung auf deinem PC)
-• Spiel und Stimme getrennt lauter oder leiser
 • Export für Discord (unter 10 MB), TikTok und YouTube Shorts (9:16), GIF – auf Wunsch mit Wasserzeichen
-• Montagen mit Übergängen und Musik, jeden Montag ein Best-of der Woche
-• Statistik: Clips pro Woche, Aces und 4Ks pro Spiel, bester Clip des Monats
-• Clips per QR-Code aufs Handy, ohne Cloud und ohne Konto
+• Montagen mit Übergängen und Musik, Rückblick nach jedem Spiel, jeden Montag ein Best-of der Woche
+• Statistik und Leistungsdaten: Clips pro Woche, FPS, CPU und GPU zu jedem Clip
+• Live-Stream zu Twitch oder YouTube, während die Clips weiterlaufen
+• Handy-App: Clips ansehen und ClipTool fernsteuern, im WLAN oder auf Wunsch von unterwegs
 
-Alles bleibt auf deinem PC. ClipTool ist kostenlos, der Quellcode liegt auf GitHub.
+Kein Konto, keine Werbung, keine Nutzungsstatistik. Deine Clips liegen auf deinem PC. Ins Internet geht nur, was du selbst einschaltest oder teilst: Teilen-Link, Discord, Live-Stream und der Zugriff von unterwegs. Der läuft über den ClipTool-Server (er speichert nichts davon, Näheres in der Datenschutzerklärung) oder über deinen eigenen Server. ClipTool ist kostenlos, der Quellcode liegt auf GitHub.
 
 ### English
 
@@ -75,22 +78,19 @@ ClipTool detects your games and records in the background, on the graphics card 
 • In VALORANT, CS2 and League of Legends ClipTool clips your 3Ks, 4Ks and aces by itself
 • Marker hotkey: mark moments while you play and jump straight to them in the player
 • Highlights: ClipTool finds loud moments and suggests them as clips – in every game
+• Instant replay over the game, whole-session recording, voice command "clip that"
+• Only the game and voice chat in the clip: music and browser stay out, each source on its own track if you like
 • Trim, slow motion, zoom, text and automatic subtitles (speech recognition on your PC)
-• Make game sound and voice louder or quieter on their own
 • Export for Discord (below 10 MB), TikTok and YouTube Shorts (9:16), GIF – with a watermark if you like
-• Montages with transitions and music, a best-of of the week every Monday
-• Statistics: clips per week, aces and 4Ks per game, best clip of the month
-• Send clips to your phone with a QR code, no cloud and no account
+• Montages with transitions and music, a recap after every game, a best-of of the week every Monday
+• Statistics and performance data: clips per week, FPS, CPU and GPU for every clip
+• Live streaming to Twitch or YouTube while clips keep working
+• Phone app: watch your clips and control ClipTool, on Wi-Fi or, if you turn it on, on the go
 
-Everything stays on your PC. ClipTool is free and its source code is on GitHub.
+No account, no advertising, no usage tracking. Your clips are stored on your PC. Only what you turn on or share yourself goes to the internet: share links, Discord, live streams and access on the go. That one runs through ClipTool's server (it stores none of it, see the privacy policy) or through a server of your own. ClipTool is free and its source code is on GitHub.
 
 ## Begründung für runFullTrust
 
-ClipTool is a desktop game recorder (Win32). It needs full trust to:
+Das Feld steht unter **Übermittlungsoptionen**, erst nach dem Hochladen des Pakets, und nimmt höchstens 500 Zeichen:
 
-- capture the screen through the Desktop Duplication API and Windows Graphics Capture (bundled FFmpeg);
-- register global hotkeys, so clips can be saved while a game has the focus;
-- detect running games;
-- run a small local web server that sends clips to a phone in the home network.
-
-All recordings stay on the user's PC.
+Win32 desktop game recorder with bundled FFmpeg. Needs full trust to capture the screen (Desktop Duplication, Windows Graphics Capture) and game, voice chat and microphone sound (WASAPI), use global hotkeys while a game has focus, detect games and read their local kill events (CS2 Game State Integration file, League live data), and run a local web server for the optional phone app. Recordings stay on the PC unless the user shares or streams them or turns on phone access on the go.

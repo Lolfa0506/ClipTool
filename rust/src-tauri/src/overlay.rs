@@ -1,6 +1,8 @@
 //! Small "clip saved" box on top of the game. It never takes the focus (a focus change can
 //! minimize fullscreen games) and lets mouse clicks pass through.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -13,6 +15,8 @@ use crate::display;
 const LABEL: &str = "overlay";
 const WIDTH: f64 = 340.0;
 const HEIGHT: f64 = 60.0;
+/// Counts the texts shown.
+static SHOWN: AtomicU32 = AtomicU32::new(0);
 
 fn hwnd(app: &AppHandle) -> Option<HWND> {
     let w = app.get_webview_window(LABEL)?;
@@ -60,14 +64,18 @@ pub fn show(app: &AppHandle, text: &str, game_window: Option<isize>) {
     let x = right - (WIDTH * scale) as i32 - margin;
     let y = top + margin;
     let _ = app.emit_to(LABEL, "overlay", text.to_string());
+    let turn = SHOWN.fetch_add(1, Ordering::SeqCst) + 1; // first: the timer of the text before must not hide this one
     unsafe {
         let _ = SetWindowPos(h, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
     let raw = h.0 as isize;
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(2600));
-        unsafe {
-            let _ = ShowWindow(HWND(raw as *mut _), SW_HIDE);
+        // A newer text has its own full time.
+        if SHOWN.load(Ordering::SeqCst) == turn {
+            unsafe {
+                let _ = ShowWindow(HWND(raw as *mut _), SW_HIDE);
+            }
         }
     });
 }

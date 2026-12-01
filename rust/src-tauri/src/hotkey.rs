@@ -266,7 +266,9 @@ impl HotkeyListener {
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     if msg.message == WM_HOTKEY {
-                        callback();
+                        // In its own thread: it may wait for the main thread, which may be waiting for this one to end.
+                        let cb = callback.clone();
+                        std::thread::spawn(move || cb());
                     }
                 }
                 let _ = UnregisterHotKey(None, 1);

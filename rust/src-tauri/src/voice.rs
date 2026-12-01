@@ -241,7 +241,7 @@ fn confidence_name(c: SpeechRecognitionConfidence) -> &'static str {
     }
 }
 
-/// True if the Windows privacy settings deny the microphone to desktop apps.
+/// True if the Windows privacy settings deny the microphone to desktop apps (the Store version has its own switch there).
 fn mic_blocked_in_settings() -> bool {
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     use winreg::RegKey;
@@ -254,7 +254,11 @@ fn mic_blocked_in_settings() -> bool {
             .map(|v| v.eq_ignore_ascii_case("Deny"))
             .unwrap_or(false)
     };
-    denied(HKEY_LOCAL_MACHINE, KEY) || denied(HKEY_CURRENT_USER, &format!(r"{KEY}\NonPackaged"))
+    let store = crate::util::package_family_name();
+    let own = store.as_deref().unwrap_or("NonPackaged");
+    denied(HKEY_LOCAL_MACHINE, KEY)
+        || (store.is_some() && denied(HKEY_CURRENT_USER, KEY)) // the switch for all Store apps
+        || denied(HKEY_CURRENT_USER, &format!(r"{KEY}\{own}"))
 }
 
 /// Supported grammar languages with their tags.

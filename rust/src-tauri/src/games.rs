@@ -156,7 +156,8 @@ pub fn foreground_game() -> Option<Game> {
         n
     } else if fills_monitor(hwnd) && !lower.contains("\\windows\\") && !lower.contains("\\windowsapps\\microsoft.") {
         let orig = Path::new(&path).file_stem()?.to_string_lossy().into_owned();
-        let re = regex::Regex::new(r"(?i)(-Win64)?-Shipping$|_x64$|_dx1[12]$").unwrap();
+        static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let re = RE.get_or_init(|| regex::Regex::new(r"(?i)(-Win64)?-Shipping$|_x64$|_dx1[12]$").unwrap());
         re.replace(&orig, "").to_string()
     } else {
         return None;

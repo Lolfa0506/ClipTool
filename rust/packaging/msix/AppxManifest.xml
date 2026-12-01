@@ -47,5 +47,8 @@
     <Capability Name="internetClient" />
     <Capability Name="privateNetworkClientServer" />
     <rescap:Capability Name="runFullTrust" />
+    <!-- Microphone track and voice command: Windows asks for and lists a packaged app's microphone
+         access by this. Device capabilities must come last. -->
+    <DeviceCapability Name="microphone" />
   </Capabilities>
 </Package>

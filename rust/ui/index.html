@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <title>ClipTool</title>
+  <script src="theme.js"></script>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -47,14 +48,14 @@
           <span id="clips-count" class="count"></span>
         </div>
         <div class="spacer"></div>
-        <label class="search"><i>&#xE721;</i><input id="search" data-i18n-ph="search"></label>
+        <label id="search-box" class="search"><i>&#xE721;</i><input id="search" data-i18n-ph="search" spellcheck="false"></label>
         <select id="game-filter"></select>
         <select id="sort"></select>
         <button id="fav-filter" class="icon-btn" data-i18n-title="only_favs"><i>&#xE734;</i></button>
         <button id="open-folder" class="icon-btn" data-i18n-title="open_folder"><i>&#xE838;</i></button>
       </header>
       <div id="grid" class="grid"></div>
-      <div id="select-bar" class="select-bar hidden">
+      <div id="select-bar" class="float-bar hidden">
         <span id="select-count"></span>
         <div class="spacer"></div>
         <button id="sel-phone" class="ghost"><i>&#xE8EA;</i><span data-i18n="phone_send"></span></button>
@@ -64,8 +65,9 @@
       </div>
       <div id="empty" class="empty hidden">
         <div class="empty-icon"><i>&#xE714;</i></div>
-        <h2 data-i18n="empty_title"></h2>
+        <h2 id="empty-title"></h2>
         <p id="empty-hint"></p>
+        <button id="empty-reset" class="hidden" data-i18n="nomatch_reset"></button>
       </div>
     </section>
 
@@ -73,13 +75,13 @@
     <section id="view-player" class="view">
       <header class="player-head">
         <button id="back" class="ghost" data-i18n-title="tip_back"><i>&#xE72B;</i><span data-i18n="nav_clips"></span></button>
-        <h2 id="player-title"></h2>
+        <div class="player-name"><h2 id="player-title"></h2><span id="player-sub"></span></div>
         <div class="spacer"></div>
         <button id="perf-btn" class="ghost" data-i18n-title="perf_tip"><i>&#xE9D9;</i><span data-i18n="perf_btn"></span></button>
         <button id="hl-btn" class="ghost" data-i18n-title="hl_tip"><i>&#xE945;</i><span data-i18n="hl_btn"></span></button>
-        <button id="edit-btn" class="ghost"><i>&#xE70F;</i><span data-i18n="fx_edit"></span></button>
+        <button id="edit-btn" class="ghost" data-i18n-title="fx_edit"><i>&#xE70F;</i><span data-i18n="fx_edit"></span></button>
         <button id="share-btn" class="ghost" data-i18n-title="share_tip"><i>&#xE71B;</i><span data-i18n="share_btn"></span></button>
-        <button id="export-menu" class="ghost"><i>&#xEDE1;</i><span data-i18n="export_menu"></span></button>
+        <button id="export-menu" class="ghost" data-i18n-title="export_menu"><i>&#xEDE1;</i><span data-i18n="export_menu"></span></button>
         <div class="tool-group">
           <button data-act="favorite" id="fav-btn" class="icon-btn" data-i18n-title="favorite"><i>&#xE734;</i></button>
           <button data-act="phone" class="icon-btn" data-i18n-title="phone_send"><i>&#xE8EA;</i></button>
@@ -89,7 +91,7 @@
           <button data-act="delete" class="icon-btn danger" data-i18n-title="tip_delete"><i>&#xE74D;</i></button>
         </div>
       </header>
-      <div class="video-wrap" id="video-wrap"><video id="video" preload="auto"></video><div id="fx-stickers" class="fx-stickers"></div><div id="fx-texts" class="fx-texts"></div><div id="crop-box" class="crop-box hidden"></div></div>
+      <div class="video-wrap" id="video-wrap"><video id="video" preload="auto" disablepictureinpicture></video><div id="fx-stickers" class="fx-stickers"></div><div id="fx-texts" class="fx-texts"></div><div id="crop-box" class="crop-box hidden"></div></div>
       <div id="crop-bar" class="crop-bar hidden">
         <span id="crop-hint" data-i18n="crop_hint"></span>
         <div id="zoom-factors" class="chips hidden">
@@ -128,7 +130,7 @@
         <div id="playhead" class="playhead"></div>
       </div>
       <div id="fx-lane" class="fx-lane hidden"></div>
-      <div id="perf-panel" class="perf-panel hidden"><div id="perf-chips" class="perf-chips"></div><canvas id="perf-chart"></canvas></div>
+      <div id="perf-panel" class="perf-panel hidden"><div id="perf-chips" class="perf-chips"></div><div class="perf-graph"><canvas id="perf-chart"></canvas><div id="perf-now"></div></div></div>
       <div class="controls">
         <button id="play" class="icon-btn" data-i18n-title="tip_play"><i>&#xE768;</i></button>
         <span id="time" class="time">0:00 / 0:00</span>
@@ -138,7 +140,7 @@
         <button id="reset" class="icon-btn hidden" data-i18n-title="tip_reset"><i>&#xE72C;</i></button>
         <span id="sel-label" class="muted"></span>
         <div class="spacer"></div>
-        <i class="muted vol-icon">&#xE767;</i>
+        <button id="mute" class="icon-btn" data-i18n-title="tip_mute"><i>&#xE767;</i></button>
         <input id="volume" type="range" min="0" max="100" value="80">
         <button id="export" class="primary" disabled><span data-i18n="export"></span></button>
       </div>
@@ -156,14 +158,20 @@
 
     <!-- Settings -->
     <section id="view-settings" class="view">
-      <div class="settings-scroll">
-        <div class="settings-inner">
-          <h1 data-i18n="nav_settings"></h1>
+      <header class="page-head">
+        <div class="title-block"><h1 data-i18n="nav_settings"></h1></div>
+        <div class="spacer"></div>
+        <label class="search"><i>&#xE721;</i><input id="set-search" data-i18n-ph="set_search" spellcheck="false"></label>
+      </header>
+      <div class="set-body">
+        <div id="set-nav" class="set-nav"></div>
+        <div class="settings-scroll"><div class="settings-inner">
           <div id="settings-groups"></div>
-        </div>
+          <p id="set-none" class="muted hidden" data-i18n="set_none"></p>
+        </div></div>
       </div>
-      <footer class="apply-bar">
-        <span id="dirty" class="muted"></span>
+      <footer id="apply-bar" class="float-bar hidden">
+        <span id="dirty"></span>
         <div class="spacer"></div>
         <button id="revert" class="ghost hidden" data-i18n="revert"></button>
         <button id="apply" class="primary" disabled data-i18n="apply"></button>

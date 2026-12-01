@@ -16,6 +16,7 @@ mod games;
 mod highlights;
 mod hotkey;
 mod i18n;
+mod keyframes;
 mod library;
 mod media;
 mod mobile;
@@ -40,9 +41,10 @@ mod valorant;
 mod voice;
 mod watermark;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Serialize;
 use tauri::image::Image;
@@ -178,11 +180,114 @@ fn state(app: &AppHandle) -> tauri::State<'_, AppState> {
     app.state::<AppState>()
 }
 
+/// The page of the main window draws (see `page_active`).
+static PAGE_ACTIVE: AtomicBool = AtomicBool::new(true);
+/// The window opens as soon as its page is ready (start without --minimized).
+static SHOW_WHEN_READY: AtomicBool = AtomicBool::new(false);
+/// ClipTool is ending: nothing opens the window any more.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
 fn show_window(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
+    let h = app.clone();
+    // All of it on the window's own thread, so that nothing (closing it, say) comes in between.
+    let _ = app.run_on_main_thread(move || {
+        if QUITTING.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(w) = h.get_webview_window("main") else {
+            // A second start while the window is still being made: it opens as soon as it is ready.
+            SHOW_WHEN_READY.store(true, Ordering::SeqCst);
+            return;
+        };
+        // The window library goes by its own note of what is visible: if another program has hidden the window, "show"
+        // would do nothing. "hide" first brings the note in line.
+        if !w.is_visible().unwrap_or(true) {
+            let _ = w.hide();
+        }
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+        // Only now that the window is there: a page woken in a hidden window can get stuck at one frame a second.
+        page_active(&h, true);
+        SHOW_WHEN_READY.store(false, Ordering::SeqCst);
+    });
+}
+
+/// Let the page of the main window work, or rest. WebView2 does not notice by itself that its window is minimized
+/// or hidden: the page would go on drawing at the monitor's refresh rate and playing videos, next to the game.
+/// A resting page still gets events; it just draws nothing and gives memory back.
+fn page_active(app: &AppHandle, active: bool) {
+    if PAGE_ACTIVE.swap(active, Ordering::SeqCst) == active {
+        return;
+    }
+    let Some(w) = app.get_webview_window("main") else { return };
+    let _ = w.with_webview(move |wv| {
+        use wcore::Interface;
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        let level = if active { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW };
+        unsafe {
+            let c = wv.controller();
+            if let Err(e) = c.SetIsVisible(active) {
+                log::warn!("page visibility: {e}");
+            }
+            // (Older WebView2 runtimes do not have this.)
+            if let Ok(core) = c.CoreWebView2().and_then(|v| v.cast::<ICoreWebView2_19>()) {
+                let _ = core.SetMemoryUsageTargetLevel(level);
+            }
+        }
+    });
+}
+
+/// The page asks for this when its pictures do not get to the screen although its window is in front (seen rarely, after
+/// it had rested for a while: WebView2 then draws once a second). Hidden and shown again, it draws as before.
+#[tauri::command]
+fn wake_page(app: AppHandle) {
+    let Some(w) = app.get_webview_window("main") else { return };
+    if !PAGE_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    log::warn!("the page did not draw, waking it");
+    let _ = w.with_webview(|wv| unsafe {
+        let c = wv.controller();
+        let _ = c.SetIsVisible(false);
+        let _ = c.SetIsVisible(true);
+    });
+}
+
+/// The page works exactly while the window can be seen. The window events set this at once; `game_watch` asks again every
+/// 2 s, because another program can show or hide the window without one.
+fn sync_page(app: &AppHandle) {
+    let Some(w) = app.get_webview_window("main") else { return };
+    let seen = w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false);
+    page_active(app, seen || SHOW_WHEN_READY.load(Ordering::SeqCst));
+}
+
+/// The page has drawn its first picture: the window opens with it, not with an empty frame.
+#[tauri::command(async)]
+fn ui_ready(app: AppHandle) {
+    // (show_window takes the mark back once the window is there. Until then nothing may put the page to rest.)
+    if SHOW_WHEN_READY.load(Ordering::SeqCst) {
+        show_window(&app);
+    }
+}
+
+/// Color of the window before the page has drawn (the theme's own, so nothing flashes).
+fn window_color(theme: &str) -> tauri::window::Color {
+    let dark = || {
+        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+            .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
+            .map(|light| light == 0)
+            .unwrap_or(true)
+    };
+    match theme {
+        "light" => tauri::window::Color(0xee, 0xee, 0xf2, 0xff),
+        "system" if !dark() => tauri::window::Color(0xee, 0xee, 0xf2, 0xff),
+        "oled" => tauri::window::Color(0, 0, 0, 0xff),
+        "nord" => tauri::window::Color(0x1d, 0x21, 0x29, 0xff),
+        _ => tauri::window::Color(0x0b, 0x0b, 0x0e, 0xff),
     }
 }
 
@@ -209,7 +314,9 @@ fn allow_asset_dir(app: &AppHandle, dir: &Path) {
 fn set_status(app: &AppHandle, st: &str, msg: &str) {
     *state(app).status.lock().unwrap() = (st.to_string(), msg.to_string());
     let active = st == "running" || st == "starting";
-    if let Some(item) = state(app).tray_toggle.lock().unwrap().as_ref() {
+    // (Not while holding the lock: set_text waits for the main thread, which may want the lock itself.)
+    let item = state(app).tray_toggle.lock().unwrap().clone();
+    if let Some(item) = item {
         let _ = item.set_text(if active { t("tray_stop") } else { t("tray_start") });
     }
     if let Some(tray) = app.tray_by_id("main") {
@@ -230,7 +337,8 @@ fn set_status(app: &AppHandle, st: &str, msg: &str) {
 /// Re-label the tray menu after a language change.
 fn refresh_tray_texts(app: &AppHandle) {
     let st = state(app);
-    for (item, key) in st.tray_items.lock().unwrap().iter().zip(["tray_open", "tray_save", "tray_folder", "tray_quit"]) {
+    let items = st.tray_items.lock().unwrap().clone();
+    for (item, key) in items.iter().zip(["tray_open", "tray_save", "tray_folder", "tray_quit"]) {
         let _ = item.set_text(t(key));
     }
     let (s, m) = st.status.lock().unwrap().clone();
@@ -253,6 +361,8 @@ fn theme_of(theme: &str) -> Option<tauri::Theme> {
 fn game_watch(app: AppHandle) {
     loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
+        let h = app.clone();
+        let _ = app.run_on_main_thread(move || sync_page(&h));
         let st = state(&app);
         let cfg = st.cfg.lock().unwrap().clone();
         let known = st.game.lock().unwrap().clone();
@@ -990,6 +1100,12 @@ fn delete_asset(kind: String, name: String) -> Result<(), String> {
 // ------------------------------------------------------------------- 2.9
 /// Performance graph of a clip (None: recorded without the data).
 #[tauri::command]
+async fn clip_keyframes(app: AppHandle, path: String) -> Result<Vec<f64>, String> {
+    let p = clip_path(&app, &path)?;
+    tauri::async_runtime::spawn_blocking(move || keyframes::read(&p)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
 fn perf_data(app: AppHandle, path: String) -> Option<perflog::PerfData> {
     perflog::load(&library::key(&clip_root(&app), Path::new(&path)))
 }
@@ -2051,7 +2167,7 @@ fn take_screenshot(app: AppHandle) {
     screenshot_flow(app);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_monitors() -> Vec<display::Output> {
     display::outputs()
 }
@@ -2153,18 +2269,43 @@ fn file_key(p: &Path) -> Option<String> {
     Some(format!("{:x}", md5::compute(format!("{}|{}|{}", p.display(), mtime, m.len()))))
 }
 
+/// Thumbnail and length of a clip, as far as they are known already. Remembered until the file changes:
+/// the clip list, the statistics and the phone ask for all clips at once.
 fn cached_meta(p: &Path) -> (Option<PathBuf>, Option<f64>) {
+    type Known = (u64, std::time::SystemTime, PathBuf, Option<f64>);
+    static KNOWN: OnceLock<Mutex<HashMap<PathBuf, Known>>> = OnceLock::new();
+    let known = KNOWN.get_or_init(Default::default);
+    let Some((len, at)) = p.metadata().ok().and_then(|m| Some((m.len(), m.modified().ok()?))) else { return (None, None) };
+    let hit = known.lock().unwrap().get(p).filter(|k| k.0 == len && k.1 == at).map(|k| (k.2.clone(), k.3));
+    if let Some((thumb, dur)) = hit {
+        if thumb.exists() {
+            return (Some(thumb), dur);
+        }
+    }
     let Some(key) = file_key(p) else { return (None, None) };
-    let thumb = config::thumb_dir().join(format!("{key}.jpg"));
-    let dur = std::fs::read_to_string(config::thumb_dir().join(format!("{key}.txt"))).ok()
+    let thumb = Some(config::thumb_dir().join(format!("{key}.jpg"))).filter(|t| t.exists());
+    let dur: Option<f64> = std::fs::read_to_string(config::thumb_dir().join(format!("{key}.txt"))).ok()
         .and_then(|s| s.trim().parse().ok());
-    (thumb.exists().then_some(thumb), dur)
+    if let (Some(t), true) = (&thumb, dur.is_some() || is_image(p)) {
+        let mut k = known.lock().unwrap();
+        if k.len() > 20_000 {
+            k.clear(); // deleted and renamed files stay in it otherwise
+        }
+        k.insert(p.to_path_buf(), (len, at, t.clone(), dur));
+    }
+    (thumb, dur)
+}
+
+/// A screenshot (everything else in the clip folder is a video).
+fn is_image(p: &Path) -> bool {
+    p.extension().map(|x| x.eq_ignore_ascii_case("png")).unwrap_or(false)
 }
 
 /// (game, unix time, title) from "VALORANT_2026-11-28_21-40-12.mp4".
 fn describe(p: &Path, mtime: i64) -> (String, i64, String) {
     let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let re = regex::Regex::new(r"^(.+?)_(\d{4}-\d{2}-\d{2})_(\d{2}-\d{2}-\d{2})").unwrap();
+    static NAME: OnceLock<regex::Regex> = OnceLock::new();
+    let re = NAME.get_or_init(|| regex::Regex::new(r"^(.+?)_(\d{4}-\d{2}-\d{2})_(\d{2}-\d{2}-\d{2})").unwrap());
     // An empty game means "other"; the interface shows it in the chosen language.
     let Some(c) = re.captures(&stem) else { return (String::new(), mtime, stem) };
     let game = c[1].to_string();
@@ -2179,7 +2320,7 @@ fn describe(p: &Path, mtime: i64) -> (String, i64, String) {
 }
 
 // ----------------------------------------------------------------- commands
-#[tauri::command]
+#[tauri::command(async)]
 fn get_info(app: AppHandle) -> AppInfo {
     let st = state(&app);
     let cfg = st.cfg.lock().unwrap().clone();
@@ -2239,12 +2380,12 @@ fn get_encoder(app: AppHandle) -> String {
     state(&app).recorder.encoder_name.lock().unwrap().clone()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_devices() -> (Vec<String>, Vec<String>) {
     audio::list_devices()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_autostart() -> bool {
     autostart_enabled()
 }
@@ -2274,6 +2415,7 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     if new.theme != old.theme {
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.set_theme(theme_of(&new.theme));
+            let _ = w.set_background_color(Some(window_color(&new.theme)));
         }
     }
     if new.language != old.language {
@@ -2351,16 +2493,16 @@ fn hotkey_capture(app: AppHandle, active: bool) {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_clips(app: AppHandle) -> Vec<ClipInfo> {
     let root = clip_root(&app);
     let _ = std::fs::create_dir_all(&root);
     let mut clips: Vec<ClipInfo> = library::files(&root)
         .into_iter()
         .filter_map(|(p, size, mtime)| {
-            let image = p.extension().map(|x| x.eq_ignore_ascii_case("png")).unwrap_or(false);
+            let image = is_image(&p);
             let (game, date, title) = describe(&p, mtime);
-            let (thumb, duration) = if image { (Some(p.clone()), None) } else { cached_meta(&p) };
+            let (thumb, duration) = cached_meta(&p);
             let k = library::key(&root, &p);
             Some(ClipInfo {
                 path: p.to_string_lossy().into_owned(),
@@ -2393,11 +2535,15 @@ async fn clip_meta(app: AppHandle, path: String) -> Result<ClipMeta, String> {
             media::make_thumbnail(&ffmpeg, &p, &thumb);
         }
         let meta = config::thumb_dir().join(format!("{key}.txt"));
-        let duration = std::fs::read_to_string(&meta).ok().and_then(|s| s.trim().parse().ok()).or_else(|| {
-            let d = media::probe_duration(&ffmpeg, &p)?;
-            let _ = std::fs::write(&meta, d.to_string());
-            Some(d)
-        });
+        let duration = if is_image(&p) {
+            None
+        } else {
+            std::fs::read_to_string(&meta).ok().and_then(|s| s.trim().parse().ok()).or_else(|| {
+                let d = media::probe_duration(&ffmpeg, &p)?;
+                let _ = std::fs::write(&meta, d.to_string());
+                Some(d)
+            })
+        };
         Ok(ClipMeta { thumb: thumb.exists().then(|| thumb.to_string_lossy().into_owned()), duration })
     })
     .await
@@ -2514,6 +2660,8 @@ fn quit_app(app: AppHandle) {
 }
 
 fn quit(app: &AppHandle) {
+    QUITTING.store(true, Ordering::SeqCst);
+    SHOW_WHEN_READY.store(false, Ordering::SeqCst);
     chat::stop();
     tunnel::stop();
     remote::stop();
@@ -2522,6 +2670,7 @@ fn quit(app: &AppHandle) {
     replay::hide(app);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.hide();
+        page_active(app, false); // (a session being finished can take a while)
     }
     let st = state(app);
     st.hotkeys.lock().unwrap().clear();
@@ -2634,7 +2783,11 @@ fn main() {
             // for automated UI tests (only in builds with the feature "dev").
             let mut win = app.config().app.windows.iter().find(|w| w.label == "main").cloned()
                 .expect("main window in tauri.conf.json");
+            let minimized = std::env::args().any(|a| a == "--minimized");
+            SHOW_WHEN_READY.fetch_or(!minimized, Ordering::SeqCst);
+            win.focus = !minimized; // a window nobody sees must not take the keyboard from another program
             win.theme = theme_of(&cfg.lock().unwrap().theme);
+            win.background_color = Some(window_color(&cfg.lock().unwrap().theme));
             if let Some(port) = util::test_env("CLIPTOOL_DEVTOOLS_PORT") {
                 if port.parse::<u16>().is_ok() {
                     win.additional_browser_args = Some(format!(
@@ -2707,17 +2860,37 @@ fn main() {
             if c.start_buffer_on_launch {
                 start_recording(&handle);
             }
-            if !std::env::args().any(|a| a == "--minimized") {
-                show_window(&handle);
+            if !SHOW_WHEN_READY.load(Ordering::SeqCst) {
+                sync_page(&handle);
+            } else {
+                let opener = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    ui_ready(opener); // the page did not report: open anyway
+                });
             }
             log::info!("ClipTool {} started", env!("CARGO_PKG_VERSION"));
             Ok(())
         })
         .on_window_event(|window, event| {
+            let app = window.app_handle();
+            if window.label() == "main" {
+                // Minimizing and restoring change the size; the rest (another program shows the window) at least the focus.
+                if let WindowEvent::Resized(_) | WindowEvent::Focused(true) = event {
+                    sync_page(app);
+                }
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
-                let app = window.app_handle();
+                // (Only the main window: overlay and replay are shown past the library and must not be activated.)
+                if window.label() == "main" && window.is_visible().unwrap_or(false) {
+                    let _ = window.show(); // the same the other way round: another program has shown it
+                    let _ = window.hide();
+                }
+                if window.label() == "main" {
+                    page_active(app, false);
+                }
                 if !state(app).tray_hint_shown.swap(true, Ordering::SeqCst) {
                     let hk = state(app).cfg.lock().unwrap().hotkey.to_uppercase();
                     let _ = app.notification().builder().title(t("tray_hint_title"))
@@ -2733,7 +2906,7 @@ fn main() {
             phone_share, phone_stop, upload_prepare, add_marker, find_highlights, get_stats, audio_tracks,
             subtitle_model_ready, download_subtitle_model, auto_subtitles, store_music, store_watermark, save_montage_options,
             share_link, session_toggle, stream_toggle, replay_now, list_stickers, list_sounds, store_sticker, store_sound,
-            sound_file, delete_asset, perf_data, archive_now, make_recap, remote_info, remote_new_link
+            sound_file, delete_asset, perf_data, archive_now, make_recap, remote_info, remote_new_link, ui_ready, clip_keyframes, wake_page
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClipTool");

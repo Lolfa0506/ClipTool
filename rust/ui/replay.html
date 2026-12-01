@@ -16,7 +16,7 @@
     .time { color: #a0a0aa; font-variant-numeric: tabular-nums; }
     video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #000; object-fit: contain; }
     .progress { height: 3px; background: rgba(255, 255, 255, .08); }
-    .progress i { display: block; height: 100%; width: 0; background: #ff5266; }
+    .progress i { display: block; height: 100%; background: #ff5266; transform: scaleX(0); transform-origin: 0 50%; }
   </style>
 </head>
 <body>
@@ -34,6 +34,7 @@
     const fmt = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
     event.listen("replay", (e) => {
       document.getElementById("title").textContent = e.payload.title;
+      progress();
       video.src = core.convertFileSrc(e.payload.path);
       video.currentTime = 0;
       video.play().catch(() => {});
@@ -45,12 +46,15 @@
       video.removeAttribute("src");
       video.load();
     });
-    video.addEventListener("timeupdate", () => {
-      if (video.duration) {
-        bar.style.width = `${(100 * video.currentTime) / video.duration}%`;
-        time.textContent = `${fmt(video.currentTime)} / ${fmt(video.duration)}`;
-      }
-    });
+    // With every picture of the video, so the bar moves evenly (and not more often: a game is running).
+    let picture = 0;
+    function progress() {
+      const at = video.duration ? video.currentTime / video.duration : 0;
+      bar.style.transform = `scaleX(${at})`;
+      const text = video.duration ? `${fmt(video.currentTime)} / ${fmt(video.duration)}` : "";
+      if (time.textContent !== text) time.textContent = text;
+      if (!picture) picture = video.requestVideoFrameCallback(() => { picture = 0; progress(); });
+    }
     video.addEventListener("ended", () => box.classList.remove("show"));
   </script>
 </body>

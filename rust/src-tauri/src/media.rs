@@ -18,7 +18,8 @@ pub fn make_thumbnail(ffmpeg: &Path, path: &Path, out: &Path) -> bool {
     if let Some(dir) = out.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    for seek in ["1", "0"] {
+    let image = path.extension().map(|x| x.eq_ignore_ascii_case("png")).unwrap_or(false);
+    for &seek in if image { &["0"][..] } else { &["1", "0"] } {
         let _ = hidden_command(ffmpeg)
             .args(["-v", "error", "-y", "-ss", seek])
             .args(input(path))
