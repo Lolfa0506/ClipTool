@@ -110,6 +110,8 @@ struct AppInfo {
     state: String,
     message: String,
     running: bool,
+    /// The game excludes its window from recordings right now.
+    blocked: bool,
     buffered: u32,
     buffer_total: u32,
     hotkey: String,
@@ -304,8 +306,16 @@ fn window_focused(app: &AppHandle) -> bool {
 fn notify(app: &AppHandle, title: &str, body: &str) {
     if window_focused(app) {
         let _ = app.emit("toast", body.to_string());
-    } else {
+    } else if state(app).cfg.lock().unwrap().windows_notices {
         let _ = app.notification().builder().title(title).body(body).show();
+    }
+}
+
+/// Unless the message is on screen already: `in_game` in the box over the game (a second one from
+/// Windows, perhaps with a sound of its own, would only be in the way).
+fn notify_unless(app: &AppHandle, in_game: bool, title: &str, body: &str) {
+    if !in_game || window_focused(app) {
+        notify(app, title, body);
     }
 }
 
@@ -361,9 +371,57 @@ fn theme_of(theme: &str) -> Option<tauri::Theme> {
 /// Every 2 s: look for a game in the foreground. A new game starts the recording on its
 /// monitor; when the game process ends, a recording started this way stops again.
 /// If the user stops the recording while a game runs, it is not restarted for that game.
+/// Since when the game has excluded its window from recordings (display::capture_blocked).
+static BLOCKED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// The last `secs` hold nothing: the game has been blocking the recording for longer.
+fn blocked_for(secs: u32) -> bool {
+    BLOCKED.lock().unwrap().is_some_and(|t| t.elapsed().as_secs() >= secs as u64)
+}
+
+/// Say at once when the game blocks being recorded: otherwise one notices it when a clip is missing.
+fn watch_block(app: &AppHandle) {
+    let st = state(app);
+    let game = st.game.lock().unwrap().clone();
+    let window = *st.recorder.current_window.lock().unwrap();
+    let name = game.as_ref().map(|g| g.name.clone()).unwrap_or_default();
+    let blocked = st.recorder.running()
+        && game.is_some_and(|g| (window.is_none() || window == Some(g.hwnd)) && display::capture_blocked(g.hwnd));
+    let was = {
+        let mut b = BLOCKED.lock().unwrap();
+        let was = b.is_some();
+        if blocked != was {
+            *b = blocked.then(std::time::Instant::now);
+        }
+        was
+    };
+    if blocked == was {
+        return;
+    }
+    let cfg = st.cfg.lock().unwrap().clone();
+    if blocked {
+        log::warn!("{name} excludes its window from recordings");
+        if cfg.overlay {
+            overlay::show(app, t("blocked_overlay"), game_window(app));
+        }
+        if cfg.sound_feedback {
+            sound::play(Sound::Failed, cfg.sound_volume);
+        }
+        notify(app, t("blocked_title"), &tf("blocked_text", &[("game", &name)]));
+    } else if st.recorder.running() {
+        log::info!("the game can be recorded again");
+        if cfg.overlay {
+            overlay::show(app, t("unblocked_overlay"), game_window(app));
+        }
+    }
+    let (s, m) = st.status.lock().unwrap().clone();
+    let _ = app.emit("status", StatusPayload { state: s, message: m });
+}
+
 fn game_watch(app: AppHandle) {
     loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
+        watch_block(&app);
         let h = app.clone();
         let _ = app.run_on_main_thread(move || sync_page(&h));
         let st = state(&app);
@@ -627,7 +685,7 @@ fn screenshot_flow(app: AppHandle) {
                 if cfg.overlay {
                     overlay::show(&app, t("overlay_shot"), game_window(&app));
                 }
-                notify(&app, t("overlay_shot"), &p.file_name().unwrap_or_default().to_string_lossy());
+                notify_unless(&app, cfg.overlay, t("overlay_shot"), &p.file_name().unwrap_or_default().to_string_lossy());
             }
             Err(e) => notify(&app, t("save_failed_title"), e),
         }
@@ -724,10 +782,11 @@ fn begin_session(app: AppHandle, auto: bool) {
         match st.recorder.start_session() {
             Ok(()) => {
                 st.session_auto.store(auto, Ordering::SeqCst);
-                if st.cfg.lock().unwrap().overlay {
+                let in_game = st.cfg.lock().unwrap().overlay;
+                if in_game {
                     overlay::show(&app, t("session_started"), game_window(&app));
                 }
-                notify(&app, t("session_title"), t("session_started"));
+                notify_unless(&app, in_game, t("session_title"), t("session_started"));
                 let _ = app.emit("session", true);
             }
             Err(e) => notify(&app, t("session_title"), &e),
@@ -2214,7 +2273,13 @@ fn save_clip_flow(app: AppHandle, seconds: Option<u32>, label: Option<String>) {
     }
     let _ = app.emit("saving", true);
     std::thread::spawn(move || {
-        let res = state(&app).recorder.save_clip(seconds, label.as_deref());
+        let length = seconds.unwrap_or(state(&app).cfg.lock().unwrap().clip_seconds);
+        let res = if blocked_for(length) {
+            let game = state(&app).game.lock().unwrap().as_ref().map(|g| g.name.clone()).unwrap_or_default();
+            Err(tf("blocked_text", &[("game", &game)]))
+        } else {
+            state(&app).recorder.save_clip(seconds, label.as_deref())
+        };
         let cfg = state(&app).cfg.lock().unwrap().clone();
         if res.is_ok() && cfg.overlay {
             let text = match &label {
@@ -2230,8 +2295,8 @@ fn save_clip_flow(app: AppHandle, seconds: Option<u32>, label: Option<String>) {
             Ok(p) => {
                 push_clip(&app, p, if label.is_some() { "push_best" } else { "push_clip" }, label.is_some());
                 *state(&app).last_clip.lock().unwrap() = Some(p.file_name().unwrap_or_default().to_string_lossy().into_owned());
-                notify(&app, t("saved_title"),
-                            &tf("saved", &[("name", &p.file_name().unwrap_or_default().to_string_lossy())]))
+                notify_unless(&app, cfg.overlay, t("saved_title"),
+                              &tf("saved", &[("name", &p.file_name().unwrap_or_default().to_string_lossy())]))
             }
             Err(e) => {
                 log::error!("save clip: {e}");
@@ -2342,6 +2407,7 @@ fn get_info(app: AppHandle) -> AppInfo {
         state: s,
         message: m,
         running: st.recorder.running(),
+        blocked: BLOCKED.lock().unwrap().is_some(),
         buffered: st.recorder.buffered_seconds().min(cfg.buffer_seconds),
         buffer_total: cfg.buffer_seconds,
         hotkey: cfg.hotkey,
@@ -2907,7 +2973,8 @@ fn main() {
                 if window.label() == "main" {
                     page_active(app, false);
                 }
-                if !state(app).tray_hint_shown.swap(true, Ordering::SeqCst) {
+                let notices = state(app).cfg.lock().unwrap().windows_notices;
+                if notices && !state(app).tray_hint_shown.swap(true, Ordering::SeqCst) {
                     let hk = state(app).cfg.lock().unwrap().hotkey.to_uppercase();
                     let _ = app.notification().builder().title(t("tray_hint_title"))
                         .body(tf("tray_hint", &[("hk", &hk)])).show();

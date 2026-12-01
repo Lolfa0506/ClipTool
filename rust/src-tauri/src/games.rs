@@ -138,6 +138,13 @@ fn launcher_name(path_lower: &str, path: &str) -> Option<String> {
 
 /// The game in the foreground, if there is one.
 pub fn foreground_game() -> Option<Game> {
+    if let Some(h) = crate::util::test_env("CLIPTOOL_TEST_GAME") {
+        // Automated tests: this window is the game.
+        let hwnd = h.parse().ok()?;
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid)) };
+        return (pid != 0).then(|| Game { name: "Testspiel".into(), pid, hwnd });
+    }
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
         return None;

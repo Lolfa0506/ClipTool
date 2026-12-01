@@ -109,6 +109,11 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("update_failed", "Update fehlgeschlagen: {e}", "Update failed: {e}"),
     ("update_hash", "Download beschädigt (Prüfsumme stimmt nicht).", "Download is damaged (checksum does not match)."),
     ("updated", "ClipTool wurde auf {v} aktualisiert.", "ClipTool was updated to {v}."),
+    ("blocked_title", "Aufnahme gesperrt", "Recording blocked"),
+    ("blocked_text", "{game} sperrt sein Fenster gerade für jede Aufnahme (Anti-Cheat). Beende das Spiel ganz und starte es neu, dann nimmt ClipTool wieder auf.",
+     "{game} blocks every recording of its window right now (anti-cheat). Quit the game and start it again, then ClipTool records again."),
+    ("blocked_overlay", "Aufnahme gesperrt – Spiel neu starten", "Recording blocked – restart the game"),
+    ("unblocked_overlay", "Die Aufnahme geht wieder", "Recording works again"),
     ("game_started", "{game} erkannt – Aufnahme läuft", "{game} detected – recording"),
     ("game_ended", "{game} beendet – Aufnahme gestoppt", "{game} closed – recording stopped"),
     // 2.5

@@ -94,6 +94,8 @@ pub struct Config {
     pub capture_window: bool,
     /// Small "clip saved" box on top of the game.
     pub overlay: bool,
+    /// Notices from Windows while the window is not in front.
+    pub windows_notices: bool,
     /// Save clips by themselves on kills (CS2, League of Legends).
     pub auto_clips: bool,
     /// Kill moments that become clips, per game: "knife", "1k", "2k", "3k", "4k", "ace".
@@ -225,6 +227,7 @@ impl Default for Config {
             separate_tracks: true,
             capture_window: true,
             overlay: true,
+            windows_notices: true,
             auto_clips: true,
             auto_cs2: ["3k", "4k", "ace", "knife"].map(String::from).to_vec(),
             auto_lol: ["3k", "4k", "ace"].map(String::from).to_vec(),

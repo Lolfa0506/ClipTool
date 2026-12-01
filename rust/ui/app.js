@@ -144,6 +144,8 @@ Object.assign(STR.de, {
   s_window: "Nur das Spielfenster aufnehmen", h_window: "Benachrichtigungen und andere Fenster bleiben draußen",
   s_tracks: "Getrennte Tonspuren", h_tracks: "Spiel und Mikrofon zusätzlich einzeln, zum Nachbearbeiten",
   s_overlay: "Hinweis im Spiel", h_overlay: "Kleine Meldung oben rechts, wenn ein Clip gespeichert wurde",
+  st_blocked: "Aufnahme gesperrt", st_blocked_hint: "{game} sperrt gerade jede Aufnahme (Anti-Cheat). Spiel ganz beenden und neu starten.",
+  s_notices: "Windows-Hinweise", h_notices: "Meldungen unten rechts, wenn das Fenster nicht vorne ist. Manche PCs spielen dabei einen Ton. Gespeicherte Clips meldet Windows nur, wenn der Hinweis im Spiel aus ist",
 });
 Object.assign(STR.en, {
   screenshot: "Screenshot", view: "View", favorite: "Favorite", only_favs: "Favorites only",
@@ -167,6 +169,8 @@ Object.assign(STR.en, {
   s_window: "Record only the game window", h_window: "Notifications and other windows stay out",
   s_tracks: "Separate audio tracks", h_tracks: "Game and microphone also on their own, for editing",
   s_overlay: "In-game notice", h_overlay: "Small message top right when a clip was saved",
+  st_blocked: "Recording blocked", st_blocked_hint: "{game} blocks every recording right now (anti-cheat). Quit the game and start it again.",
+  s_notices: "Windows notices", h_notices: "Messages bottom right while the window is not in front. Some PCs play a sound with them. Saved clips are only reported by Windows if the in-game notice is off",
 });
 
 // Texts added in 2.5.
@@ -466,9 +470,11 @@ function renderStatus() {
   const titles = { running: t("st_running"), starting: t("st_starting"), error: t("st_error") };
   const dot = $("#dot"), detail = $("#status-detail");
   if (dot.className !== `dot ${i.state}`) dot.className = `dot ${i.state}`;
-  setText($("#status-title"), titles[i.state] || t("st_off"));
-  detail.classList.toggle("error", i.state === "error");
-  if (i.state === "running") {
+  const blocked = i.blocked && i.state === "running";
+  setText($("#status-title"), blocked ? t("st_blocked") : titles[i.state] || t("st_off"));
+  detail.classList.toggle("error", i.state === "error" || blocked);
+  if (blocked) setHtml(detail, esc(t("st_blocked_hint", { game: i.game || "" })));
+  else if (i.state === "running") {
     const msg = esc(i.message + (i.hdr ? " · HDR" : ""));
     setHtml(detail, i.game ? `<b>${esc(i.game)}</b><span>${msg}</span>` : `<span>${msg}</span>`);
   } else if (i.state === "stopped") {
@@ -1881,6 +1887,7 @@ function buildSettings() {
       row(t("s_start"), t("h_start"), sw("start_buffer_on_launch")),
       row(t("s_sound"), t("h_sound"), `<button id="sound-test" class="ghost">${esc(t("sound_test"))}</button><span class="muted" id="sound_volume-label"></span><input type="range" id="sound_volume" min="5" max="100" step="5" aria-label="${esc(t("s_vol"))}">${sw("sound_feedback")}`, "sound-row"),
       row(t("s_overlay"), t("h_overlay"), sw("overlay")),
+      row(t("s_notices"), t("h_notices"), sw("windows_notices")),
       packaged ? row(t("s_autostart"), t("h_autostart_store"), "") : row(t("s_autostart"), t("h_autostart"), sw("autostart")),
     ]) +
     (packaged ? "" : group(t("g_updates"), [
@@ -2110,7 +2117,7 @@ function fillSettings() {
   fillStreamQuality(c);
   $("#stream_key").type = "password";
   for (const k of ["draw_mouse", "game_audio", "mic", "start_buffer_on_launch", "sound_feedback", "auto_game", "bitrate_auto",
-    "overlay", "auto_clips", "capture_window", "separate_tracks", "bestof_weekly", "watermark", "hdr_tonemap", "session_auto",
+    "overlay", "windows_notices", "auto_clips", "capture_window", "separate_tracks", "bestof_weekly", "watermark", "hdr_tonemap", "session_auto",
     "voice_command", "overlay_chat", "overlay_alerts", "perf_data", "session_recap", "montage_beats", "archive_favorites",
     "remote_enabled", "away_enabled", "away_control"]) $(`#${k}`).checked = !!c[k];
   for (const k of ["twitch_channel", "overlay_text", "overlay_chat_pos", "archive_days", "relay_code"]) $(`#${k}`).value = c[k] ?? "";
@@ -2298,6 +2305,7 @@ function collect() {
     sound_feedback: $("#sound_feedback").checked,
     sound_volume: n("sound_volume"),
     overlay: $("#overlay").checked,
+    windows_notices: $("#windows_notices").checked,
     auto_clips: $("#auto_clips").checked,
     auto_cs2: $$('.chips[data-game="cs2"] .chip-opt.on').map((b) => b.dataset.cat),
     auto_lol: $$('.chips[data-game="lol"] .chip-opt.on').map((b) => b.dataset.cat),

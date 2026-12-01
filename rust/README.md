@@ -9,6 +9,12 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.15.1
+
+- **Gesperrte Aufnahme** (`display::capture_blocked`): VALORANT schließt sein Fenster manchmal mitten im Spiel von jeder Aufnahme aus (`WDA_EXCLUDEFROMCAPTURE`, Anti-Cheat), bis man es neu startet. Windows liefert dann kein Bild mehr. ClipTool umgeht das nicht, sagt es aber sofort: im Spiel, mit Ton, als Windows-Hinweis und links in der App. Ein Clip, der nur Altes zeigen würde, wird nicht gespeichert.
+- Der Windows-Hinweis „Clip gespeichert“ entfällt, wenn der Hinweis im Spiel an ist. Er war doppelt, und auf manchen PCs spielte Windows dabei trotz stummer Meldung einen Ton.
+- Neuer Schalter **Windows-Hinweise** (`windows_notices`): alle Meldungen von Windows aus.
+
 ## Neu in 2.15
 
 Zwei Fehler sind behoben, durch die Clips fehlten oder den falschen Moment zeigten:
