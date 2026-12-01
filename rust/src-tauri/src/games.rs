@@ -71,7 +71,7 @@ const KNOWN: &[(&str, &str)] = &[
 /// Everyday programs that can be fullscreen but are no game.
 const NOT_GAMES: &[&str] = &[
     "explorer", "chrome", "msedge", "firefox", "opera", "opera_gx", "brave", "vivaldi", "arc", "discord", "spotify",
-    "steam", "steamwebhelper", "epicgameslauncher", "battle.net", "riotclientux", "riotclientservices", "eadesktop",
+    "steam", "steamwebhelper", "epicgameslauncher", "battle.net", "riotclientux", "riotclientservices", "riot client", "eadesktop",
     "upc", "galaxyclient", "obs64", "obs32", "vlc", "mpc-hc64", "mpc-be64", "wmplayer", "potplayermini64",
     "code", "devenv", "cliptool", "applicationframehost", "searchhost", "shellexperiencehost", "startmenuexperiencehost",
     "textinputhost", "lockapp", "taskmgr", "notepad", "winword", "excel", "powerpnt", "outlook", "olk", "teams",

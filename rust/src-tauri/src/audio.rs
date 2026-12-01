@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -28,6 +28,89 @@ const MAX_BUFFER_FRAMES: usize = (RATE as usize) / 4; // drop old audio if a sou
 const TRIM_TO_FRAMES: usize = (RATE as usize) * 8 / 100;
 const STARTUP_SYNC: Duration = Duration::from_secs(4); // drop stale audio while ffmpeg starts up
 const STALE: Duration = Duration::from_millis(50);
+/// Pieces of sound (10 ms or a little more each) that wait for ffmpeg, 40 s at least. While the
+/// game draws nothing, ffmpeg reads nothing.
+const MAX_WAITING: usize = 4096;
+
+enum Piece {
+    Sound(Instant, Vec<u8>),
+    /// So many bytes of sound that did not fit: silence, so the sound stays at its time.
+    Silence(usize),
+}
+
+/// The sound on its way to ffmpeg. Takes as much as fits; what comes while it is full counts as
+/// silence until half of it is gone.
+struct Feed {
+    tx: mpsc::SyncSender<Piece>,
+    waiting: Arc<AtomicUsize>,
+    max: usize,
+    missing: usize,
+}
+
+struct Outlet {
+    rx: mpsc::Receiver<Piece>,
+    waiting: Arc<AtomicUsize>,
+}
+
+fn feed(max: usize) -> (Feed, Outlet) {
+    let (tx, rx) = mpsc::sync_channel(max);
+    let waiting = Arc::new(AtomicUsize::new(0));
+    (Feed { tx, waiting: waiting.clone(), max, missing: 0 }, Outlet { rx, waiting })
+}
+
+impl Feed {
+    /// False: ffmpeg is gone.
+    fn push(&mut self, data: Vec<u8>) -> bool {
+        if self.missing > 0 {
+            if self.waiting.load(Ordering::SeqCst) > self.max / 2 {
+                self.missing += data.len();
+                return true;
+            }
+            if !self.send(Piece::Silence(self.missing)) {
+                return false;
+            }
+            self.missing = 0;
+        }
+        if self.waiting.load(Ordering::SeqCst) >= self.max {
+            self.missing = data.len();
+            return true;
+        }
+        self.send(Piece::Sound(Instant::now(), data))
+    }
+
+    fn send(&self, p: Piece) -> bool {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        self.tx.send(p).is_ok()
+    }
+}
+
+impl Outlet {
+    /// Hand everything to `sink`. ffmpeg reads stdin only once its pipeline runs; sound queued
+    /// before that would land at t=0 and play ahead of the picture, so what is stale is dropped
+    /// during `startup`. After that nothing is dropped (keeps sync).
+    fn run(self, startup: Duration, mut sink: Sink) -> io::Result<()> {
+        let startup_end = Instant::now() + startup;
+        while let Ok(p) = self.rx.recv() {
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+            match p {
+                Piece::Sound(created, data) => {
+                    if Instant::now() >= startup_end || created.elapsed() <= STALE {
+                        sink(&data)?;
+                    }
+                }
+                Piece::Silence(mut n) => {
+                    let zeros = vec![0u8; n.min(1 << 16)];
+                    while n > 0 {
+                        let part = n.min(zeros.len());
+                        sink(&zeros[..part])?;
+                        n -= part;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 pub fn list_devices() -> (Vec<String>, Vec<String>) {
     let host = cpal::default_host();
@@ -295,9 +378,9 @@ pub struct AudioMixer {
 
 impl AudioMixer {
     /// `game_pid`: process of the detected game (its sound only, with audio_source "apps").
-    pub fn start(cfg: &Config, game_pid: Option<u32>, mut sink: Sink) -> Self {
+    pub fn start(cfg: &Config, game_pid: Option<u32>, sink: Sink) -> Self {
         let running = Arc::new(AtomicBool::new(true));
-        let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
+        let (mut feed, outlet) = feed(MAX_WAITING);
         let cfg = cfg.clone();
         let test = crate::util::test_env("CLIPTOOL_TEST_AUDIO").is_some();
 
@@ -394,7 +477,7 @@ impl AudioMixer {
                             put(voice[i][1]);
                         }
                     }
-                    if tx.send((Instant::now(), bytes)).is_err() {
+                    if !feed.push(bytes) {
                         break;
                     }
                     produced += n as u64;
@@ -407,23 +490,13 @@ impl AudioMixer {
             })
             .expect("spawn audio thread");
 
-        // ffmpeg reads stdin only once its pipeline runs. Audio queued before that would
-        // land at t=0 and play ahead of the picture, so stale chunks are dropped during
-        // start-up. After that nothing is dropped (keeps sync).
         let run = running.clone();
         let write = std::thread::Builder::new()
             .name("audio-write".into())
             .spawn(move || {
-                let startup_end = Instant::now() + STARTUP_SYNC;
-                while let Ok((created, data)) = rx.recv() {
-                    if Instant::now() < startup_end && created.elapsed() > STALE {
-                        continue;
-                    }
-                    if sink(&data).is_err() {
-                        log::warn!("audio sink closed");
-                        run.store(false, Ordering::Relaxed);
-                        break;
-                    }
+                if outlet.run(STARTUP_SYNC, sink).is_err() {
+                    log::warn!("audio sink closed");
+                    run.store(false, Ordering::Relaxed);
                 }
             })
             .expect("spawn audio writer");
@@ -449,6 +522,75 @@ mod tests {
 
     /// Steady background noise (fan, hum, room: falls off towards high frequencies, like the
     /// noise here) is taken out almost completely.
+    /// ffmpeg does not read for a while: what fits waits, the rest becomes silence, and every
+    /// piece that was kept comes out at its time.
+    #[test]
+    fn sound_keeps_its_time_through_a_pause() {
+        let (mut feed, outlet) = feed(8);
+        let open = Arc::new(AtomicBool::new(false));
+        let got: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let (o, g) = (open.clone(), got.clone());
+        let t = std::thread::spawn(move || {
+            outlet.run(Duration::ZERO, Box::new(move |d: &[u8]| {
+                while !o.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                g.lock().unwrap().extend_from_slice(d);
+                Ok(())
+            }))
+        });
+        let piece = |n: u32| n.to_le_bytes().repeat(5); // piece n is full of its number, 1 and up
+        for n in 1..=100_000 {
+            assert!(feed.push(piece(n)));
+        }
+        assert!(feed.missing > 99_000 * 20, "nearly all of it did not fit: {}", feed.missing);
+        assert!(feed.waiting.load(Ordering::SeqCst) <= 8);
+        open.store(true, Ordering::SeqCst);
+        for n in 100_001..=100_300 {
+            std::thread::sleep(Duration::from_micros(300));
+            assert!(feed.push(piece(n)));
+        }
+        drop(feed);
+        t.join().unwrap().unwrap();
+        let got = got.lock().unwrap();
+        assert_eq!(got.len(), 100_300 * 20, "not a byte more or less");
+        let mut kept = 0;
+        for (i, p) in got.chunks(20).enumerate() {
+            let n = u32::from_le_bytes(p[..4].try_into().unwrap());
+            assert!(n == 0 || n == i as u32 + 1, "piece {} at the place of {}", n, i + 1);
+            kept += (n != 0) as usize;
+            assert!(p.chunks(4).all(|x| x == &p[..4]));
+        }
+        assert!(kept > 250, "{kept} pieces");
+        assert!(got[got.len() - 20..].iter().any(|b| *b != 0), "the newest sound is there");
+    }
+
+    #[test]
+    fn sound_before_the_picture_is_dropped() {
+        let (mut feed, outlet) = feed(100);
+        let got: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let g = got.clone();
+        feed.push(vec![1; 4]);
+        std::thread::sleep(STALE + Duration::from_millis(30));
+        feed.push(vec![2; 4]);
+        let t = std::thread::spawn(move || {
+            outlet.run(Duration::from_secs(5), Box::new(move |d: &[u8]| {
+                g.lock().unwrap().extend_from_slice(d);
+                Ok(())
+            }))
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        drop(feed);
+        t.join().unwrap().unwrap();
+        assert_eq!(*got.lock().unwrap(), vec![2; 4]);
+        // ffmpeg ended: the mixer notices.
+        let (mut feed, outlet) = super::feed(4);
+        let t = std::thread::spawn(move || outlet.run(Duration::ZERO, Box::new(|_: &[u8]| Err(io::ErrorKind::BrokenPipe.into()))));
+        feed.push(vec![1; 4]);
+        assert!(t.join().unwrap().is_err());
+        assert!(!feed.push(vec![2; 4]));
+    }
+
     #[test]
     fn denoiser_removes_noise() {
         let mut seed = 12345u32;

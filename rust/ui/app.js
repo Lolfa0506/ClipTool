@@ -39,7 +39,7 @@ const STR = {
     s_lang: "Sprache", lang_auto: "Wie Windows",
     s_autogame: "Spiele automatisch erkennen", h_autogame: "Aufnahme startet mit dem Spiel und stoppt, wenn es beendet wird",
     s_start: "Beim Öffnen aufnehmen", h_start: "Aufnahme startet direkt mit ClipTool",
-    s_sound: "Ton beim Speichern", h_sound: "Kurze Bestätigung im Spiel",
+    s_sound: "Ton beim Clippen", h_sound: "ClipTool-Ton, sobald der Clip gespeichert ist. Ein tiefer Ton heißt: hat nicht geklappt", sound_test: "Anhören",
     s_autostart: "Mit Windows starten", h_autostart: "Startet unsichtbar im Infobereich",
     s_hotkey: "Hotkey", h_hotkey: "Speichert die letzten Sekunden", hotkey_press: "Taste drücken … (Rücktaste: keine)",
     s_clip_len: "Clip-Länge", s_buffer: "Buffer", h_buffer: "Wie weit zurück aufgenommen wird",
@@ -50,7 +50,7 @@ const STR = {
     codec_h264: "H.264 – läuft überall", codec_hevc: "HEVC – kleinere Dateien", codec_av1: "AV1 – am kleinsten",
     s_encoder: "Encoder", enc_auto: "Automatisch", enc_cpu: "Prozessor (langsam)",
     s_quality: "Qualität", q_vhigh: "Sehr hoch", q_high: "Hoch", q_mid: "Mittel", q_low: "Niedrig",
-    s_bitrate: "Max. Bitrate", bitrate_auto: "Automatisch", h_bitrate_auto: "Passt sich an Bildrate und Auflösung an", h_bitrate: "Obergrenze bei viel Bewegung",
+    s_bitrate: "Max. Bitrate", bitrate_auto: "Automatisch", h_bitrate_auto: "Passt sich an Bildrate und Auflösung an", h_bitrate: "Obergrenze bei viel Bewegung, höchstens 400 Mbit/s",
     s_mouse: "Mauszeiger aufnehmen",
     s_game: "Spiel-Sound", h_game: "Alles, was du hörst", s_out: "Ausgabegerät", s_vol: "Lautstärke",
     s_mic: "Mikrofon", s_mic_dev: "Mikrofon-Gerät",
@@ -92,7 +92,7 @@ const STR = {
     s_lang: "Language", lang_auto: "Match Windows",
     s_autogame: "Detect games automatically", h_autogame: "Recording starts with the game and stops when it closes",
     s_start: "Record when the app opens", h_start: "Recording starts together with ClipTool",
-    s_sound: "Sound when saving", h_sound: "Short confirmation in game",
+    s_sound: "Sound when clipping", h_sound: "ClipTool's sound as soon as the clip is saved. A low one means it did not work", sound_test: "Listen",
     s_autostart: "Start with Windows", h_autostart: "Starts hidden in the notification area",
     s_hotkey: "Hotkey", h_hotkey: "Saves the last seconds", hotkey_press: "Press a key … (Backspace: none)",
     s_clip_len: "Clip length", s_buffer: "Buffer", h_buffer: "How far back the recording reaches",
@@ -103,7 +103,7 @@ const STR = {
     codec_h264: "H.264 – plays everywhere", codec_hevc: "HEVC – smaller files", codec_av1: "AV1 – smallest",
     s_encoder: "Encoder", enc_auto: "Automatic", enc_cpu: "Processor (slow)",
     s_quality: "Quality", q_vhigh: "Very high", q_high: "High", q_mid: "Medium", q_low: "Low",
-    s_bitrate: "Max. bitrate", bitrate_auto: "Automatic", h_bitrate_auto: "Follows frame rate and resolution", h_bitrate: "Upper limit for fast motion",
+    s_bitrate: "Max. bitrate", bitrate_auto: "Automatic", h_bitrate_auto: "Follows frame rate and resolution", h_bitrate: "Upper limit for fast motion, 400 Mbit/s at most",
     s_mouse: "Record mouse cursor",
     s_game: "Game sound", h_game: "Everything you hear", s_out: "Output device", s_vol: "Volume",
     s_mic: "Microphone", s_mic_dev: "Microphone device",
@@ -371,6 +371,8 @@ const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const gameName = (g) => g || t("other_game");
 const clipTitle = (c) => (c.game ? c.title : c.title || t("other_game"));
+/** Highest bitrate to choose (config::MAX_MBPS in Rust). */
+const MAX_MBPS = 400;
 /** Same formula as display::auto_bitrate in Rust. */
 function autoBitrate(fps, w, h) {
   const px = (Math.max(1, w) * Math.max(1, h)) / (1920 * 1080);
@@ -1793,6 +1795,21 @@ document.addEventListener("keydown", (e) => {
 // --------------------------------------------------------------- settings
 /** Stream bitrates to choose from, in kbit/s (Twitch takes about 8 Mbit/s at most, YouTube up to 50). */
 const STREAM_KBPS = [2500, 3500, 4500, 6000, 8000, 10000, 12000, 15000, 20000, 25000, 30000, 40000, 50000];
+/** Stream quality by setting: [choices, more of them for a server of one's own, label]. Limits as in stream_limits in Rust. */
+const STREAM_QUALITY = {
+  stream_height: [[720, 900, 1080, 1440], [2160], (v) => (v === 2160 ? "4K" : `${v}p`)],
+  stream_fps: [[30, 60], [120, 144, 165, 240], (v) => `${v} FPS`],
+  stream_bitrate_kbps: [STREAM_KBPS, [75, 100, 150, 200, 250, 300, 400, 500].map((m) => m * 1000), (v) => `${fmtNum(v / 1000)} Mbit/s`],
+};
+/** The choices for the service picked; `values`: what to pick (default: what is picked now). The nearest one if it is not there. */
+function fillStreamQuality(values) {
+  const own = $("#stream_service").value === "custom";
+  for (const [id, [usual, more, label]] of Object.entries(STREAM_QUALITY)) {
+    const el = $(`#${id}`), list = own ? [...usual, ...more] : usual, want = values ? values[id] : +el.value;
+    if (el.options.length !== list.length) el.innerHTML = list.map((v) => `<option value="${v}">${esc(label(v))}</option>`).join("");
+    el.value = list.reduce((best, x) => (Math.abs(x - want) < Math.abs(best - want) ? x : best), list[0]);
+  }
+}
 const paintRange = (el) => el.style.setProperty("--p", `${((el.value - el.min) / (el.max - el.min)) * 100}%`);
 let autostartSaved = false;
 const hotkeys = { hotkey: "", hotkey_long: "", hotkey_screenshot: "", hotkey_marker: "", hotkey_replay: "", hotkey_session: "", hotkey_stream: "" };
@@ -1862,7 +1879,7 @@ function buildSettings() {
       row(t("s_lang"), "", sel("language", [["auto", t("lang_auto")], ["de", "Deutsch"], ["en", "English"]], "narrow")),
       row(t("s_autogame"), t("h_autogame"), sw("auto_game")),
       row(t("s_start"), t("h_start"), sw("start_buffer_on_launch")),
-      row(t("s_sound"), t("h_sound"), sw("sound_feedback")),
+      row(t("s_sound"), t("h_sound"), `<button id="sound-test" class="ghost">${esc(t("sound_test"))}</button><span class="muted" id="sound_volume-label"></span><input type="range" id="sound_volume" min="5" max="100" step="5" aria-label="${esc(t("s_vol"))}">${sw("sound_feedback")}`, "sound-row"),
       row(t("s_overlay"), t("h_overlay"), sw("overlay")),
       packaged ? row(t("s_autostart"), t("h_autostart_store"), "") : row(t("s_autostart"), t("h_autostart"), sw("autostart")),
     ]) +
@@ -1910,7 +1927,7 @@ function buildSettings() {
       row(t("s_format"), "", sel("codec", [["h264", t("codec_h264")], ["hevc", t("codec_hevc")], ["av1", t("codec_av1")]])),
       row(t("s_encoder"), "", sel("encoder", [["auto", t("enc_auto")], ["nvenc", "NVIDIA NVENC"], ["amf", "AMD AMF"], ["qsv", "Intel Quick Sync"], ["cpu", t("enc_cpu")]])),
       row(t("s_quality"), "", `<span class="muted" id="quality-label"></span><input type="range" id="quality" min="14" max="34" style="direction: rtl">`),
-      row(t("s_bitrate"), t("h_bitrate_auto"), `<label class="muted" style="display:flex;gap:8px;align-items:center">${esc(t("bitrate_auto"))}${sw("bitrate_auto")}</label><input id="max_bitrate_mbps" type="number" min="5" max="200" step="5" class="narrow"><span class="unit">Mbit/s</span>`, "bitrate-row"),
+      row(t("s_bitrate"), t("h_bitrate_auto"), `<label class="muted" style="display:flex;gap:8px;align-items:center">${esc(t("bitrate_auto"))}${sw("bitrate_auto")}</label><input id="max_bitrate_mbps" type="number" min="5" max="${MAX_MBPS}" step="5" class="narrow"><span class="unit">Mbit/s</span>`, "bitrate-row"),
       row(t("s_mouse"), "", sw("draw_mouse")),
       row(t("s_perf_data"), t("h_perf_data"), sw("perf_data")),
       row(t("s_perf"), t("h_perf"), sel("perf_profile", [["performance", t("perf_performance")], ["balanced", t("perf_balanced")], ["quality", t("perf_quality")]])),
@@ -1931,9 +1948,7 @@ function buildSettings() {
       row(t("s_stream_service"), "", sel("stream_service", [["twitch", "Twitch"], ["youtube", "YouTube"], ["custom", t("stream_custom")]], "mid")),
       row(t("s_stream_server"), t("h_stream_server"), `<input id="stream_server" class="path" placeholder="rtmp://…" spellcheck="false">`, "stream-server-row"),
       row(t("s_stream_key"), t("h_stream_key"), `<input id="stream_key" type="password" class="path key" autocomplete="off" spellcheck="false"><button id="stream-key-show" class="icon-btn" title="${esc(t("stream_key_show"))}"><i>&#xE7B3;</i></button>`),
-      row(t("s_stream_quality"), t("h_stream_quality"), sel("stream_height", [[720, "720p"], [900, "900p"], [1080, "1080p"], [1440, "1440p"]], "tiny") +
-        sel("stream_fps", [[30, "30 FPS"], [60, "60 FPS"]], "tiny") +
-        sel("stream_bitrate_kbps", STREAM_KBPS.map((k) => [k, `${fmtNum(k / 1000)} Mbit/s`]), "tiny")),
+      row(t("s_stream_quality"), t("h_stream_quality"), sel("stream_height", [], "tiny") + sel("stream_fps", [], "tiny") + sel("stream_bitrate_kbps", [], "tiny"), "stream-quality-row"),
       row(t("s_hotkey_stream"), t("h_hotkey_stream"), hkBtn("hotkey_stream")),
       row(t("s_twitch_channel"), t("h_twitch_channel"), `<input id="twitch_channel" class="narrow" style="width:200px" spellcheck="false" placeholder="${esc(t("twitch_channel_ph"))}">`, "twitch-row"),
       row(t("s_overlay_chat"), t("h_overlay_chat"), sel("overlay_chat_pos", [["bl", t("pos_bl")], ["br", t("pos_br")], ["tl", t("pos_tl")], ["tr", t("pos_tr")]], "mid") + sw("overlay_chat"), "overlay-chat-row"),
@@ -1990,6 +2005,7 @@ function buildSettings() {
     setDirty(true);
   };
   $("#preview").onclick = previewMonitor;
+  $("#sound-test").onclick = () => invoke("test_sound", { volume: +$("#sound_volume").value });
   $("#stream-key-show").onclick = () => {
     const k = $("#stream_key");
     k.type = k.type === "password" ? "text" : "password";
@@ -2089,12 +2105,9 @@ function fillSettings() {
   for (const k of ["language", "clip_seconds", "clip_seconds_long", "buffer_seconds", "output_dir", "fps", "codec", "encoder",
     "quality", "max_bitrate_mbps", "game_audio_device", "mic_device", "discord_webhook", "cleanup_days", "cleanup_max_gb",
     "buffer_mode", "perf_profile", "audio_source", "mic_denoise", "stream_service", "stream_server", "stream_key", "share_host"]) $(`#${k}`).value = c[k] ?? "";
-  for (const [k, list] of [["replay_seconds", [5, 10, 15, 20, 30]], ["stream_height", [720, 900, 1080, 1440]], ["stream_fps", [30, 60]],
-    ["stream_bitrate_kbps", STREAM_KBPS]]) {
-    // A value set by hand in config.json that is not in the list: the nearest one.
-    const v = list.reduce((best, x) => (Math.abs(x - c[k]) < Math.abs(best - c[k]) ? x : best), list[0]);
-    $(`#${k}`).value = v;
-  }
+  // A value set by hand in config.json that is not in the list: the nearest one.
+  $("#replay_seconds").value = [5, 10, 15, 20, 30].reduce((best, x) => (Math.abs(x - c.replay_seconds) < Math.abs(best - c.replay_seconds) ? x : best), 5);
+  fillStreamQuality(c);
   $("#stream_key").type = "password";
   for (const k of ["draw_mouse", "game_audio", "mic", "start_buffer_on_launch", "sound_feedback", "auto_game", "bitrate_auto",
     "overlay", "auto_clips", "capture_window", "separate_tracks", "bestof_weekly", "watermark", "hdr_tonemap", "session_auto",
@@ -2118,6 +2131,7 @@ function fillSettings() {
   }
   if ($("#autostart")) $("#autostart").checked = autostartSaved;
   $("#game_volume").value = Math.round(c.game_volume * 100);
+  $("#sound_volume").value = c.sound_volume ?? 60;
   $("#mic_volume").value = Math.round(c.mic_volume * 100);
   hotkeys.hotkey = c.hotkey;
   hotkeys.hotkey_long = c.hotkey_long;
@@ -2146,6 +2160,8 @@ function updateLabels() {
   const q = +$("#quality").value;
   $("#quality-label").textContent = t(q <= 18 ? "q_vhigh" : q <= 22 ? "q_high" : q <= 26 ? "q_mid" : "q_low");
   $("#game_volume-label").textContent = `${$("#game_volume").value} %`;
+  $("#sound_volume-label").textContent = `${$("#sound_volume").value} %`;
+  $("#sound_volume").disabled = $("#sound-test").disabled = !$("#sound_feedback").checked;
   $("#mic_volume-label").textContent = `${$("#mic_volume").value} %`;
   $("#montage_music_volume-label").textContent = `${$("#montage_music_volume").value} %`;
   $("#montage_game_volume-label").textContent = `${$("#montage_game_volume").value} %`;
@@ -2168,7 +2184,10 @@ function updateLabels() {
   const hint = mode === "disk" ? t("h_bm_disk") : mode === "ram" ? t("h_bm_ram", { mb: fmtInt(Math.round(need / 1e6)) })
     : need <= 2e9 ? t("h_bm_auto", { mb: fmtInt(Math.round(need / 1e6)) }) : t("h_bm_auto_big", { mb: fmtInt(Math.round(need / 1e6)) });
   setHint("buffer-mode-row", hint);
-  $("#stream-server-row").classList.toggle("hidden", $("#stream_service").value !== "custom");
+  const ownServer = $("#stream_service").value === "custom";
+  $("#stream-server-row").classList.toggle("hidden", !ownServer);
+  fillStreamQuality();
+  setHint("stream-quality-row", t(ownServer ? "h_stream_quality_own" : "h_stream_quality"));
   const twitch = $("#stream_service").value === "twitch";
   for (const id of ["#twitch-row", "#overlay-chat-row", "#overlay-alerts-row"]) $(id).classList.toggle("hidden", !twitch);
   $("#overlay_chat_pos").disabled = !$("#overlay_chat").checked;
@@ -2266,7 +2285,7 @@ function collect() {
     encoder: $("#encoder").value,
     quality: n("quality"),
     bitrate_auto: $("#bitrate_auto").checked,
-    max_bitrate_mbps: Math.max(5, n("max_bitrate_mbps")),
+    max_bitrate_mbps: Math.min(MAX_MBPS, Math.max(5, n("max_bitrate_mbps"))),
     draw_mouse: $("#draw_mouse").checked,
     game_audio: $("#game_audio").checked,
     game_audio_device: $("#game_audio_device").value,
@@ -2277,6 +2296,7 @@ function collect() {
     separate_tracks: $("#separate_tracks").checked,
     start_buffer_on_launch: $("#start_buffer_on_launch").checked,
     sound_feedback: $("#sound_feedback").checked,
+    sound_volume: n("sound_volume"),
     overlay: $("#overlay").checked,
     auto_clips: $("#auto_clips").checked,
     auto_cs2: $$('.chips[data-game="cs2"] .chip-opt.on').map((b) => b.dataset.cat),
@@ -2712,7 +2732,7 @@ Object.assign(STR.de, {
   g_stream: "Live-Stream", s_stream_service: "Dienst", stream_custom: "Eigener Server",
   s_stream_server: "Server", h_stream_server: "RTMP-Adresse deines Servers",
   s_stream_key: "Stream-Schlüssel", h_stream_key: "Aus dem Dashboard von Twitch bzw. YouTube Studio – gib ihn niemandem",
-  stream_key_show: "Schlüssel zeigen", s_stream_quality: "Stream-Qualität", h_stream_quality: "Auflösung, Bildrate und Bitrate. Twitch nimmt bis etwa 8 Mbit/s, YouTube bis 50 Mbit/s",
+  stream_key_show: "Schlüssel zeigen", s_stream_quality: "Stream-Qualität", h_stream_quality: "Auflösung, Bildrate und Bitrate. Twitch nimmt bis etwa 8 Mbit/s, YouTube bis 50 Mbit/s", h_stream_quality_own: "Höchstens so viel, wie das Spiel (Auflösung) und die Aufnahme (FPS) haben. Grafikkarte, Leitung und Server müssen mithalten",
   s_hotkey_stream: "Live gehen", h_hotkey_stream: "Startet und beendet den Live-Stream",
   g_voice: "Sprachbefehl", s_voice: "„Clip das“ sagen", h_voice: "Sag „Clip das“ oder „Clip speichern“, um einen Clip zu speichern",
   h_voice_on: "Hört zu – sag „Clip das“", h_voice_starting: "Wird gestartet …",
@@ -2765,7 +2785,7 @@ Object.assign(STR.en, {
   g_stream: "Live stream", s_stream_service: "Service", stream_custom: "Own server",
   s_stream_server: "Server", h_stream_server: "RTMP address of your server",
   s_stream_key: "Stream key", h_stream_key: "From the Twitch dashboard or YouTube Studio – never share it",
-  stream_key_show: "Show key", s_stream_quality: "Stream quality", h_stream_quality: "Resolution, frame rate and bitrate. Twitch takes up to about 8 Mbit/s, YouTube up to 50 Mbit/s",
+  stream_key_show: "Show key", s_stream_quality: "Stream quality", h_stream_quality: "Resolution, frame rate and bitrate. Twitch takes up to about 8 Mbit/s, YouTube up to 50 Mbit/s", h_stream_quality_own: "At most what the game (resolution) and the recording (FPS) have. Graphics card, line and server have to keep up",
   s_hotkey_stream: "Go live", h_hotkey_stream: "Starts and ends the live stream",
   g_voice: "Voice command", s_voice: "Say “clip that”", h_voice: "Say “clip that” or “save clip” to save a clip",
   h_voice_on: "Listening – say “clip that”", h_voice_starting: "Starting …",

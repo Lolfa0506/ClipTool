@@ -37,11 +37,11 @@ pub struct Splitter {
     pmt: Option<Vec<u8>>,
 }
 
-fn pid(p: &[u8]) -> u16 {
+pub fn pid(p: &[u8]) -> u16 {
     (((p[1] & 0x1f) as u16) << 8) | p[2] as u16
 }
 
-fn payload_start(p: &[u8]) -> bool {
+pub fn payload_start(p: &[u8]) -> bool {
     p[1] & 0x40 != 0
 }
 
@@ -52,7 +52,7 @@ fn random_access(p: &[u8]) -> bool {
 }
 
 /// PMT PID from a PAT packet.
-fn pmt_pid_of(p: &[u8]) -> Option<u16> {
+pub fn pmt_pid_of(p: &[u8]) -> Option<u16> {
     let afc = (p[3] >> 4) & 3;
     let mut i = 4;
     if afc == 2 || afc == 3 {

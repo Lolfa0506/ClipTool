@@ -19,6 +19,9 @@ pub fn local_dir() -> PathBuf {
 pub fn assets_dir() -> PathBuf {
     local_dir().join("assets")
 }
+/// Highest bitrate to choose (Mbit/s).
+pub const MAX_MBPS: u32 = 400;
+
 pub fn buffer_dir() -> PathBuf {
     local_dir().join("buffer")
 }
@@ -45,6 +48,7 @@ pub struct Config {
     pub codec: String,
     pub encoder: String,
     pub quality: u32,
+    /// At most MAX_MBPS.
     pub max_bitrate_mbps: u32,
     // replay buffer
     pub buffer_seconds: u32,
@@ -62,6 +66,8 @@ pub struct Config {
     // misc
     pub start_buffer_on_launch: bool,
     pub sound_feedback: bool,
+    /// How loud ClipTool's own sounds are, in percent.
+    pub sound_volume: u32,
     pub ffmpeg_path: String,
     /// "auto" (Windows display language), "de" or "en"
     pub language: String,
@@ -205,6 +211,7 @@ impl Default for Config {
             audio_bitrate_kbps: 192,
             start_buffer_on_launch: false, // user starts recording by hand
             sound_feedback: true,
+            sound_volume: 60,
             ffmpeg_path: String::new(),
             language: "auto".into(),
             theme: "dark".into(),

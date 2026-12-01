@@ -618,7 +618,9 @@ fn session(hwnd: isize, ffmpeg: PathBuf, me: &NameFn, window: &WindowFn, active:
     let src = format!("gfxcapture=hwnd={hwnd}:max_framerate=4:capture_cursor=0:crop_left={l}:crop_top={t}:crop_right={r}:crop_bottom={b}");
     let mut child = hidden_command(&ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &src, "-vf",
-               &format!("hwdownload,format=bgra,scale={ow}:{oh}:flags=bicubic"), "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"])
+               &format!("hwdownload,format=bgra,scale={ow}:{oh}:flags=bicubic"),
+               // Real frames only: after a pause (game in the background) ffmpeg would fill the gap with thousands of old ones.
+               "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

@@ -135,7 +135,8 @@ pub fn files(root: &Path) -> Vec<(PathBuf, u64, i64)> {
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
                 let p = e.path();
-                if !p.extension().map(|x| x.eq_ignore_ascii_case(ext)).unwrap_or(false) {
+                // (Names with a dot in front: being written right now.)
+                if !p.extension().map(|x| x.eq_ignore_ascii_case(ext)).unwrap_or(false) || e.file_name().to_string_lossy().starts_with('.') {
                     continue;
                 }
                 if let Ok(m) = e.metadata() {

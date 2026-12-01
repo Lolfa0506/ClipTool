@@ -3,6 +3,7 @@
 
 mod archive;
 mod audio;
+mod av1;
 mod beats;
 mod bestof;
 mod buffer;
@@ -31,6 +32,7 @@ mod push;
 mod remote;
 mod replay;
 mod share;
+mod sound;
 mod stats;
 mod subtitles;
 mod tunnel;
@@ -53,9 +55,10 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, WindowEvent, Wry};
 use tauri_plugin_notification::NotificationExt;
 
-use config::Config;
+use config::{Config, MAX_MBPS};
 use i18n::{t, tf};
 use recorder::Recorder;
+use sound::Sound;
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
@@ -389,7 +392,8 @@ fn game_watch(app: AppHandle) {
                 }
                 let starting = st.status.lock().unwrap().0 == "starting";
                 let suppressed = *st.suppress_pid.lock().unwrap() == Some(g.pid);
-                if cfg.auto_game && !suppressed && !st.recorder.running() && !starting {
+                let ending = QUITTING.load(Ordering::SeqCst) || st.updating.load(Ordering::SeqCst); // a session is being finished
+                if cfg.auto_game && !suppressed && !st.recorder.running() && !starting && !ending {
                     st.auto_started.store(true, Ordering::SeqCst);
                     notify(&app, "ClipTool", &tf("game_started", &[("game", &g.name)]));
                     start_recording(&app);
@@ -507,6 +511,7 @@ fn update_flow(app: AppHandle) {
                 notify(&app, t("update_title"), &tf("updating", &[("v", &info.version)]));
                 st.hotkeys.lock().unwrap().clear();
                 st.recorder.stop();
+                recorder::wait_finishing(std::time::Duration::from_secs(120)); // a session file would be cut off
                 match updater::launch_installer(setup) {
                     Ok(()) => {
                         std::thread::sleep(std::time::Duration::from_millis(800));
@@ -615,7 +620,7 @@ fn screenshot_flow(app: AppHandle) {
         let cfg = st.cfg.lock().unwrap().clone();
         let res = st.recorder.screenshot();
         if cfg.sound_feedback {
-            util::beep(res.is_ok());
+            sound::play(if res.is_ok() { Sound::Tick } else { Sound::Failed }, cfg.sound_volume);
         }
         match &res {
             Ok(p) => {
@@ -640,7 +645,7 @@ fn marker_flow(app: AppHandle) {
         let cfg = st.cfg.lock().unwrap().clone();
         let res = st.recorder.add_marker();
         if cfg.sound_feedback {
-            util::beep(res.is_ok());
+            sound::play(if res.is_ok() { Sound::Tick } else { Sound::Failed }, cfg.sound_volume);
         }
         match res {
             Ok(()) => {
@@ -730,8 +735,11 @@ fn begin_session(app: AppHandle, auto: bool) {
     });
 }
 
-/// Highest stream bitrate (YouTube takes up to about 50 Mbit/s for 4K; Twitch far less).
-const MAX_STREAM_KBPS: u32 = 50_000;
+/// Highest bitrate (kbit/s), picture height and frame rate of the stream. YouTube takes up to about
+/// 50 Mbit/s, Twitch far less; a server of one's own takes what it can.
+fn stream_limits(service: &str) -> (u32, u32, u32) {
+    if service == "custom" { (500_000, 2160, 240) } else { (50_000, 1440, 60) }
+}
 
 /// RTMP address of the stream settings.
 fn stream_target(cfg: &Config) -> Result<recorder::StreamTarget, String> {
@@ -754,9 +762,11 @@ fn stream_target(cfg: &Config) -> Result<recorder::StreamTarget, String> {
         return Err(t("stream_bad_key").into());
     }
     let url = if key.is_empty() { server } else { format!("{server}/{key}") };
-    let height = [480, 720, 900, 1080, 1440].into_iter().find(|h| *h == cfg.stream_height).unwrap_or(1080);
-    let fps = if cfg.stream_fps <= 30 { 30 } else { 60 };
-    Ok(recorder::StreamTarget { url, bitrate_k: cfg.stream_bitrate_kbps.clamp(1000, MAX_STREAM_KBPS), height, fps })
+    let (max_kbps, max_height, max_fps) = stream_limits(&cfg.stream_service);
+    let height = cfg.stream_height.min(max_height);
+    let height = [480, 720, 900, 1080, 1440, 2160].into_iter().find(|h| *h == height).unwrap_or(1080);
+    let fps = [30, 60, 120, 144, 165, 240].into_iter().find(|f| *f >= cfg.stream_fps).unwrap_or(240).min(max_fps);
+    Ok(recorder::StreamTarget { url, bitrate_k: cfg.stream_bitrate_kbps.clamp(1000, max_kbps), height, fps })
 }
 
 /// Go live / end the stream. The recording (re)starts for it; clips keep working while live.
@@ -2194,14 +2204,10 @@ fn toggle_recording_flow(app: &AppHandle) {
 }
 
 fn save_clip_flow(app: AppHandle, seconds: Option<u32>, label: Option<String>) {
-    let (running, sound) = {
-        let st = state(&app);
-        let s = st.cfg.lock().unwrap().sound_feedback;
-        (st.recorder.running(), s)
-    };
-    if !running {
-        if sound {
-            util::beep(false);
+    if !state(&app).recorder.running() {
+        let cfg = state(&app).cfg.lock().unwrap().clone();
+        if cfg.sound_feedback {
+            sound::play(Sound::Failed, cfg.sound_volume);
         }
         notify(&app, t("no_clip_title"), t("no_clip"));
         return;
@@ -2217,8 +2223,8 @@ fn save_clip_flow(app: AppHandle, seconds: Option<u32>, label: Option<String>) {
             };
             overlay::show(&app, &text, game_window(&app));
         }
-        if sound {
-            util::beep(res.is_ok());
+        if cfg.sound_feedback {
+            sound::play(if res.is_ok() { Sound::Saved } else { Sound::Failed }, cfg.sound_volume);
         }
         match &res {
             Ok(p) => {
@@ -2399,7 +2405,9 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     new.ffmpeg_path = old.ffmpeg_path.clone();
     new.fix_buffer();
     new.replay_seconds = new.replay_seconds.clamp(5, 30);
-    new.stream_bitrate_kbps = new.stream_bitrate_kbps.clamp(1000, MAX_STREAM_KBPS);
+    new.sound_volume = new.sound_volume.clamp(5, 100);
+    new.max_bitrate_mbps = new.max_bitrate_mbps.clamp(5, MAX_MBPS);
+    new.stream_bitrate_kbps = new.stream_bitrate_kbps.clamp(1000, stream_limits(&new.stream_service).0);
     let keys: Vec<&String> = [&new.hotkey, &new.hotkey_long, &new.hotkey_screenshot, &new.hotkey_marker, &new.hotkey_replay,
                               &new.hotkey_session, &new.hotkey_stream].into_iter()
         .filter(|k| !k.trim().is_empty()).collect();
@@ -2477,6 +2485,12 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
 #[tauri::command]
 fn toggle_recording(app: AppHandle) {
     toggle_recording_flow(&app);
+}
+
+/// "Listen" in the settings: the sound of a saved clip.
+#[tauri::command]
+fn test_sound(volume: u32) {
+    sound::play(Sound::Saved, volume.clamp(5, 100));
 }
 
 #[tauri::command]
@@ -2775,6 +2789,8 @@ fn main() {
             state(&handle).recorder.set_events(Arc::new(move |e| recorder_event(&he, e)));
             // Folders the pages may show files from, before the first page loads.
             let out_dir = cfg.lock().unwrap().output_dir.clone();
+            let dir = PathBuf::from(&out_dir);
+            std::thread::spawn(move || av1::clean(&dir));
             allow_asset_dir(&handle, Path::new(&out_dir));
             allow_asset_dir(&handle, &config::thumb_dir());
             allow_asset_dir(&handle, &config::local_dir());
@@ -2906,7 +2922,8 @@ fn main() {
             phone_share, phone_stop, upload_prepare, add_marker, find_highlights, get_stats, audio_tracks,
             subtitle_model_ready, download_subtitle_model, auto_subtitles, store_music, store_watermark, save_montage_options,
             share_link, session_toggle, stream_toggle, replay_now, list_stickers, list_sounds, store_sticker, store_sound,
-            sound_file, delete_asset, perf_data, archive_now, make_recap, remote_info, remote_new_link, ui_ready, clip_keyframes, wake_page
+            sound_file, delete_asset, perf_data, archive_now, make_recap, remote_info, remote_new_link, ui_ready, clip_keyframes, wake_page,
+            test_sound
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClipTool");
@@ -2938,5 +2955,18 @@ mod tests {
         c.stream_bitrate_kbps = 90_000;
         let t2 = stream_target(&c).unwrap();
         assert_eq!((t2.height, t2.fps, t2.bitrate_k), (1080, 30, 50000));
+        // A server of one's own takes more than Twitch and YouTube.
+        let quality = |service: &str, height, fps, kbps| {
+            let mut c = cfg(service, "rtmp://192.168.0.5/live", "k");
+            (c.stream_height, c.stream_fps, c.stream_bitrate_kbps) = (height, fps, kbps);
+            let t = stream_target(&c).unwrap();
+            (t.height, t.fps, t.bitrate_k)
+        };
+        assert_eq!(quality("custom", 2160, 240, 500_000), (2160, 240, 500_000));
+        assert_eq!(quality("custom", 1440, 144, 75_000), (1440, 144, 75_000));
+        assert_eq!(quality("custom", 4320, 500, 900_000), (2160, 240, 500_000));
+        for s in ["twitch", "youtube"] {
+            assert_eq!(quality(s, 2160, 240, 500_000), (1440, 60, 50_000));
+        }
     }
 }

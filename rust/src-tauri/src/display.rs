@@ -6,7 +6,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindow};
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsIconic, IsWindow};
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Output {
@@ -67,6 +67,10 @@ pub fn auto_bitrate(fps: u32, width: u32, height: u32) -> u32 {
 
 pub fn window_alive(hwnd: isize) -> bool {
     unsafe { IsWindow(HWND(hwnd as *mut _)).as_bool() }
+}
+
+pub fn minimized(hwnd: isize) -> bool {
+    unsafe { IsIconic(HWND(hwnd as *mut _)).as_bool() }
 }
 
 /// Size of the window's content area.

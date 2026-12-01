@@ -24,9 +24,8 @@ use windows::Win32::UI::Shell::{
     ShellExecuteW, SHFileOperationW, DROPFILES, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
     FO_DELETE, SHFILEOPSTRUCTW,
 };
-use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, MB_ICONHAND, MB_OK, SW_SHOWNORMAL,
+    GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
 };
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -351,12 +350,6 @@ pub fn shell_open(path: &Path) {
 
 pub fn show_in_explorer(path: &Path) {
     let _ = Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
-}
-
-pub fn beep(ok: bool) {
-    unsafe {
-        let _ = MessageBeep(if ok { MB_OK } else { MB_ICONHAND });
-    }
 }
 
 /// True when ClipTool runs from its MSIX package (Microsoft Store): updates and autostart are then

@@ -9,6 +9,22 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.15
+
+Zwei Fehler sind behoben, durch die Clips fehlten oder den falschen Moment zeigten:
+
+- **AV1** (`av1.rs`): ffmpeg schreibt AV1 zwar in MPEG-TS, liest es dort aber nicht wieder („muxed as a private data stream“). Clips, Sessions und Sofort-Wiederholungen scheiterten. Jetzt holt ClipTool das Bild selbst aus dem Puffer und gibt es ffmpeg als IVF, mit seinen Zeitstempeln. Der Ton geht als kleiner eigener MPEG-TS mit.
+- **Pausen** (`Pace` in `recorder.rs`): Zeichnet das Spielfenster nichts (Alt+Tab aus einem Vollbildspiel, minimiert), steht ffmpeg. Danach füllt es die Lücke mit Kopien des letzten Bilds. Nach langen Pausen bei hoher Bildrate lag die Aufnahme so minutenlang zurück. Bräuchte sie dafür mehr als 20 Sekunden, fängt sie jetzt neu an (der Puffer ist dann leer), sonst bleibt alles, wie es ist. Der wartende Ton füllt nicht mehr den Arbeitsspeicher: Nach 40 bis 60 Sekunden wird er durch gleich lange Stille ersetzt. Der Kill-Feed-Leser bekommt nur echte Bilder.
+- War das Fenster beim Start der Aufnahme minimiert, startet sie neu, sobald es wieder da ist. Vorher brach sie ab oder blieb winzig.
+- Starten, Stoppen und Neustarten kommen sich nicht mehr in die Quere, und ein Neustart wartet auf einen Clip, der gerade gespeichert wird.
+- Der Riot Client gilt nicht mehr als Spiel.
+
+Dazu:
+
+- **Eigener Ton** (`sound.rs`) statt des Windows-Tons: drei helle Töne, sobald ein Clip gespeichert ist, zwei tiefe, wenn es nicht geklappt hat. Lautstärke und „Anhören“ in den Einstellungen. Die Töne werden berechnet, es gibt keine Dateien.
+- **Live-Stream an einen eigenen Server** bis 4K, 240 FPS und 500 Mbit/s. Mehr als das Spiel und die Aufnahme haben, wird nicht gesendet. Für Twitch und YouTube bleiben die alten Grenzen.
+- **Max. Bitrate** bis 400 Mbit/s (vorher 200). Startet ein Encoder damit nicht, versucht es ClipTool mit 200. SVT-AV1 (Prozessor) kann höchstens 100.
+
 ## Neu in 2.13
 
 Sicherheit: eine Durchsicht der ganzen App und des Servers, alle gefundenen Lücken sind zu.
