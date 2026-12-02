@@ -138,6 +138,47 @@ pub fn pairs(words: &[Word]) -> Vec<Pair> {
     out
 }
 
+/// A frame of the kill feed without what only looks like one.
+pub struct View {
+    pub pairs: Vec<Pair>,
+    /// VALORANT names the player's killer ("KILLED BY <agent>"): the player died.
+    pub died: bool,
+}
+
+/// Words of VALORANT's own screens that pair up like names (the menu, the combat report).
+const UI_WORDS: &[&str] = &["voicechat", "textchat", "pings", "communications", "allowcommunications", "teamvoicevolume", "combatreport",
+                            "outgoing", "creds", "killedby"];
+
+/// Letters and digits only, small, without the corrections for names.
+fn plain(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+}
+
+/// The rows of a frame that are the kill feed. Not: the panel about the player's own death below it (its
+/// killer and an icon pair up like a row, and would count as a death on the player's team), VALORANT's
+/// menus over the game (in rows of "VOICE CHAT ... TEXT CHAT" they looked like kills).
+pub fn view(words: &[Word]) -> View {
+    let caps = |t: &str| t.starts_with('K') && t.chars().filter(|c| c.is_alphabetic()).all(|c| c.is_uppercase() || c == 'l');
+    let killed_by = words.iter().filter(|w| {
+        let t = normalize(&w.text);
+        caps(&w.text) && (t.starts_with("kiiiedby")
+            || (t == "kiiied" && words.iter().any(|v| {
+                v.x > w.x && v.x - (w.x + w.w) < w.h * 2.0 && (v.y - w.y).abs() < w.h.max(v.h) * 0.6 && plain(&v.text).starts_with("by")
+            })))
+    }).map(|w| w.y).reduce(f32::min);
+    let mut ps = pairs(words);
+    if let Some(y) = killed_by {
+        ps.retain(|p| p.y + p.h <= y);
+    }
+    ps.retain(|p| !UI_WORDS.contains(&plain(&p.left).as_str()) && !UI_WORDS.contains(&plain(&p.right).as_str()));
+    // A menu or the scoreboard: the same row twice, or more rows than the kill feed shows.
+    let mut seen = std::collections::HashSet::new();
+    if ps.len() > 6 || ps.iter().any(|p| !seen.insert((normalize(&p.left), normalize(&p.right)))) {
+        ps.clear();
+    }
+    View { pairs: ps, died: killed_by.is_some() }
+}
+
 /// (killer, victim) of each row, top row first.
 #[cfg(test)]
 pub fn rows(words: &[Word]) -> Vec<(String, String)> {
@@ -299,15 +340,30 @@ pub struct Feed {
     /// Death row read once, waiting for a second read.
     death_seen: Option<Instant>,
     death: Option<Instant>,
+    /// The panel about the player's death: when last seen, and in how many frames in a row.
+    panel: Option<(Instant, u32)>,
 }
 
 impl Feed {
-    pub fn update(&mut self, rows: &[(String, String)], me: &str, now: Instant) -> Vec<Seen> {
+    /// `died`: VALORANT shows who killed the player.
+    pub fn update(&mut self, rows: &[(String, String)], me: &str, now: Instant, died: bool) -> Vec<Seen> {
         self.tracks.retain(|t| {
             now.duration_since(t.last) < SAME_ROW && (t.counted || now.duration_since(t.first) <= CONFIRM)
         });
         let mut out = Vec::new();
         let mut mine = Vec::new();
+        // The panel: a death once it was read in a second frame, and only once while it is shown.
+        if died {
+            let reads = match self.panel {
+                Some((t, n)) if now.duration_since(t) <= VISIBLE => n + 1,
+                _ => 1,
+            };
+            self.panel = Some((now, reads));
+            if reads == 2 && self.death.map_or(true, |d| now.duration_since(d) > SAME_ROW) {
+                self.death = Some(now);
+                out.push(Seen::Death);
+            }
+        }
         let mut died = false;
         for (left, right) in rows {
             let (me_left, me_right) = (is_name(left, me), is_name(right, me));
@@ -433,36 +489,54 @@ pub fn avg_color(frame: &[u8], width: u32, x: f32, y: f32, w: f32, h: f32) -> Op
 struct RoundDeath {
     victim: String,
     team: Team,
+    /// The player's name was read as the killer (in any of the frames: once may be misread).
+    by_me: bool,
     first: Instant,
     reads: u32,
-    counted: bool,
+    /// Its place in `Round::counted`.
+    slot: Option<usize>,
 }
 
-/// Deaths per team in the current round, to see a clutch: the player alone against `n` and
-/// all of them die. Counts only what was read in two frames; anything uncertain (a row missed,
-/// a color not read) leaves a clutch out rather than inventing one.
+/// Deaths per team in the current round, to see a clutch: the player is the last of the team, against
+/// `n`, and kills all `n`. Counts only what was read in two frames; anything uncertain (a row missed, a
+/// color not read, an enemy that died by somebody else's hand) leaves a clutch out rather than inventing one.
 #[derive(Default)]
 pub struct Round {
     deaths: Vec<RoundDeath>,
+    /// Counted deaths: (team, the player's own kill, when first seen).
+    counted: Vec<(Team, bool, Instant)>,
     allies_dead: u32,
     enemies_dead: u32,
     me_dead: bool,
     /// Enemies alive when the player became the last of the team.
     alone_vs: Option<u32>,
+    /// Since when it looks won, and against how many (the player could still be traded).
+    won_since: Option<(Instant, u32)>,
     won: bool,
 }
 
 /// Players per team in VALORANT's spike modes.
 const TEAM: u32 = 5;
+/// So long the player has to live after the last kill (a trade is no clutch), and once the round is over: so
+/// long a death row or the panel needs for its second read.
+const SURVIVE: Duration = Duration::from_secs(2);
+const SURVIVE_OVER: Duration = Duration::from_millis(750);
 
 impl Round {
-    /// Returns Some(n) once, when a 1 v n clutch is won.
-    pub fn update(&mut self, rows: &[Row], me: &str, now: Instant) -> Option<u32> {
-        self.deaths.retain(|d| d.counted || now.duration_since(d.first) <= CONFIRM);
+    /// The player died (also when the kill feed row was not read: VALORANT named the killer).
+    pub fn player_died(&mut self) {
+        self.me_dead = true;
+    }
+
+    /// Returns Some(n) once, when a 1 v n clutch is won. `over`: VALORANT logged the end of the round (its
+    /// last kill may still be read afterwards); the player lives through it, there is no need to wait.
+    pub fn update(&mut self, rows: &[Row], me: &str, now: Instant, over: bool) -> Option<u32> {
+        self.deaths.retain(|d| d.slot.is_some() || now.duration_since(d.first) <= CONFIRM);
         let mut used = vec![false; self.deaths.len()];
         for row in rows {
             // The player's own kills: the player's team, whatever the color looks like.
-            let killer_team = if is_name(&row.left, me) { Some(Team::Ally) } else { row.team };
+            let by_me = is_name(&row.left, me);
+            let killer_team = if by_me { Some(Team::Ally) } else { row.team };
             let Some(killer_team) = killer_team else { continue };
             let victim = normalize(&row.right);
             if victim.is_empty() {
@@ -472,7 +546,7 @@ impl Round {
             // The victim is on the other team, unless the killer is the victim (fall, own ability).
             let team = if me_victim {
                 Team::Ally
-            } else if same_victim(&normalize(&row.left), &victim) && !is_name(&row.left, me) {
+            } else if same_victim(&normalize(&row.left), &victim) && !by_me {
                 killer_team
             } else if killer_team == Team::Ally {
                 Team::Enemy
@@ -485,35 +559,66 @@ impl Round {
                     used[i] = true;
                     let d = &mut self.deaths[i];
                     d.reads += 1;
-                    if !d.counted && d.reads >= 2 {
-                        d.counted = true;
-                        self.count(team, me_victim);
+                    d.by_me |= by_me;
+                    match d.slot {
+                        Some(k) if k < self.counted.len() => self.counted[k].1 |= d.by_me && d.team == Team::Enemy,
+                        Some(_) => {}
+                        None if d.reads >= 2 => {
+                            let (team, mine, first) = (d.team, d.by_me && !me_victim, d.first);
+                            match (team, me_victim) {
+                                (_, true) => self.me_dead = true,
+                                (Team::Ally, false) => self.allies_dead += 1,
+                                (Team::Enemy, false) => self.enemies_dead += 1,
+                            }
+                            // (The player's own death has no place among the team's.)
+                            d.slot = Some(if me_victim { usize::MAX } else { self.counted.len() });
+                            if !me_victim {
+                                self.counted.push((team, mine, first));
+                            }
+                        }
+                        None => {}
                     }
                 }
                 None => {
-                    self.deaths.push(RoundDeath { victim, team, first: now, reads: 1, counted: false });
+                    self.deaths.push(RoundDeath { victim, team, by_me, first: now, reads: 1, slot: None });
                     used.push(true);
                 }
             }
         }
-        if !self.me_dead && self.alone_vs.is_none() && self.allies_dead >= TEAM - 1 && self.enemies_dead < TEAM {
-            self.alone_vs = Some(TEAM - self.enemies_dead);
+        if self.won || self.me_dead {
+            self.won_since = None;
+            return None;
         }
-        match self.alone_vs {
-            Some(n) if !self.won && !self.me_dead && self.enemies_dead >= TEAM => {
-                self.won = true;
-                Some(n)
+        // In the order they happened (a row may be counted a moment after a later one). Not the player.
+        let mut order = self.counted.clone();
+        order.sort_by_key(|d| d.2);
+        let (mut allies, mut enemies, mut alone, mut mine_after, mut others_after) = (0, 0, None, 0, 0);
+        for (team, by_me, _) in order {
+            match team {
+                Team::Ally => {
+                    allies += 1;
+                    if allies == TEAM - 1 {
+                        alone = Some(TEAM - enemies.min(TEAM));
+                    }
+                }
+                Team::Enemy if alone.is_some() && by_me => mine_after += 1,
+                Team::Enemy if alone.is_some() => others_after += 1,
+                Team::Enemy => enemies += 1,
             }
-            _ => None,
         }
-    }
-
-    fn count(&mut self, team: Team, me: bool) {
-        match (team, me) {
-            (_, true) => self.me_dead = true,
-            (Team::Ally, false) => self.allies_dead += 1,
-            (Team::Enemy, false) => self.enemies_dead += 1,
+        self.alone_vs = alone;
+        // Five of the player's team dead: one of them was the player, read wrong.
+        let clutch = alone.filter(|&n| n > 0 && allies < TEAM && others_after == 0 && mine_after >= n);
+        let Some(n) = clutch else {
+            self.won_since = None;
+            return None;
+        };
+        let since = self.won_since.get_or_insert((now, n)).0;
+        if now.duration_since(since) < if over { SURVIVE_OVER } else { SURVIVE } {
+            return None;
         }
+        self.won = true;
+        Some(n)
     }
 }
 
@@ -620,8 +725,9 @@ fn round_watch(active: ActiveFn, window: WindowFn) {
                 if active() {
                     log::info!("valorant: round ended");
                     // A little later: the last kill of the round is read from the feed a moment
-                    // after the game logs the round end.
-                    events::finish_in(Game::Valorant, GRACE);
+                    // after the game logs the round end (and, in rounds of 5 against 5, it may be a clutch).
+                    let more = if BOMB_MODE.load(Ordering::SeqCst) { Duration::from_secs(1) } else { Duration::ZERO };
+                    events::finish_in(Game::Valorant, GRACE + more);
                 }
             }
             raw.clear();
@@ -695,15 +801,16 @@ fn session(hwnd: isize, ffmpeg: PathBuf, me: &NameFn, window: &WindowFn, active:
         }
         let Ok(words) = recognize(&engine, &frame, ow, oh) else { continue };
         let now = Instant::now();
-        let found = pairs(&words);
-        let plain: Vec<(String, String)> = found.iter().map(|p| (p.left.clone(), p.right.clone())).collect();
-        for seen in feed.update(&plain, &name, now) {
+        let View { pairs: found, died } = view(&words);
+        let rows: Vec<(String, String)> = found.iter().map(|p| (p.left.clone(), p.right.clone())).collect();
+        for seen in feed.update(&rows, &name, now, died) {
             match seen {
                 // Kills of a round belong together: the group ends with the round or the death,
                 // the long wait only covers a missed round end.
                 Seen::Kill => events::kill(Game::Valorant, None, false, Duration::from_secs(60)),
                 Seen::Death => {
                     log::info!("valorant: death");
+                    round.player_died();
                     events::finish_in(Game::Valorant, GRACE);
                 }
             }
@@ -726,7 +833,8 @@ fn session(hwnd: isize, ffmpeg: PathBuf, me: &NameFn, window: &WindowFn, active:
                 .iter()
                 .map(|p| Row { left: p.left.clone(), right: p.right.clone(), team: team_at(&frame, ow, p.x, p.y, p.w, p.h) })
                 .collect();
-            if let Some(n) = round.update(&teams, &name, now) {
+            // (Until the new round begins: the last kill is often read after the round's end.)
+            if let Some(n) = round.update(&teams, &name, now, round_change.is_some()) {
                 events::clutch(Game::Valorant, n);
             }
         }
@@ -798,27 +906,27 @@ mod tests {
         let row = |l: &str, r: &str| (l.to_string(), r.to_string());
         // A row counts once it is read in a second frame, and only once.
         let one = vec![row("TestPlayer", "BotA")];
-        assert_eq!(f.update(&one, me, ms(0)), vec![]);
-        assert_eq!(f.update(&one, me, ms(250)), vec![Seen::Kill]);
-        assert_eq!(f.update(&one, me, ms(500)), vec![]);
+        assert_eq!(f.update(&one, me, ms(0), false), vec![]);
+        assert_eq!(f.update(&one, me, ms(250), false), vec![Seen::Kill]);
+        assert_eq!(f.update(&one, me, ms(500), false), vec![]);
         let two = vec![one[0].clone(), row("TestPIayer", "BotB")];
-        assert_eq!(f.update(&two, me, ms(1000)), vec![]);
-        assert_eq!(f.update(&two, me, ms(1250)), vec![Seen::Kill]);
-        assert_eq!(f.update(&two, me, ms(4000)), vec![]);
+        assert_eq!(f.update(&two, me, ms(1000), false), vec![]);
+        assert_eq!(f.update(&two, me, ms(1250), false), vec![Seen::Kill]);
+        assert_eq!(f.update(&two, me, ms(4000), false), vec![]);
         // A name in another alphabet, read differently in every frame, is one kill.
         for (i, v) in ["AinZ t*liåt", "AinZ", "_ - Ainz t!$liåt", "Ainz", "e Ainz"].iter().enumerate() {
-            let k = f.update(&[row("TestPlayer", v)], me, ms(5000 + 250 * i as u64));
+            let k = f.update(&[row("TestPlayer", v)], me, ms(5000 + 250 * i as u64), false);
             assert_eq!(k, if i == 1 { vec![Seen::Kill] } else { vec![] }, "{v}");
         }
         // A wrong pair from a single frame (caught mid-animation) does not count.
-        assert_eq!(f.update(&[row("TestPlayer", "Hush")], me, ms(7000)), vec![]);
-        assert_eq!(f.update(&[], me, ms(7250)), vec![]);
-        assert_eq!(f.update(&[], me, ms(9000)), vec![]);
+        assert_eq!(f.update(&[row("TestPlayer", "Hush")], me, ms(7000), false), vec![]);
+        assert_eq!(f.update(&[], me, ms(7250), false), vec![]);
+        assert_eq!(f.update(&[], me, ms(9000), false), vec![]);
         // Death: also read twice.
         let dead = vec![row("Enemy", "TestPlayer")];
-        assert_eq!(f.update(&dead, me, ms(9250)), vec![]);
-        assert_eq!(f.update(&dead, me, ms(9500)), vec![Seen::Death]);
-        assert_eq!(f.update(&dead, me, ms(10000)), vec![]);
+        assert_eq!(f.update(&dead, me, ms(9250), false), vec![]);
+        assert_eq!(f.update(&dead, me, ms(9500), false), vec![Seen::Death]);
+        assert_eq!(f.update(&dead, me, ms(10000), false), vec![]);
     }
 
     #[test]
@@ -831,8 +939,8 @@ mod tests {
         let mut t = 0;
         // Each row is read twice (two frames), like on screen.
         let mut feed = |round: &mut Round, rows: Vec<Row>| {
-            let a = round.update(&rows, me, ms(t));
-            let b = round.update(&rows, me, ms(t + 250));
+            let a = round.update(&rows, me, ms(t), false);
+            let b = round.update(&rows, me, ms(t + 250), false);
             t += 1000;
             a.or(b)
         };
@@ -844,8 +952,107 @@ mod tests {
         assert_eq!(round.alone_vs, Some(3));
         assert_eq!(feed(&mut round, vec![row("Luna", "AinZ", Team::Ally)]), None);
         assert_eq!(feed(&mut round, vec![row("Luna", "skiper", Team::Ally)]), None);
-        assert_eq!(feed(&mut round, vec![row("Luna", "Niedzwiedzica", Team::Ally)]), Some(3));
+        assert_eq!(feed(&mut round, vec![row("Luna", "Niedzwiedzica", Team::Ally)]), None, "she could still be traded");
+        assert_eq!(feed(&mut round, vec![row("Luna", "Niedzwiedzica", Team::Ally)]), None);
+        assert_eq!(feed(&mut round, vec![]), Some(3), "alive two seconds after the last kill");
         assert_eq!(feed(&mut round, vec![row("Luna", "Niedzwiedzica", Team::Ally)]), None, "only once");
+        let alone = |round: &mut Round, feed: &mut dyn FnMut(&mut Round, Vec<Row>) -> Option<u32>| {
+            for ally in ["Vulpes", "Chamber", "Nakumotte", "Ahri"] {
+                assert_eq!(feed(round, vec![row("AinZ", ally, Team::Enemy)]), None);
+            }
+        };
+        // The last enemy dies by somebody else's hand (a teammate's ability, the spike, a menu read as a row): no clutch.
+        let mut round = Round::default();
+        alone(&mut round, &mut feed);
+        for (killer, enemy) in [("Luna", "AinZ"), ("Luna", "skiper"), ("Luna", "Leloch"), ("Luna", "Hush"), ("Vulpes", "Niedzwiedzica")] {
+            feed(&mut round, vec![row(killer, enemy, Team::Ally)]);
+        }
+        for _ in 0..4 {
+            assert_eq!(feed(&mut round, vec![]), None);
+        }
+        // The round ends right after the last kill: no need to wait.
+        let mut round = Round::default();
+        alone(&mut round, &mut feed);
+        for enemy in ["AinZ", "skiper", "Leloch", "Hush"] {
+            feed(&mut round, vec![row("Luna", enemy, Team::Ally)]);
+        }
+        assert_eq!(feed(&mut round, vec![row("Luna", "Niedzwiedzica", Team::Ally)]), None);
+        assert_eq!(round.update(&[], me, ms(5_000_000), true), Some(5));
+        assert_eq!(round.update(&[], me, ms(5_000_250), true), None, "only once");
+        assert_eq!(feed(&mut round, vec![]), None, "only once");
+        // The round is over, the last kill counted just now: a moment for a death read late (a trade).
+        // (Four enemies and four teammates die, then the player is alone against one.)
+        let at = |n: u64| ms(3_000_000 + n);
+        let one_left = |round: &mut Round| {
+            for (i, (killer, victim, team)) in [("Vulpes", "skiper", Team::Ally), ("Vulpes", "Leloch", Team::Ally), ("Vulpes", "Hush", Team::Ally),
+                                                ("Vulpes", "Niedzwiedzica", Team::Ally), ("AinZ", "Vulpes", Team::Enemy), ("AinZ", "Chamber", Team::Enemy),
+                                                ("AinZ", "Nakumotte", Team::Enemy), ("AinZ", "Ahri", Team::Enemy)].into_iter().enumerate() {
+                round.update(&[row(killer, victim, team)], me, at(500 * i as u64), false);
+                round.update(&[row(killer, victim, team)], me, at(500 * i as u64 + 250), false);
+            }
+        };
+        let mut round = Round::default();
+        one_left(&mut round);
+        assert_eq!(round.alone_vs, Some(1));
+        round.update(&[row("Luna", "AinZ", Team::Ally)], me, at(5000), true);
+        assert_eq!(round.update(&[row("Luna", "AinZ", Team::Ally)], me, at(5250), true), None);
+        assert_eq!(round.update(&[row("Luna", "AinZ", Team::Ally)], me, at(6000), true), Some(1), "a moment later");
+        let mut round = Round::default();
+        one_left(&mut round);
+        round.update(&[row("Luna", "AinZ", Team::Ally)], me, at(5000), true);
+        round.update(&[row("Luna", "AinZ", Team::Ally), row("Hush", "Luna", Team::Enemy)], me, at(5250), true);
+        assert_eq!(round.update(&[row("Hush", "Luna", Team::Enemy)], me, at(5500), true), None, "traded");
+        assert_eq!(round.update(&[], me, at(7000), true), None);
+        // Not if the round ends without it (or with the player dead).
+        let mut round = Round::default();
+        alone(&mut round, &mut feed);
+        assert_eq!(round.update(&[], me, ms(6_000_000), true), None);
+        // The player's name misread in one of the frames of a kill: still the player's kill.
+        let mut round = Round::default();
+        let at = |n: u64| ms(2_000_000 + n);
+        for (i, ally) in ["Vulpes", "Chamber", "Nakumotte", "Ahri"].into_iter().enumerate() {
+            round.update(&[row("AinZ", ally, Team::Enemy)], me, at(1000 * i as u64), false);
+            round.update(&[row("AinZ", ally, Team::Enemy)], me, at(1000 * i as u64 + 250), false);
+        }
+        round.update(&[row("Lun4", "AinZ", Team::Ally)], me, at(5000), false);
+        round.update(&[row("Luna", "AinZ", Team::Ally)], me, at(5250), false);
+        for (i, enemy) in ["skiper", "Leloch", "Hush", "Niedzwiedzica"].into_iter().enumerate() {
+            round.update(&[row("Luna", enemy, Team::Ally)], me, at(6000 + 1000 * i as u64), false);
+            round.update(&[row("Luna", enemy, Team::Ally)], me, at(6250 + 1000 * i as u64), false);
+        }
+        assert_eq!(round.update(&[], me, at(10_500), true), Some(5));
+        // Traded: the player dies right after the last kill.
+        let mut round = Round::default();
+        alone(&mut round, &mut feed);
+        for enemy in ["AinZ", "skiper", "Leloch", "Hush", "Niedzwiedzica"] {
+            feed(&mut round, vec![row("Luna", enemy, Team::Ally)]);
+        }
+        round.player_died();
+        for _ in 0..4 {
+            assert_eq!(feed(&mut round, vec![]), None);
+        }
+        // Five of the team dead: one of them was the player (her name read wrong).
+        let mut round = Round::default();
+        alone(&mut round, &mut feed);
+        feed(&mut round, vec![row("Chicao", "Liar", Team::Enemy)]);
+        for enemy in ["AinZ", "skiper", "Leloch", "Hush", "Niedzwiedzica"] {
+            feed(&mut round, vec![row("Luna", enemy, Team::Ally)]);
+        }
+        for _ in 0..4 {
+            assert_eq!(feed(&mut round, vec![]), None);
+        }
+        // An enemy that died before the player was alone, but was counted a moment later (read in fewer frames).
+        let mut round = Round::default();
+        let at = |n: u64| ms(1_000_000 + n);
+        for (i, ally) in ["Vulpes", "Chamber", "Nakumotte"].into_iter().enumerate() {
+            round.update(&[row("AinZ", ally, Team::Enemy)], me, at(1000 * i as u64), false);
+            round.update(&[row("AinZ", ally, Team::Enemy)], me, at(1000 * i as u64 + 250), false);
+        }
+        round.update(&[row("Ahri", "Hush", Team::Ally)], me, at(5000), false);
+        round.update(&[row("AinZ", "Ahri", Team::Enemy)], me, at(5100), false);
+        round.update(&[row("AinZ", "Ahri", Team::Enemy)], me, at(5350), false);
+        round.update(&[row("Ahri", "Hush", Team::Ally)], me, at(6000), false);
+        assert_eq!(round.alone_vs, Some(4));
 
         // The player dies: no clutch, even if the team wins.
         let mut round = Round::default();
@@ -859,10 +1066,10 @@ mod tests {
         // A row read in one frame only, or without a color, counts nothing.
         let mut round = Round::default();
         for ally in ["Vulpes", "Chamber", "Nakumotte", "Ahri"] {
-            round.update(&[row("AinZ", ally, Team::Enemy)], me, ms(t));
+            round.update(&[row("AinZ", ally, Team::Enemy)], me, ms(t), false);
             t += 3000;
         }
-        round.update(&[Row { left: "AinZ".into(), right: "Vulpes".into(), team: None }], me, ms(t));
+        round.update(&[Row { left: "AinZ".into(), right: "Vulpes".into(), team: None }], me, ms(t), false);
         assert_eq!((round.allies_dead, round.alone_vs), (0, None));
     }
 
@@ -886,6 +1093,43 @@ mod tests {
         assert_eq!(mode_of("[x]LogGameFlow: /Game/GameModes/Bomb/BombGameMode.BombGameMode_C"), Some("Bomb"));
         assert_eq!(mode_of("/Game/GameModes/_Development/Swiftplay_EoRCredits_GameMode"), None);
         assert_eq!(mode_of("/Game/GameModes/Deathmatch/DeathmatchGameMode.X"), Some("Deathmatch"));
+    }
+
+    #[test]
+    fn menus_and_the_death_panel_are_no_kill_feed() {
+        let w = |text: &str, x: f32, y: f32| Word { text: text.into(), x, y, w: text.len() as f32 * 11.0, h: 20.0 };
+        // VALORANT's menu over the game (from a real frame).
+        let menu: Vec<Word> = [56.0, 140.0, 226.0].iter().flat_map(|&y| [w("VOICE", 56.0, y), w("CHAT", 114.0, y), w("TEXTCHAT", 300.0, y), w("PINGS", 564.0, y)])
+            .chain([w("ALLOW", 188.0, 10.0), w("COMMUNICATIONS", 277.0, 10.0), w("TEAM", 841.0, 10.0), w("VOICE", 911.0, 10.0), w("VOLUME", 981.0, 10.0)])
+            .collect();
+        assert!(!pairs(&menu).is_empty());
+        assert!(view(&menu).pairs.is_empty() && !view(&menu).died, "{:?}", view(&menu).pairs.iter().map(|p| (p.left.clone(), p.right.clone(), p.y)).collect::<Vec<_>>());
+        // The player's death: the panel below the kill feed is no row, the row above it stays.
+        let dead = vec![w("Chicao", 888.0, 108.0), w("Luna", 1293.0, 108.0), w("KILLED", 1001.0, 344.0), w("BY", 1079.0, 344.0), w("CHAMBER", 1114.0, 344.0),
+                        w("Chicao", 728.0, 585.0), w("Liar", 1449.0, 587.0)];
+        let v = view(&dead);
+        assert!(v.died);
+        assert_eq!(v.pairs.iter().map(|p| (p.left.as_str(), p.right.as_str())).collect::<Vec<_>>(), [("Chicao", "Luna")]);
+        assert!(view(&[w("KILLEDBY", 1001.0, 344.0), w("CHAMBER", 1114.0, 344.0)]).died);
+        assert!(view(&[w("KILLED", 1001.0, 344.0), w("BYEHAMBER", 1079.0, 344.0)]).died);
+        // Rows of the combat report.
+        assert!(view(&[w("OUTGOING", 100.0, 50.0), w("COMBAT REPORT", 400.0, 50.0), w("CREDS", 100.0, 120.0), w("PING", 400.0, 120.0)]).pairs.is_empty());
+        // The kill feed itself, also a player who is called like a word ("Killer").
+        let feed = vec![w("Killer", 700.0, 100.0), w("Luna", 1000.0, 100.0), w("Luna", 700.0, 140.0), w("Bot", 1000.0, 140.0)];
+        let v = view(&feed);
+        assert!(!v.died && v.pairs.len() == 2);
+        let mut f = Feed::default();
+        let t0 = Instant::now();
+        assert!(f.update(&[], "Luna", t0, true).is_empty() && f.update(&[], "Luna", t0 + Duration::from_millis(250), true) == [Seen::Death]);
+        // However long it is shown: one death. The next one is a new death.
+        for i in 2..80 {
+            assert!(f.update(&[], "Luna", t0 + Duration::from_millis(250 * i), true).is_empty());
+        }
+        let later = t0 + Duration::from_secs(60);
+        assert!(f.update(&[], "Luna", later, true).is_empty() && f.update(&[], "Luna", later + Duration::from_millis(250), true) == [Seen::Death]);
+        // A player called like the panel is no death.
+        assert!(!view(&[w("KilledByLuna", 700.0, 100.0), w("Bot", 1000.0, 100.0)]).died);
+        assert!(view(&[w("KIILED", 1001.0, 344.0), w("BY", 1079.0, 344.0)]).died && view(&[w("KIlLED", 1001.0, 344.0), w("BY", 1079.0, 344.0)]).died);
     }
 
     #[test]
@@ -931,7 +1175,7 @@ mod tests {
         let mut kills = 0;
         for (i, frame) in raw.chunks_exact(size).enumerate() {
             let words = recognize(&engine, frame, ow, oh).unwrap();
-            let rs = rows(&words);
+            let rs: Vec<(String, String)> = view(&words).pairs.into_iter().map(|p| (p.left, p.right)).collect();
             let at = i as f64 / 4.0;
             if std::env::var("CLIPTOOL_VALO_WORDS").ok().and_then(|v| v.split_once('-').map(|(x, y)| (x.parse::<f64>().unwrap(), y.parse::<f64>().unwrap())))
                 .map_or(false, |(x, y)| at >= x && at <= y) {
@@ -940,19 +1184,22 @@ mod tests {
                 println!("{at:6.2} s rows: {rs:?}");
             }
             let now = t0 + Duration::from_millis(250 * i as u64);
-            let teams: Vec<Row> = pairs(&words).iter()
+            let teams: Vec<Row> = view(&words).pairs.iter()
                 .map(|p| Row { left: p.left.clone(), right: p.right.clone(), team: team_at(frame, ow, p.x, p.y, p.w, p.h) })
                 .collect();
             if std::env::var_os("CLIPTOOL_VALO_TEAMS").is_some() && !teams.is_empty() {
                 let cs: Vec<String> = pairs(&words).iter().map(|p| format!("{}->{} {:?} {:?}", p.left, p.right, avg_color(frame, ow, p.x, p.y, p.w, p.h), team_at(frame, ow, p.x, p.y, p.w, p.h))).collect();
                 println!("{at:6.2} s teams: {cs:?}");
             }
-            if let Some(n) = round.update(&teams, &name, now) {
+            if let Some(n) = round.update(&teams, &name, now, false) {
                 println!("{at:6.2} s  CLUTCH 1v{n}");
             }
-            for seen in feed.update(&rs, &name, now) {
+            let died = view(&words).died;
+            for seen in feed.update(&rs, &name, now, died) {
                 if seen == Seen::Kill {
                     kills += 1;
+                } else {
+                    round.player_died();
                 }
                 println!("{:6.2} s  {seen:?}  rows: {rs:?}", i as f64 / 4.0);
             }
