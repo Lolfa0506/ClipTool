@@ -188,6 +188,7 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("stream_bad_server", "Die Server-Adresse muss mit rtmp:// oder rtmps:// beginnen.", "The server address must start with rtmp:// or rtmps://."),
     ("stream_bad_key", "Der Stream-Schlüssel enthält Zeichen, die nicht gehen (Leerzeichen, |, [ oder ]).", "The stream key has characters that do not work (spaces, |, [ or ])."),
     ("voice_mic_blocked", "Windows erlaubt den Zugriff aufs Mikrofon nicht. Erlaube ihn unter Einstellungen > Datenschutz > Mikrofon.", "Windows blocks the microphone. Allow it in Settings > Privacy > Microphone."),
+    ("voice_mic_ask", "Windows hat ClipTool das Mikrofon noch nicht erlaubt. Erlaube es, wenn Windows fragt, oder unter Einstellungen > Datenschutz > Mikrofon.", "Windows has not allowed the microphone for ClipTool yet. Allow it when Windows asks, or in Settings > Privacy > Microphone."),
     ("stream_live", "Du bist live", "You are live"),
     ("stream_ended", "Live-Stream beendet", "Live stream ended"),
     ("stream_failed", "Verbindung zum Live-Stream verloren: {e}", "Lost the connection to the live stream: {e}"),

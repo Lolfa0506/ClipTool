@@ -31,6 +31,8 @@ use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTIT
 pub const MIC_BLOCKED: &str = "Microphone access is blocked in the Windows privacy settings. \
 Turn on Settings > Privacy & security > Microphone > \"Microphone access\" and \
 \"Let desktop apps access your microphone\".";
+/// Error text when Windows has not asked the user yet whether ClipTool may use the microphone (Store version).
+pub const MIC_ASK: &str = "Windows has not allowed the microphone for ClipTool yet. Allow it when Windows asks, or in Settings > Privacy & security > Microphone.";
 const MIC_UNAVAILABLE: &str = "No microphone available. Connect or enable a microphone and \
 make it the default recording device in the Windows sound settings.";
 const SPEECH_PRIVACY: &str = "Speech recognition is blocked by the Windows speech privacy \
@@ -199,13 +201,11 @@ fn win_err(what: &str, e: &windows::core::Error) -> String {
 /// Readable text for a speech status that is not Success.
 fn status_err(what: &str, status: SpeechRecognitionResultStatus) -> String {
     match status {
-        SpeechRecognitionResultStatus::MicrophoneUnavailable => {
-            if mic_blocked_in_settings() {
-                MIC_BLOCKED.to_string()
-            } else {
-                MIC_UNAVAILABLE.to_string()
-            }
-        }
+        SpeechRecognitionResultStatus::MicrophoneUnavailable => match crate::mic::access() {
+            crate::mic::Access::Denied => MIC_BLOCKED.to_string(),
+            crate::mic::Access::Ask => MIC_ASK.to_string(),
+            crate::mic::Access::Allowed => MIC_UNAVAILABLE.to_string(),
+        },
         SpeechRecognitionResultStatus::GrammarLanguageMismatch => {
             "The voice command grammar does not match the recognizer language.".to_string()
         }
@@ -239,26 +239,6 @@ fn confidence_name(c: SpeechRecognitionConfidence) -> &'static str {
         SpeechRecognitionConfidence::Low => "low",
         _ => "rejected",
     }
-}
-
-/// True if the Windows privacy settings deny the microphone to desktop apps (the Store version has its own switch there).
-fn mic_blocked_in_settings() -> bool {
-    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-    use winreg::RegKey;
-    const KEY: &str =
-        r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
-    let denied = |root, path: &str| {
-        RegKey::predef(root)
-            .open_subkey(path)
-            .and_then(|k| k.get_value::<String, _>("Value"))
-            .map(|v| v.eq_ignore_ascii_case("Deny"))
-            .unwrap_or(false)
-    };
-    let store = crate::util::package_family_name();
-    let own = store.as_deref().unwrap_or("NonPackaged");
-    denied(HKEY_LOCAL_MACHINE, KEY)
-        || (store.is_some() && denied(HKEY_CURRENT_USER, KEY)) // the switch for all Store apps
-        || denied(HKEY_CURRENT_USER, &format!(r"{KEY}\{own}"))
 }
 
 /// Supported grammar languages with their tags.
@@ -631,8 +611,11 @@ impl VoiceCommands {
         if clean_phrases(phrases).is_empty() {
             return Err("No voice command phrases given.".to_string());
         }
-        if mic_blocked_in_settings() {
-            return Err(MIC_BLOCKED.to_string());
+        match crate::mic::access() {
+            crate::mic::Access::Denied => return Err(MIC_BLOCKED.to_string()),
+            // (Listening would end at once, again and again: Windows has to ask first.)
+            crate::mic::Access::Ask => return Err(MIC_ASK.to_string()),
+            crate::mic::Access::Allowed => {}
         }
         let (ctl_tx, ctl_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -822,7 +805,7 @@ mod tests {
         let other = windows::core::Error::from(HRESULT(0x8000_4005_u32 as i32));
         assert!(win_err("Doing X", &other).starts_with("Doing X failed"));
         let status = status_err("X", SpeechRecognitionResultStatus::MicrophoneUnavailable);
-        assert!(status == MIC_BLOCKED || status == MIC_UNAVAILABLE);
+        assert!(status == MIC_BLOCKED || status == MIC_ASK || status == MIC_UNAVAILABLE);
     }
 
     #[test]

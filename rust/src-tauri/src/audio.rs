@@ -476,7 +476,11 @@ impl Sources {
         let mic = find_device(&self.cfg.mic_device, false)
             .ok_or_else(|| "no microphone".to_string())
             .and_then(|d| open_device(&d, false, self.cfg.mic_volume, Kind::Mic, denoise))
-            .map_err(|e| self.report("mic", &e))
+            .map_err(|e| match crate::mic::access() {
+                crate::mic::Access::Allowed => self.report("mic", &e),
+                // (The page shows what to do about it.)
+                a => self.report("mic", &format!("{e} (Windows privacy settings: microphone {})", a.name())),
+            })
             .ok();
         self.list.extend(mic);
     }

@@ -2,22 +2,22 @@
 // Captures what one process and its child processes render, as 48 kHz stereo f32.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use windows::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT, PROPVARIANT};
+use windows::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT, PCWSTR, PROPVARIANT};
 use windows::Win32::Foundation::{CloseHandle, E_NOINTERFACE, E_POINTER, HANDLE, S_OK, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    ActivateAudioInterfaceAsync, IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Vtbl,
-    IAudioCaptureClient, IAudioClient, AUDCLNT_BUFFERFLAGS_SILENT,
+    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
+    IActivateAudioInterfaceCompletionHandler_Vtbl, IAudioCaptureClient, IAudioClient, AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
-    WAVE_FORMAT_PCM,
+    WAVE_FORMAT_PCM, DEVINTERFACE_AUDIO_CAPTURE,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, IAgileObject, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
@@ -97,6 +97,8 @@ struct ActivateHandler {
     vtbl: *const IActivateAudioInterfaceCompletionHandler_Vtbl,
     refs: AtomicU32,
     done: Arc<Event>,
+    /// If given: the activation's result code, read when it completes (for callers that do not keep the operation).
+    result: Option<Arc<AtomicI32>>,
 }
 
 static HANDLER_VTBL: IActivateAudioInterfaceCompletionHandler_Vtbl = IActivateAudioInterfaceCompletionHandler_Vtbl {
@@ -109,8 +111,8 @@ static HANDLER_VTBL: IActivateAudioInterfaceCompletionHandler_Vtbl = IActivateAu
 };
 
 impl ActivateHandler {
-    fn create(done: Arc<Event>) -> IActivateAudioInterfaceCompletionHandler {
-        let obj = Box::new(ActivateHandler { vtbl: &HANDLER_VTBL, refs: AtomicU32::new(1), done });
+    fn create(done: Arc<Event>, result: Option<Arc<AtomicI32>>) -> IActivateAudioInterfaceCompletionHandler {
+        let obj = Box::new(ActivateHandler { vtbl: &HANDLER_VTBL, refs: AtomicU32::new(1), done, result });
         // from_raw takes over the initial reference.
         unsafe { IActivateAudioInterfaceCompletionHandler::from_raw(Box::into_raw(obj) as *mut c_void) }
     }
@@ -150,8 +152,22 @@ unsafe extern "system" fn handler_release(this: *mut c_void) -> u32 {
     left
 }
 
-unsafe extern "system" fn handler_activate_completed(this: *mut c_void, _op: *mut c_void) -> HRESULT {
+unsafe extern "system" fn handler_activate_completed(this: *mut c_void, op: *mut c_void) -> HRESULT {
     let obj = &*(this as *const ActivateHandler);
+    if let Some(slot) = &obj.result {
+        let code = match IActivateAudioInterfaceAsyncOperation::from_raw_borrowed(&op) {
+            Some(op) => {
+                let mut hr = HRESULT(0);
+                let mut unknown: Option<IUnknown> = None; // (released at once: only the result is wanted)
+                match op.GetActivateResult(&mut hr, &mut unknown) {
+                    Ok(()) => hr.0,
+                    Err(e) => e.code().0,
+                }
+            }
+            None => E_POINTER.0,
+        };
+        slot.store(code, Ordering::SeqCst);
+    }
     let _ = SetEvent(obj.done.0);
     S_OK
 }
@@ -296,7 +312,7 @@ fn activate_client(pid: u32) -> Result<IAudioClient, String> {
     };
 
     let done = Arc::new(Event::new()?);
-    let handler = ActivateHandler::create(done.clone());
+    let handler = ActivateHandler::create(done.clone(), None);
     let op = unsafe {
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
@@ -318,6 +334,44 @@ fn activate_client(pid: u32) -> Result<IAudioClient, String> {
     hr.ok().map_err(|e| format!("audio interface activation failed: {e}"))?;
     let unknown = unknown.ok_or("audio interface activation returned no interface")?;
     unknown.cast::<IAudioClient>().map_err(|e| format!("activated object is not an IAudioClient: {e}"))
+}
+
+/// "{2EEF81BE-…}": the default microphone, as ActivateAudioInterfaceAsync takes it.
+fn default_mic_id() -> String {
+    let g = DEVINTERFACE_AUDIO_CAPTURE;
+    let d = g.data4;
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        g.data1, g.data2, g.data3, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
+    )
+}
+
+/// Opens the default microphone with ActivateAudioInterfaceAsync and does not wait for it. Called on the
+/// thread with the windows, this is what makes Windows ask the user whether ClipTool may use the
+/// microphone (Store version, while its switch is still "Prompt"; Windows cannot show the question for a
+/// background thread). `then` runs on a thread of its own with the result once Windows is done (S_OK:
+/// allowed, E_ACCESSDENIED: not), or with ERROR_TIMEOUT after `wait`. The microphone itself is not used.
+pub fn ask_for_mic(wait: Duration, then: impl FnOnce(HRESULT) + Send + 'static) -> Result<(), String> {
+    let done = Arc::new(Event::new()?);
+    let result = Arc::new(AtomicI32::new(0));
+    let handler = ActivateHandler::create(done.clone(), Some(result.clone()));
+    let id: Vec<u16> = default_mic_id().encode_utf16().chain(Some(0)).collect();
+    // (The operation runs on without this reference, like in Microsoft's WASAPI samples.)
+    let _op = unsafe { ActivateAudioInterfaceAsync(PCWSTR(id.as_ptr()), &IAudioClient::IID, None, &handler) }
+        .map_err(|e| format!("ActivateAudioInterfaceAsync failed: {e}"))?;
+    std::thread::Builder::new()
+        .name("mic question".into())
+        .spawn(move || {
+            let ms = wait.as_millis().min(u32::MAX as u128 - 1) as u32;
+            let hr = if unsafe { WaitForSingleObject(done.0, ms) } == WAIT_OBJECT_0 {
+                HRESULT(result.load(Ordering::SeqCst))
+            } else {
+                HRESULT(0x8007_05B4_u32 as i32) // ERROR_TIMEOUT
+            };
+            then(hr);
+        })
+        .map(|_| ())
+        .map_err(|e| format!("could not start a thread: {e}"))
 }
 
 fn open_stream(pid: u32) -> Result<Stream, String> {
@@ -409,6 +463,33 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::sync::Mutex;
     use std::time::Instant;
+
+    #[test]
+    fn default_microphone_id() {
+        assert_eq!(default_mic_id(), "{2EEF81BE-33FA-4800-9670-1CD474972C3F}");
+    }
+
+    /// Outside a package Windows asks nothing: the answer comes at once (allowed, or no microphone there).
+    #[test]
+    fn asking_for_the_microphone_answers() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let (tx, rx) = mpsc::channel();
+        ask_for_mic(Duration::from_secs(10), move |hr| {
+            let _ = tx.send(hr);
+        })
+        .unwrap();
+        let hr = rx.recv_timeout(Duration::from_secs(15)).expect("no answer");
+        // Opened, no microphone, or not allowed on this PC: all are answers. Only no answer is wrong.
+        const E_NOTFOUND: i32 = 0x8007_0490_u32 as i32;
+        const AUDCLNT_E_DEVICE_INVALIDATED: i32 = 0x8889_0004_u32 as i32;
+        const E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
+        assert!(
+            hr.is_ok() || [E_NOTFOUND, AUDCLNT_E_DEVICE_INVALIDATED, E_ACCESSDENIED].contains(&hr.0),
+            "{hr:?}"
+        );
+    }
 
     /// Kills the child process when dropped.
     struct Kill(Child);

@@ -97,6 +97,11 @@ const STR = {
     g_updates: "Updates", s_upd_check: "Automatisch nach Updates suchen", h_upd_check: "Beim Start und alle 6 Stunden",
     upd_check_now: "Jetzt suchen", upd_checking: "Suche …", upd_none: "Neueste Version", upd_found: "Version {v} gefunden",
     upd_failed: "Update fehlgeschlagen: {e}", upd_ready: "Update geprüft und bereit",
+    mic_ask_title: "Mikrofon noch nicht erlaubt", mic_denied_title: "Mikrofon gesperrt",
+    mic_ask_text: "Windows muss ClipTool das Mikrofon erst erlauben. Bis dahin fehlt deine Stimme in den Clips.",
+    mic_denied_text: "Windows lässt ClipTool nicht ans Mikrofon. Erlaube es in den Windows-Einstellungen unter Datenschutz und Sicherheit > Mikrofon.",
+    mic_allow: "Erlauben", mic_settings: "Windows-Einstellungen öffnen",
+    mic_asked: "Windows fragt jetzt nach dem Mikrofon. Kommt keine Frage, schalte ClipTool in den Windows-Einstellungen ein.",
     upd_confirm_title: "Update auf Version {v}", upd_later: "Später", upd_whats_new: "Neu",
     upd_confirm_body: "Eine neue Version von ClipTool ist da. Jetzt installieren? ClipTool startet danach neu.",
     upd_recording_warn: "Die laufende Aufnahme wird dafür beendet.",
@@ -149,6 +154,11 @@ const STR = {
     upd_loading: "Downloading update … {p} %", upd_installing: "Installing update …",
     g_updates: "Updates", s_upd_check: "Check for updates automatically", h_upd_check: "At start and every 6 hours",
     upd_check_now: "Check now", upd_checking: "Checking …", upd_none: "Latest version", upd_found: "Found version {v}",
+    mic_ask_title: "Microphone not allowed yet", mic_denied_title: "Microphone blocked",
+    mic_ask_text: "Windows has to allow the microphone for ClipTool first. Until then your voice is missing from the clips.",
+    mic_denied_text: "Windows does not let ClipTool use the microphone. Allow it in the Windows settings under Privacy & security > Microphone.",
+    mic_allow: "Allow", mic_settings: "Open Windows settings",
+    mic_asked: "Windows asks for the microphone now. If no question comes, switch ClipTool on in the Windows settings.",
     upd_failed: "Update failed: {e}", upd_ready: "Update verified and ready",
     upd_confirm_title: "Update to version {v}", upd_later: "Later", upd_whats_new: "What's new",
     upd_confirm_body: "A new version of ClipTool is available. Install it now? ClipTool restarts afterwards.",
@@ -608,6 +618,7 @@ function renderStatus() {
   setTitle($("#buffer"), i.buffer_ram ? t("buffer_ram_tip", { mb: fmtInt(i.buffer_mb) }) : "");
   renderEmpty();
   renderUpdate();
+  renderMic();
   renderQuick();
 }
 
@@ -629,6 +640,22 @@ function renderUpdate() {
   setTitle(btn, i.update.page);
 }
 $("#update-btn").onclick = () => confirmUpdate();
+
+/** Windows does not let ClipTool use the microphone ("ask": the Store version, Windows has not asked yet), and the
+ *  microphone or the voice command is on: say so, with the way to allow it. */
+function micBlocked() {
+  const i = state.info, c = state.cfg;
+  return !!(i && c && i.mic_access && i.mic_access !== "allowed" && (c.mic || c.voice_command)) && i.mic_access;
+}
+function renderMic() {
+  const a = micBlocked();
+  $("#mic-box").classList.toggle("hidden", !a);
+  if (!a) return;
+  setHtml($("#mic-text"), `<b>${esc(t(a === "ask" ? "mic_ask_title" : "mic_denied_title"))}</b><br>${esc(t(a === "ask" ? "mic_ask_text" : "mic_denied_text"))}`);
+  $("#mic-ask").classList.toggle("hidden", a !== "ask");
+}
+$("#mic-ask").onclick = () => invoke("clip_action", { action: "mic_ask", path: "" }).then(() => toast(t("mic_asked")));
+$("#mic-settings").onclick = () => invoke("clip_action", { action: "mic_settings", path: "" });
 
 /** "What's new" lines ("- ...") from the release notes. */
 function releaseLines(notes) {
@@ -2236,7 +2263,7 @@ function buildSettings() {
       row(t("s_audio_source"), t("h_audio_source"), sel("audio_source", [["apps", t("as_apps")], ["system", t("as_system")]]), "audio-source-row"),
       row(t("s_out"), "", sel("game_audio_device", deviceOptions(0, cfg.game_audio_device)), "out-device-row"),
       row(t("s_vol"), "", `<span class="muted" id="game_volume-label"></span><input type="range" id="game_volume" min="0" max="200">`),
-      row(t("s_mic"), "", sw("mic")),
+      row(t("s_mic"), "", sw("mic"), "mic-row"),
       row(t("s_mic_dev"), "", sel("mic_device", deviceOptions(1, cfg.mic_device))),
       row(t("s_vol"), "", `<span class="muted" id="mic_volume-label"></span><input type="range" id="mic_volume" min="0" max="200">`),
       row(t("s_denoise"), t("h_denoise"), sel("mic_denoise", [["off", t("dn_off")], ["normal", t("dn_normal")], ["strong", t("dn_strong")]], "narrow")),
@@ -2521,6 +2548,7 @@ function updateLabels() {
   $("#audio_source").disabled = !$("#game_audio").checked;
   $("#mic_denoise").disabled = !$("#mic").checked;
   voiceHint();
+  micHint();
   hotkeyHints();
 }
 /** Is the buffer kept in memory? Same rule as buffer::use_ram in Rust; null: depends on how much this PC has. */
@@ -2564,6 +2592,14 @@ function voiceHint() {
   setHint("voice-row", box.checked && state.cfg.voice_command
     ? (v === "on" ? t("h_voice_on") : v === "off" ? t("h_voice_starting") : v) : t("h_voice"));
   $("#voice-row-hint").classList.toggle("error", box.checked && state.cfg.voice_command && v !== "on" && v !== "off");
+}
+/** Microphone row: what is wrong when Windows does not let ClipTool use it. */
+function micHint() {
+  const box = $("#mic");
+  if (!box || !state.info) return;
+  const a = state.info.mic_access, bad = box.checked && !!a && a !== "allowed";
+  setHint("mic-row", bad ? t(a === "ask" ? "mic_ask_text" : "mic_denied_text") : "");
+  $("#mic-row-hint").classList.toggle("error", bad);
 }
 /** Hint line under the label of the settings row `id` (created if the row has none). */
 function setHint(id, text) {
@@ -3204,7 +3240,7 @@ function renderQuick() {
   const replay = $("#replay-btn");
   replay.disabled = i.state !== "running";
   setTitle(replay, t("q_replay_tip") + (i.hotkey_replay ? ` (${fmtHotkey(i.hotkey_replay)})` : ""));
-  if (state.view === "settings") { voiceHint(); hotkeyHints(); }
+  if (state.view === "settings") { voiceHint(); micHint(); hotkeyHints(); }
 }
 $("#session-btn").onclick = () => invoke("session_toggle").then(() => setTimeout(refreshInfo, 300));
 $("#stream-btn").onclick = async () => {

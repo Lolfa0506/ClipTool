@@ -183,9 +183,10 @@ nav { display: flex; flex-direction: column; gap: 2px; }
 .update-text { font-size: 12px; color: var(--text-2); line-height: 1.45; }
 .update-text b { color: var(--text); font-weight: 650; }
 .update .buffer { background: color-mix(in srgb, var(--accent) 18%, var(--surface-3)); }
+.update.mic .link { align-self: center; font-size: 12px; }
 #update-fill { height: 100%; width: 0; background: var(--accent); transition: width .3s; }
-#update-btn { height: 32px; background: var(--text); color: var(--bg); }
-#update-btn:hover { filter: brightness(.92); }
+#update-btn, #mic-ask { height: 32px; background: var(--text); color: var(--bg); }
+#update-btn:hover, #mic-ask:hover { filter: brightness(.92); }
 
 /* ------------------------------------------------------------ main views */
 main { flex: 1; min-width: 0; position: relative; margin: 8px 8px 8px 0; background: var(--bg); border: 1px solid var(--line);
@@ -324,6 +325,7 @@ main { flex: 1; min-width: 0; position: relative; margin: 8px 8px 8px 0; backgro
 .srow:hover { background: color-mix(in srgb, var(--surface-2) 45%, transparent); }
 .srow .label { flex: 1; min-width: 0; font-weight: 500; }
 .srow .hint { color: var(--text-3); font-size: 12px; margin-top: 2px; font-weight: 400; line-height: 1.4; }
+.srow .hint:empty { display: none; }
 .srow .ctl { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex: none; max-width: 100%; }
 .srow select { min-width: 260px; }
 .srow select.narrow, .srow input.narrow { min-width: 0; width: 120px; }

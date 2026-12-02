@@ -20,6 +20,7 @@ mod i18n;
 mod keyframes;
 mod library;
 mod media;
+mod mic;
 mod mobile;
 mod overlay;
 mod perf;
@@ -45,7 +46,7 @@ mod watermark;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Serialize;
@@ -149,6 +150,8 @@ struct AppInfo {
     stream_secs: Option<u64>,
     stream_error: Option<String>,
     voice: String,
+    /// Whether Windows lets ClipTool use the microphone: "allowed", "denied" or "ask" (Store version, not asked yet).
+    mic_access: String,
     hotkey_replay: String,
     hotkey_session: String,
     hotkey_stream: String,
@@ -1373,6 +1376,50 @@ fn recorder_event(app: &AppHandle, e: recorder::RecEvent) {
     }
 }
 
+/// Store version, while Windows has not asked yet whether ClipTool may use the microphone: let Windows ask
+/// now. Only from the thread with the windows does Windows show its question (see `proc_audio::ask_for_mic`).
+/// Once allowed, the recording opens the microphone within 20 s, and the voice command starts again.
+/// `by_user`: the button on the page. It asks even while an earlier question has no answer yet (it may not have
+/// been shown); otherwise one question at a time.
+fn ask_mic(app: &AppHandle, by_user: bool) {
+    static OPEN: AtomicUsize = AtomicUsize::new(0); // questions without an answer
+    if mic::access() != mic::Access::Ask {
+        return;
+    }
+    if OPEN.fetch_add(1, Ordering::SeqCst) > 0 && !by_user {
+        OPEN.fetch_sub(1, Ordering::SeqCst);
+        return;
+    }
+    let h = app.clone();
+    let queued = app.run_on_main_thread(move || {
+        log::info!("mic: Windows is to ask whether ClipTool may use the microphone");
+        let after = h.clone();
+        let asked = proc_audio::ask_for_mic(std::time::Duration::from_secs(300), move |hr| {
+            OPEN.fetch_sub(1, Ordering::SeqCst);
+            // Opened: Windows allowed it. Give the setting a moment to say so too.
+            let mut now = mic::access();
+            for _ in 0..30 {
+                if now != mic::Access::Ask || hr.is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                now = mic::access();
+            }
+            log::info!("mic: Windows' question is over (0x{:08X}), microphone {}", hr.0 as u32, now.name());
+            if now == mic::Access::Allowed && state(&after).cfg.lock().unwrap().voice_command {
+                apply_voice(&after);
+            }
+        });
+        if let Err(e) = asked {
+            OPEN.fetch_sub(1, Ordering::SeqCst);
+            log::warn!("mic: could not let Windows ask: {e}");
+        }
+    });
+    if queued.is_err() {
+        OPEN.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Listen for "Clip das" / "clip that" while the setting is on. Starting the recognizer takes a
 /// moment, so this runs in the background.
 fn apply_voice(app: &AppHandle) {
@@ -1406,9 +1453,18 @@ fn apply_voice(app: &AppHandle) {
                 *st.voice_status.lock().unwrap() = "on".into();
             }
             Err(e) => {
-                let msg = if e == voice::MIC_BLOCKED { t("voice_mic_blocked").to_string() } else { tf("voice_failed", &[("e", &e)]) };
+                let msg = if e == voice::MIC_BLOCKED {
+                    t("voice_mic_blocked").to_string()
+                } else if e == voice::MIC_ASK {
+                    t("voice_mic_ask").to_string()
+                } else {
+                    tf("voice_failed", &[("e", &e)])
+                };
                 *st.voice_status.lock().unwrap() = msg.clone();
-                notify(&app, t("voice_title"), &msg);
+                // Not allowed yet: Windows asks right now, and the page says it. No notice on top.
+                if e != voice::MIC_ASK {
+                    notify(&app, t("voice_title"), &msg);
+                }
             }
         }
     });
@@ -2932,6 +2988,16 @@ fn get_info(app: AppHandle) -> AppInfo {
     let session = st.recorder.session_info();
     let stream_error = st.recorder.stream_error.lock().unwrap().clone();
     let voice = st.voice_status.lock().unwrap().clone();
+    let mic_access = mic::access();
+    // Allowed in the Windows settings meanwhile (the page is open: the user went there from it): listen now.
+    // Once each time it becomes allowed, so that another error does not start it again every second.
+    static VOICE_RETRY: AtomicBool = AtomicBool::new(true);
+    if mic_access != mic::Access::Allowed {
+        VOICE_RETRY.store(true, Ordering::SeqCst);
+    } else if cfg.voice_command && (voice == t("voice_mic_ask") || voice == t("voice_mic_blocked"))
+        && VOICE_RETRY.swap(false, Ordering::SeqCst) {
+        apply_voice(&app);
+    }
     AppInfo {
         state: s,
         message: m,
@@ -2967,6 +3033,7 @@ fn get_info(app: AppHandle) -> AppInfo {
         stream_secs: st.recorder.stream_seconds(),
         stream_error,
         voice,
+        mic_access: mic_access.name().into(),
         hotkey_replay: cfg.hotkey_replay,
         hotkey_session: cfg.hotkey_session,
         hotkey_stream: cfg.hotkey_stream,
@@ -3073,6 +3140,9 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     }
     if new.voice_command != old.voice_command || (new.voice_command && new.language != old.language) {
         apply_voice(&app);
+    }
+    if (new.mic && !old.mic) || (new.voice_command && !old.voice_command) {
+        ask_mic(&app, false);
     }
     let starting = st.status.lock().unwrap().0 == "starting";
     // Stream settings changed while live: go on with the new ones (restarts the recording).
@@ -3210,6 +3280,9 @@ fn clip_action(app: AppHandle, action: String, path: String) -> Result<(), Strin
             }
         }
         "logs" => util::shell_open(&util::real_path(&config::app_dir())),
+        // The microphone: let Windows ask (Store version), or its page in the Windows settings.
+        "mic_ask" => ask_mic(&app, true),
+        "mic_settings" => util::open_url("ms-settings:privacy-microphone"),
         // A share link in the browser (only web links).
         "url" if path.starts_with("https://") && !path.contains(char::is_whitespace) => util::open_url(&path),
         other => return Err(format!("unbekannte Aktion {other}")),
@@ -3503,6 +3576,9 @@ fn main() {
             }
             if c.voice_command {
                 apply_voice(&handle);
+            }
+            if c.mic || c.voice_command {
+                ask_mic(&handle, false);
             }
             if c.start_buffer_on_launch {
                 start_recording(&handle);
