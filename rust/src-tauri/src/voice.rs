@@ -53,6 +53,9 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Silence before the system ends a continuous session (24 h, in 100 ns units).
 const SILENCE_TIMEOUT: i64 = 24 * 3600 * 10_000_000;
 
+/// How many times a session writes into the log that it was not sure enough.
+const UNSURE_LOGGED: u32 = 5;
+
 static GRAMMAR_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// Keeps the process MTA alive for good. The windows crate caches WinRT factories; if the
@@ -173,20 +176,50 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-/// SRGS 1.0 grammar with one public rule: any one of the phrases.
-fn grammar_xml(lang_tag: &str, phrases: &[String]) -> String {
+/// Other words around the command ("okay, clip das mal"): the recognizer skips them.
+const OTHER_WORDS: &str = "    <item repeat=\"0-1\"><ruleref special=\"GARBAGE\"/></item>\n";
+
+/// SRGS 1.0 grammar with one public rule: any one of the phrases, with `within_speech` also in the middle
+/// of other words.
+fn grammar_xml(lang_tag: &str, phrases: &[String], within_speech: bool) -> String {
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
     xml.push_str(&format!(
         "<grammar version=\"1.0\" xml:lang=\"{}\" root=\"command\" tag-format=\"semantics/1.0\" \
          xmlns=\"http://www.w3.org/2001/06/grammar\">\n",
         xml_escape(lang_tag)
     ));
-    xml.push_str("  <rule id=\"command\" scope=\"public\">\n    <one-of>\n");
+    xml.push_str("  <rule id=\"command\" scope=\"public\">\n");
+    if within_speech {
+        xml.push_str(OTHER_WORDS);
+    }
+    xml.push_str("    <one-of>\n");
     for p in phrases {
         xml.push_str(&format!("      <item>{}</item>\n", xml_escape(p)));
     }
-    xml.push_str("    </one-of>\n  </rule>\n</grammar>\n");
+    xml.push_str("    </one-of>\n");
+    if within_speech {
+        xml.push_str(OTHER_WORDS);
+    }
+    xml.push_str("  </rule>\n</grammar>\n");
     xml
+}
+
+/// True if the recognizer understood the command on its own, not in the middle of other words (it writes
+/// those as "...").
+fn said_alone(text: &str) -> bool {
+    !text.contains("...") && !text.contains('\u{2026}')
+}
+
+/// Whether what the recognizer understood counts as the command. It is sure enough with high or medium
+/// confidence. Low confidence counts only for the command said on its own: a quiet microphone or a game in
+/// the background often gives no more, while in the middle of talk "low" is mostly something else. That needs
+/// the grammar that tells the two apart (`within_speech`): the plain one squeezes all talk into a command.
+fn counts(confidence: SpeechRecognitionConfidence, alone: bool, within_speech: bool) -> bool {
+    match confidence {
+        SpeechRecognitionConfidence::High | SpeechRecognitionConfidence::Medium => true,
+        SpeechRecognitionConfidence::Low => within_speech && alone,
+        _ => false,
+    }
 }
 
 /// Readable text for a WinRT error.
@@ -288,11 +321,27 @@ impl Drop for TempFile {
     }
 }
 
-/// Recognizer with the compiled phrase grammar.
+/// Recognizer with the compiled phrase grammar: the one that finds the command also in the middle of other
+/// words, or, if this recognizer does not take it, the plain one (false).
 fn compile(
     language: &Language,
     tag: &str,
     phrases: &[String],
+) -> Result<(SpeechRecognizer, TempFile, bool), String> {
+    match compile_one(language, tag, phrases, true) {
+        Ok((recognizer, grammar)) => Ok((recognizer, grammar, true)),
+        Err(e) => {
+            log::warn!("voice: the grammar with other words around the command was not taken ({e}), using the plain one");
+            compile_one(language, tag, phrases, false).map(|(recognizer, grammar)| (recognizer, grammar, false))
+        }
+    }
+}
+
+fn compile_one(
+    language: &Language,
+    tag: &str,
+    phrases: &[String],
+    within_speech: bool,
 ) -> Result<(SpeechRecognizer, TempFile), String> {
     let items = clean_phrases(phrases);
     if items.is_empty() {
@@ -303,7 +352,7 @@ fn compile(
         std::process::id(),
         GRAMMAR_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::write(&path, grammar_xml(tag, &items))
+    std::fs::write(&path, grammar_xml(tag, &items, within_speech))
         .map_err(|e| format!("Could not write the grammar file {}: {e}", path.display()))?;
     let grammar = TempFile(path);
 
@@ -360,6 +409,10 @@ struct Engine {
     completed_token: EventRegistrationToken,
     active: Arc<AtomicBool>,
     lang: String,
+    /// What the recognizer made out so far: everything, the commands among it, and what may have been one.
+    heard: Arc<AtomicU32>,
+    commands: Arc<AtomicU32>,
+    unsure: Arc<AtomicU32>,
     _grammar: TempFile,
 }
 
@@ -371,7 +424,7 @@ impl Engine {
             // Fallback language: use its own default phrases.
             phrases = default_phrases(&tag);
         }
-        let (recognizer, grammar) = compile(&language, &tag, &phrases)?;
+        let (recognizer, grammar, within_speech) = compile(&language, &tag, &phrases)?;
         let session = recognizer
             .ContinuousRecognitionSession()
             .map_err(|e| win_err("Opening the speech session", &e))?;
@@ -383,6 +436,10 @@ impl Engine {
         let words = clean_phrases(&phrases);
         let heard_tx = ctl.clone();
         let is_active = active.clone();
+        let heard = Arc::new(AtomicU32::new(0));
+        let commands = Arc::new(AtomicU32::new(0));
+        let unsure = Arc::new(AtomicU32::new(0));
+        let (heard_n, commands_n, unsure_n) = (heard.clone(), commands.clone(), unsure.clone());
         let on_result = TypedEventHandler::<
             SpeechContinuousRecognitionSession,
             SpeechContinuousRecognitionResultGeneratedEventArgs,
@@ -391,21 +448,41 @@ impl Engine {
             if !is_active.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            let read = args.Result().and_then(|r| Ok((r.Status()?, r.Confidence()?, r.Text()?)));
+            let read = args.Result().and_then(|r| {
+                Ok((r.Status()?, r.Confidence()?, r.RawConfidence().unwrap_or(-1.0), r.Text()?))
+            });
             match read {
-                Ok((status, confidence, text)) => {
+                Ok((status, confidence, raw, text)) => {
                     let text = text.to_string_lossy();
                     log::debug!(
                         "voice: recognized {text:?} ({}, {} confidence)",
                         status_name(status),
                         confidence_name(confidence)
                     );
-                    let sure = confidence == SpeechRecognitionConfidence::High
-                        || confidence == SpeechRecognitionConfidence::Medium;
-                    if status == SpeechRecognitionResultStatus::Success && sure {
-                        if let Some(phrase) = find_match(&text, &words) {
+                    // (The log says that the microphone reaches the recognizer at all, and why a command
+                    // did not count. Never what else was said: the grammar knows only the commands.)
+                    if heard_n.fetch_add(1, Ordering::SeqCst) == 0 {
+                        log::info!("voice: the microphone is heard");
+                    }
+                    let alone = said_alone(&text);
+                    let phrase = find_match(&text, &words).filter(|_| status == SpeechRecognitionResultStatus::Success);
+                    match phrase {
+                        Some(phrase) if counts(confidence, alone, within_speech) => {
+                            commands_n.fetch_add(1, Ordering::SeqCst);
+                            log::info!(
+                                "voice: understood {phrase:?} ({} confidence, {raw:.2}{})",
+                                confidence_name(confidence),
+                                if alone { "" } else { ", within other words" }
+                            );
                             let _ = heard_tx.send(Ctl::Heard(phrase.clone()));
                         }
+                        Some(phrase) if confidence == SpeechRecognitionConfidence::Low => {
+                            // (Someone who talks a lot gets many of these: the first few say enough.)
+                            if unsure_n.fetch_add(1, Ordering::SeqCst) < UNSURE_LOGGED {
+                                log::info!("voice: maybe {phrase:?}, not sure enough (low confidence, {raw:.2})");
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Err(e) => log::debug!("voice: could not read a result: {e}"),
@@ -443,6 +520,9 @@ impl Engine {
             completed_token,
             active,
             lang: tag,
+            heard,
+            commands,
+            unsure,
             _grammar: grammar,
         };
         if let Err(e) = start_session(&engine.session) {
@@ -558,6 +638,16 @@ impl Engine {
         }
         log::debug!("voice: recognizer closed");
     }
+
+    /// For the log, once listening is over: what came of it.
+    fn sum_up(&self) {
+        log::info!(
+            "voice: stopped listening ({} times something heard, {} commands, {} times not sure enough)",
+            self.heard.load(Ordering::SeqCst),
+            self.commands.load(Ordering::SeqCst),
+            self.unsure.load(Ordering::SeqCst)
+        );
+    }
 }
 
 /// Body of the voice thread.
@@ -580,6 +670,7 @@ fn worker(
                 let _ = ready.send(Ok(engine.lang.clone()));
                 drop(ready);
                 engine.listen(&ctl_rx, on_heard);
+                engine.sum_up();
                 engine.close();
             }
             Err(e) => {
@@ -755,7 +846,8 @@ mod tests {
     #[test]
     fn grammar_xml_is_valid_with_special_characters() {
         let phrases = list(&["Tom & Jerry", "a < b > c", "sag \"hallo\" & 'tschüss'", "Spaß ärgern", "bell\u{7}"]);
-        let xml = grammar_xml("de-DE", &phrases);
+        let xml = grammar_xml("de-DE", &phrases, false);
+        assert!(!xml.contains("GARBAGE"));
         assert!(xml.contains("Tom &amp; Jerry"));
         assert!(xml.contains("a &lt; b &gt; c"));
         assert!(!xml.contains("Tom & Jerry"));
@@ -787,7 +879,8 @@ mod tests {
         };
         let phrases = list(&["clip das", "Spaß ärgern", "Tom & Jerry"]);
         match compile(&language, &tag, &phrases) {
-            Ok((recognizer, grammar)) => {
+            Ok((recognizer, grammar, within_speech)) => {
+                eprintln!("{tag}: the command within other words: {within_speech}");
                 assert!(grammar.0.exists());
                 let path = grammar.0.clone();
                 let _ = recognizer.Close();
@@ -796,6 +889,43 @@ mod tests {
             }
             Err(e) => panic!("grammar for {tag} did not compile: {e}"),
         }
+    }
+
+    #[test]
+    fn grammar_with_other_words_around_the_command() {
+        let phrases = list(&["clip das", "speicher das"]);
+        let xml = grammar_xml("de-DE", &phrases, true);
+        // Well-formed, the same phrases, and other words allowed before and after them.
+        let doc = XmlDocument::new().expect("XmlDocument");
+        doc.LoadXml(&HSTRING::from(xml.as_str())).expect("grammar must be well-formed XML");
+        let refs = doc.GetElementsByTagName(&HSTRING::from("ruleref")).expect("rulerefs");
+        assert_eq!(refs.Length().expect("count"), 2);
+        let first = xml.find("GARBAGE").expect("before");
+        let last = xml.rfind("GARBAGE").expect("after");
+        let list_at = xml.find("<one-of>").expect("phrases");
+        assert!(first < list_at && list_at < last, "{xml}");
+        assert!(xml.contains("<item>clip das</item>") && xml.contains("<item>speicher das</item>"));
+        // What the recognizer writes for it is still the command.
+        let de = default_phrases("de-DE");
+        assert!(matches("... clip das ...", &de));
+        assert!(matches("clip das ...", &de));
+        assert!(matches("\u{2026} Clip das", &de));
+    }
+
+    #[test]
+    fn what_counts_as_the_command() {
+        use SpeechRecognitionConfidence as C;
+        assert!(said_alone("clip das"));
+        assert!(!said_alone("... clip das"));
+        assert!(!said_alone("clip das \u{2026}"));
+        for (alone, within_speech) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert!(counts(C::High, alone, within_speech));
+            assert!(counts(C::Medium, alone, within_speech));
+            assert!(!counts(C::Rejected, alone, within_speech));
+        }
+        assert!(counts(C::Low, true, true), "said on its own into a quiet microphone");
+        assert!(!counts(C::Low, false, true), "in the middle of talk");
+        assert!(!counts(C::Low, true, false), "the plain grammar cannot tell: as sure as before");
     }
 
     #[test]

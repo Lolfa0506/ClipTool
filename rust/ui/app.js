@@ -102,6 +102,10 @@ const STR = {
     mic_denied_text: "Windows lässt ClipTool nicht ans Mikrofon. Erlaube es in den Windows-Einstellungen unter Datenschutz und Sicherheit > Mikrofon.",
     mic_allow: "Erlauben", mic_settings: "Windows-Einstellungen öffnen",
     mic_asked: "Windows fragt jetzt nach dem Mikrofon. Kommt keine Frage, schalte ClipTool in den Windows-Einstellungen ein.",
+    border_title: "Gelber Rand um das Spiel",
+    border_ask_text: "Windows zeigt beim Aufnehmen einen gelben Rand um das Spiel, bis du ClipTool erlaubst, ohne Rand aufzunehmen.",
+    border_denied_text: "Windows zeigt beim Aufnehmen einen gelben Rand um das Spiel. Erlaube ClipTool in den Windows-Einstellungen, ohne Rand aufzunehmen.",
+    border_asked: "Windows fragt jetzt, ob ClipTool ohne Rand aufnehmen darf. Kommt keine Frage, schalte ClipTool in den Windows-Einstellungen ein.",
     upd_confirm_title: "Update auf Version {v}", upd_later: "Später", upd_whats_new: "Neu",
     upd_confirm_body: "Eine neue Version von ClipTool ist da. Jetzt installieren? ClipTool startet danach neu.",
     upd_recording_warn: "Die laufende Aufnahme wird dafür beendet.",
@@ -159,6 +163,10 @@ const STR = {
     mic_denied_text: "Windows does not let ClipTool use the microphone. Allow it in the Windows settings under Privacy & security > Microphone.",
     mic_allow: "Allow", mic_settings: "Open Windows settings",
     mic_asked: "Windows asks for the microphone now. If no question comes, switch ClipTool on in the Windows settings.",
+    border_title: "Yellow border around the game",
+    border_ask_text: "Windows shows a yellow border around the game while ClipTool records, until you allow ClipTool to record without it.",
+    border_denied_text: "Windows shows a yellow border around the game while ClipTool records. Allow ClipTool to record without it in the Windows settings.",
+    border_asked: "Windows asks now whether ClipTool may record without the border. If no question comes, switch ClipTool on in the Windows settings.",
     upd_failed: "Update failed: {e}", upd_ready: "Update verified and ready",
     upd_confirm_title: "Update to version {v}", upd_later: "Later", upd_whats_new: "What's new",
     upd_confirm_body: "A new version of ClipTool is available. Install it now? ClipTool restarts afterwards.",
@@ -619,6 +627,7 @@ function renderStatus() {
   renderEmpty();
   renderUpdate();
   renderMic();
+  renderBorder();
   renderQuick();
 }
 
@@ -656,6 +665,23 @@ function renderMic() {
 }
 $("#mic-ask").onclick = () => invoke("clip_action", { action: "mic_ask", path: "" }).then(() => toast(t("mic_asked")));
 $("#mic-settings").onclick = () => invoke("clip_action", { action: "mic_settings", path: "" });
+
+/** Windows draws a yellow border around a game's window while ClipTool records it, until ClipTool may switch it
+ *  off ("ask": the Store version, Windows has not asked yet). Only a recording of the window has it. One notice
+ *  at a time (two do not fit a small window): the microphone comes first. */
+function borderShown() {
+  const i = state.info, c = state.cfg;
+  return !!(i && c && i.border_access && i.border_access !== "allowed" && c.capture_window && !micBlocked()) && i.border_access;
+}
+function renderBorder() {
+  const a = borderShown();
+  $("#border-box").classList.toggle("hidden", !a);
+  if (!a) return;
+  setHtml($("#border-text"), `<b>${esc(t("border_title"))}</b><br>${esc(t(a === "ask" ? "border_ask_text" : "border_denied_text"))}`);
+  $("#border-ask").classList.toggle("hidden", a !== "ask");
+}
+$("#border-ask").onclick = () => invoke("clip_action", { action: "border_ask", path: "" }).then(() => toast(t("border_asked")));
+$("#border-settings").onclick = () => invoke("clip_action", { action: "border_settings", path: "" });
 
 /** "What's new" lines ("- ...") from the release notes. */
 function releaseLines(notes) {

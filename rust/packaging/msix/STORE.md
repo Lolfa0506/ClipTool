@@ -39,7 +39,7 @@ Diese Schritte kann nur der Kontoinhaber erledigen: Konto anlegen, Identität be
    - **Funktionen mit Begründung:** Bei `runFullTrust` den Text aus „Begründung für runFullTrust“ unten einfügen.
    - **Store-Eintrag (Deutsch und Englisch):** Texte von unten einfügen, PNG-Screenshots hochladen.
 6. **Absenden.** Die Prüfung dauert meist ein bis drei Tage.
-7. **Testen und freigeben.** Die Store-Version installieren und prüfen: Aufnahme, Ton vom Mikrofon, Sprachbefehl, Auto-Clips, Handy-App. Erst dann die Sichtbarkeit auf öffentlich stellen.
+7. **Testen und freigeben.** Die Store-Version installieren und prüfen: Aufnahme (ohne gelben Rand um das Spiel, sobald Windows es ClipTool erlaubt hat), Ton vom Mikrofon, Sprachbefehl, Auto-Clips, Handy-App. Erst dann die Sichtbarkeit auf öffentlich stellen.
 
 Für ein Update der Store-Version: Version erhöhen, neues MSIX bauen und in einer neuen Einreichung hochladen.
 

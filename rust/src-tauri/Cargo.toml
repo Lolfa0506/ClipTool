@@ -79,6 +79,8 @@ features = [
     "Foundation_Collections",
     "Globalization",
     "Graphics_Imaging",
+    "Graphics_Capture",
+    "Security_Authorization_AppCapabilityAccess",
     "Media_Ocr",
     "Storage_Streams",
 ]

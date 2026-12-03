@@ -528,6 +528,9 @@ pub struct Recorder {
     restarts: Mutex<Vec<(Instant, bool)>>,
     /// Window of the running recording (None = whole monitor).
     pub current_window: Mutex<Option<isize>>,
+    /// The running recording is of a window and began while Windows did not let ClipTool switch off the yellow
+    /// border around it (see border.rs): it has the border until it starts again.
+    pub bordered: AtomicBool,
     /// Window whose capture failed (recorded as monitor instead; not retried).
     pub window_failed: Mutex<Option<isize>>,
     /// Markers of this recording: (chunk number, seconds into that chunk).
@@ -581,6 +584,7 @@ impl Recorder {
             restarting: AtomicU32::new(0),
             restarts: Mutex::new(Vec::new()),
             current_window: Mutex::new(None),
+            bordered: AtomicBool::new(false),
             window_failed: Mutex::new(None),
             markers: Mutex::new(Vec::new()),
             mem: Arc::new(Mutex::new(None)),
@@ -1072,6 +1076,7 @@ impl Recorder {
         self.started_minimized.store(window.is_some_and(display::minimized), Ordering::SeqCst);
         *self.started_size.lock().unwrap() = window.and_then(display::window_size);
         *self.current_window.lock().unwrap() = window;
+        self.bordered.store(window.is_some() && crate::border::access() != crate::border::Access::Allowed, Ordering::SeqCst);
         *self.current_pid.lock().unwrap() = *self.game_pid.lock().unwrap();
         let cursor = if cfg.draw_mouse { 1 } else { 0 };
         let source = Self::test_source(cfg.fps).is_some();

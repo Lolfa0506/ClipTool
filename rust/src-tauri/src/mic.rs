@@ -28,14 +28,24 @@ impl Access {
     }
 }
 
-const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
-/// Group policy "Let Windows apps access the microphone".
+const STORE: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore";
+/// Group policies "Let Windows apps access ...".
 const POLICY: &str = r"Software\Policies\Microsoft\Windows\AppPrivacy";
-const POLICY_VALUE: &str = "LetAppsAccessMicrophone";
 
 /// What the Windows privacy settings say right now. CLIPTOOL_FAKE_MIC=allowed|denied|ask pretends it (tests).
 pub fn access() -> Access {
-    match crate::util::test_env("CLIPTOOL_FAKE_MIC").as_deref() {
+    read("microphone", "LetAppsAccessMicrophone", "CLIPTOOL_FAKE_MIC")
+}
+
+/// The same for any of the things Windows asks about (`capability`, as the settings store it), with its group
+/// policy `policy_value`. The environment variable `fake` pretends an answer in tests; "file:<path>" takes it
+/// from that file each time (a test that changes the answer while the app runs).
+pub fn read(capability: &str, policy_value: &str, fake: &str) -> Access {
+    let pretended = crate::util::test_env(fake).map(|v| match v.strip_prefix("file:") {
+        Some(path) => std::fs::read_to_string(path).unwrap_or_default().trim().to_string(),
+        None => v,
+    });
+    match pretended.as_deref() {
         Some("allowed") => return Access::Allowed,
         Some("denied") => return Access::Denied,
         Some("ask") => return Access::Ask,
@@ -45,13 +55,14 @@ pub fn access() -> Access {
         RegKey::predef(root).open_subkey(path).and_then(|k| k.get_value::<String, _>("Value")).ok()
     };
     let family = crate::util::package_family_name();
-    let own = format!(r"{KEY}\{}", family.as_deref().unwrap_or("NonPackaged"));
+    let key = format!(r"{STORE}\{capability}");
+    let own = format!(r"{key}\{}", family.as_deref().unwrap_or("NonPackaged"));
     // The policy is for Windows apps (packaged) only.
     let forced = family.as_deref().and_then(|f| {
         let key = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(POLICY).ok()?;
-        let list = |name: &str| key.get_value::<Vec<String>, _>(format!("{POLICY_VALUE}_{name}")).unwrap_or_default();
+        let list = |name: &str| key.get_value::<Vec<String>, _>(format!("{policy_value}_{name}")).unwrap_or_default();
         policy(
-            key.get_value::<u32, _>(POLICY_VALUE).ok(),
+            key.get_value::<u32, _>(policy_value).ok(),
             &list("ForceAllowTheseApps"),
             &list("ForceDenyTheseApps"),
             &list("UserInControlOfTheseApps"),
@@ -59,8 +70,8 @@ pub fn access() -> Access {
         )
     });
     decide(
-        value(HKEY_LOCAL_MACHINE, KEY).as_deref(),
-        value(HKEY_CURRENT_USER, KEY).as_deref(),
+        value(HKEY_LOCAL_MACHINE, &key).as_deref(),
+        value(HKEY_CURRENT_USER, &key).as_deref(),
         value(HKEY_CURRENT_USER, &own).as_deref(),
         family.is_some(),
         forced,

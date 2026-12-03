@@ -6,6 +6,7 @@ mod audio;
 mod av1;
 mod beats;
 mod bestof;
+mod border;
 mod buffer;
 mod chat;
 mod config;
@@ -152,6 +153,10 @@ struct AppInfo {
     voice: String,
     /// Whether Windows lets ClipTool use the microphone: "allowed", "denied" or "ask" (Store version, not asked yet).
     mic_access: String,
+    /// Whether Windows lets ClipTool record a window without the yellow border around it: "allowed", "denied"
+    /// or "ask" (Store version, not asked yet). Also "allowed" where no border can show: the recording that
+    /// runs is of the screen or began without it, or windows are not recorded at all.
+    border_access: String,
     hotkey_replay: String,
     hotkey_session: String,
     hotkey_stream: String,
@@ -1413,6 +1418,70 @@ fn ask_mic(app: &AppHandle, by_user: bool) {
         if let Err(e) = asked {
             OPEN.fetch_sub(1, Ordering::SeqCst);
             log::warn!("mic: could not let Windows ask: {e}");
+        }
+    });
+    if queued.is_err() {
+        OPEN.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Whether Windows lets ClipTool record without the yellow border, read now. Once it says "allowed", a
+/// recording that began with the border starts again: the user just allowed to drop it. (The buffer starts
+/// anew with it; what was about to be saved is saved first.) A recording that is only starting waits for the
+/// next look.
+fn border_access(app: &AppHandle) -> border::Access {
+    static LAST: AtomicU8 = AtomicU8::new(0); // 0 not read yet, 1 allowed, 2 not allowed
+    let now = border::access();
+    let allowed = now == border::Access::Allowed;
+    if LAST.swap(if allowed { 1 } else { 2 }, Ordering::SeqCst) == 2 && allowed {
+        log::info!("border: allowed now");
+    }
+    let st = state(app);
+    // (swap: one restart, whoever looks at the same time.)
+    if allowed && st.recorder.running() && st.recorder.bordered.swap(false, Ordering::SeqCst) {
+        log::info!("border: the recording starts again without it");
+        set_status(app, "starting", t("status_restarting"));
+        let rec = st.recorder.clone();
+        std::thread::spawn(move || rec.restart());
+    }
+    now
+}
+
+/// Store version, while Windows has not asked yet whether ClipTool may record without the yellow border: let
+/// Windows ask now, from the thread with the windows. `by_user`: the button on the page, which asks even while
+/// an earlier question has no answer yet (it may not have been shown); otherwise one question at a time.
+fn ask_border(app: &AppHandle, by_user: bool) {
+    static OPEN: AtomicUsize = AtomicUsize::new(0); // questions without an answer
+    if border_access(app) != border::Access::Ask {
+        return;
+    }
+    if OPEN.fetch_add(1, Ordering::SeqCst) > 0 && !by_user {
+        OPEN.fetch_sub(1, Ordering::SeqCst);
+        return;
+    }
+    let h = app.clone();
+    let queued = app.run_on_main_thread(move || {
+        log::info!("border: Windows is to ask whether ClipTool may record without the yellow border");
+        let after = h.clone();
+        let asked = border::ask(std::time::Duration::from_secs(300), move |answer| {
+            OPEN.fetch_sub(1, Ordering::SeqCst);
+            // Give the setting a moment to say what Windows answered.
+            let mut now = border_access(&after);
+            for _ in 0..30 {
+                if now != border::Access::Ask || answer != Ok("allowed") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                now = border_access(&after);
+            }
+            match answer {
+                Ok(a) => log::info!("border: Windows' answer: {a}; without the border: {}", now.name()),
+                Err(e) => log::warn!("border: Windows did not answer: {e}"),
+            }
+        });
+        if let Err(e) = asked {
+            OPEN.fetch_sub(1, Ordering::SeqCst);
+            log::warn!("border: could not let Windows ask: {e}");
         }
     });
     if queued.is_err() {
@@ -2989,6 +3058,10 @@ fn get_info(app: AppHandle) -> AppInfo {
     let stream_error = st.recorder.stream_error.lock().unwrap().clone();
     let voice = st.voice_status.lock().unwrap().clone();
     let mic_access = mic::access();
+    // (Read in any case: that is what notices that Windows allows it now.)
+    let border_now = border_access(&app);
+    let border_shows = if st.recorder.running() { st.recorder.bordered.load(Ordering::SeqCst) } else { cfg.capture_window };
+    let border = if border_shows { border_now } else { border::Access::Allowed };
     // Allowed in the Windows settings meanwhile (the page is open: the user went there from it): listen now.
     // Once each time it becomes allowed, so that another error does not start it again every second.
     static VOICE_RETRY: AtomicBool = AtomicBool::new(true);
@@ -3034,6 +3107,7 @@ fn get_info(app: AppHandle) -> AppInfo {
         stream_error,
         voice,
         mic_access: mic_access.name().into(),
+        border_access: border.name().into(),
         hotkey_replay: cfg.hotkey_replay,
         hotkey_session: cfg.hotkey_session,
         hotkey_stream: cfg.hotkey_stream,
@@ -3143,6 +3217,9 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     }
     if (new.mic && !old.mic) || (new.voice_command && !old.voice_command) {
         ask_mic(&app, false);
+    }
+    if new.capture_window && !old.capture_window {
+        ask_border(&app, false);
     }
     let starting = st.status.lock().unwrap().0 == "starting";
     // Stream settings changed while live: go on with the new ones (restarts the recording).
@@ -3283,6 +3360,9 @@ fn clip_action(app: AppHandle, action: String, path: String) -> Result<(), Strin
         // The microphone: let Windows ask (Store version), or its page in the Windows settings.
         "mic_ask" => ask_mic(&app, true),
         "mic_settings" => util::open_url("ms-settings:privacy-microphone"),
+        // The yellow border around a recorded window: the same two ways.
+        "border_ask" => ask_border(&app, true),
+        "border_settings" => util::open_url(border::SETTINGS),
         // A share link in the browser (only web links).
         "url" if path.starts_with("https://") && !path.contains(char::is_whitespace) => util::open_url(&path),
         other => return Err(format!("unbekannte Aktion {other}")),
@@ -3579,6 +3659,12 @@ fn main() {
             }
             if c.mic || c.voice_command {
                 ask_mic(&handle, false);
+            }
+            // (Also without a question: what the setting says now, to notice when it changes.)
+            if c.capture_window {
+                ask_border(&handle, false);
+            } else {
+                border_access(&handle);
             }
             if c.start_buffer_on_launch {
                 start_recording(&handle);

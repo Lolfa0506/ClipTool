@@ -185,8 +185,8 @@ nav { display: flex; flex-direction: column; gap: 2px; }
 .update .buffer { background: color-mix(in srgb, var(--accent) 18%, var(--surface-3)); }
 .update.mic .link { align-self: center; font-size: 12px; }
 #update-fill { height: 100%; width: 0; background: var(--accent); transition: width .3s; }
-#update-btn, #mic-ask { height: 32px; background: var(--text); color: var(--bg); }
-#update-btn:hover, #mic-ask:hover { filter: brightness(.92); }
+#update-btn, #mic-ask, #border-ask { height: 32px; background: var(--text); color: var(--bg); }
+#update-btn:hover, #mic-ask:hover, #border-ask:hover { filter: brightness(.92); }
 
 /* ------------------------------------------------------------ main views */
 main { flex: 1; min-width: 0; position: relative; margin: 8px 8px 8px 0; background: var(--bg); border: 1px solid var(--line);

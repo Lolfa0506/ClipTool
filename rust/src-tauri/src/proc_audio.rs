@@ -41,7 +41,7 @@ pub fn supported() -> bool {
     *SUPPORTED.get_or_init(|| windows_build().map(|b| b >= 19041).unwrap_or(false))
 }
 
-fn windows_build() -> Option<u32> {
+pub(crate) fn windows_build() -> Option<u32> {
     let key = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
         .open_subkey("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")
         .ok()?;
