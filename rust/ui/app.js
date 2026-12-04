@@ -101,11 +101,11 @@ const STR = {
     mic_ask_text: "Windows muss ClipTool das Mikrofon erst erlauben. Bis dahin fehlt deine Stimme in den Clips.",
     mic_denied_text: "Windows lässt ClipTool nicht ans Mikrofon. Erlaube es in den Windows-Einstellungen unter Datenschutz und Sicherheit > Mikrofon.",
     mic_allow: "Erlauben", mic_settings: "Windows-Einstellungen öffnen",
-    mic_asked: "Windows fragt jetzt nach dem Mikrofon. Kommt keine Frage, schalte ClipTool in den Windows-Einstellungen ein.",
+    mic_asked: "Windows fragt jetzt nach dem Mikrofon. Kommt keine Frage, öffnen sich gleich die Windows-Einstellungen – dort ClipTool einschalten.",
     border_title: "Gelber Rand um das Spiel",
     border_ask_text: "Windows zeigt beim Aufnehmen einen gelben Rand um das Spiel, bis du ClipTool erlaubst, ohne Rand aufzunehmen.",
     border_denied_text: "Windows zeigt beim Aufnehmen einen gelben Rand um das Spiel. Erlaube ClipTool in den Windows-Einstellungen, ohne Rand aufzunehmen.",
-    border_asked: "Windows fragt jetzt, ob ClipTool ohne Rand aufnehmen darf. Kommt keine Frage, schalte ClipTool in den Windows-Einstellungen ein.",
+    border_asked: "Windows fragt jetzt, ob ClipTool ohne Rand aufnehmen darf. Kommt keine Frage, öffnen sich gleich die Windows-Einstellungen – dort ClipTool einschalten.",
     upd_confirm_title: "Update auf Version {v}", upd_later: "Später", upd_whats_new: "Neu",
     upd_confirm_body: "Eine neue Version von ClipTool ist da. Jetzt installieren? ClipTool startet danach neu.",
     upd_recording_warn: "Die laufende Aufnahme wird dafür beendet.",
@@ -162,11 +162,11 @@ const STR = {
     mic_ask_text: "Windows has to allow the microphone for ClipTool first. Until then your voice is missing from the clips.",
     mic_denied_text: "Windows does not let ClipTool use the microphone. Allow it in the Windows settings under Privacy & security > Microphone.",
     mic_allow: "Allow", mic_settings: "Open Windows settings",
-    mic_asked: "Windows asks for the microphone now. If no question comes, switch ClipTool on in the Windows settings.",
+    mic_asked: "Windows asks for the microphone now. If no question comes, the Windows settings open in a moment – switch ClipTool on there.",
     border_title: "Yellow border around the game",
     border_ask_text: "Windows shows a yellow border around the game while ClipTool records, until you allow ClipTool to record without it.",
     border_denied_text: "Windows shows a yellow border around the game while ClipTool records. Allow ClipTool to record without it in the Windows settings.",
-    border_asked: "Windows asks now whether ClipTool may record without the border. If no question comes, switch ClipTool on in the Windows settings.",
+    border_asked: "Windows asks now whether ClipTool may record without the border. If no question comes, the Windows settings open in a moment – switch ClipTool on there.",
     upd_failed: "Update failed: {e}", upd_ready: "Update verified and ready",
     upd_confirm_title: "Update to version {v}", upd_later: "Later", upd_whats_new: "What's new",
     upd_confirm_body: "A new version of ClipTool is available. Install it now? ClipTool restarts afterwards.",
@@ -366,7 +366,8 @@ Object.assign(STR.en, {
 /** Text for `key` in the current language, `{name}` placeholders filled from `vars`. */
 function t(key, vars = {}) {
   let s = (STR[state.lang] || STR.de)[key] ?? STR.de[key] ?? key;
-  for (const [k, v] of Object.entries(vars)) s = s.replaceAll(`{${k}}`, v);
+  // (As a function: "$&", "$'" and the like in a file name or an error stay as they are.)
+  for (const [k, v] of Object.entries(vars)) s = s.replaceAll(`{${k}}`, () => String(v));
   return s;
 }
 
@@ -635,7 +636,10 @@ function renderStatus() {
 function renderUpdate() {
   const i = state.info, box = $("#update-box");
   box.classList.toggle("hidden", !(i && i.update));
-  if (!i || !i.update) return;
+  if (!i || !i.update) {
+    state.updatePct = null; // (withdrawn meanwhile: one found later starts without a stuck bar)
+    return;
+  }
   const busy = i.updating || state.updatePct != null;
   const pct = state.updatePct ?? 0;
   setHtml($("#update-text"), busy
@@ -651,10 +655,10 @@ function renderUpdate() {
 $("#update-btn").onclick = () => confirmUpdate();
 
 /** Windows does not let ClipTool use the microphone ("ask": the Store version, Windows has not asked yet), and the
- *  microphone or the voice command is on: say so, with the way to allow it. */
+ *  microphone is on: say so, with the way to allow it. */
 function micBlocked() {
   const i = state.info, c = state.cfg;
-  return !!(i && c && i.mic_access && i.mic_access !== "allowed" && (c.mic || c.voice_command)) && i.mic_access;
+  return !!(i && c && i.mic_access && i.mic_access !== "allowed" && c.mic) && i.mic_access;
 }
 function renderMic() {
   const a = micBlocked();
@@ -787,9 +791,10 @@ document.addEventListener("visibilitychange", () => {
   if (performance.now() - frames.woken < 1500) return pumpMeta(), wake(); // only the page being woken: a clip plays on
   if (document.hidden) restIfHidden();
   else {
-    unparkVideo();
+    // The list first: the clip in the player may be gone meanwhile (deleted in Explorer, say; see followFile).
+    if (state.view === "clips" || state.view === "player") loadClips().catch(() => {}).finally(unparkVideo);
+    else unparkVideo();
     refreshInfo();
-    if (state.view === "clips" || state.view === "player") loadClips();
     pumpMeta();
     wake();
     noteBusy();
@@ -805,6 +810,8 @@ const markFocus = () => {
 };
 addEventListener("focus", markFocus);
 addEventListener("blur", markFocus);
+// Back from another window: files may have been deleted or renamed there (in Explorer, say). (Not before the first list.)
+addEventListener("focus", () => state.loaded && (state.view === "clips" || state.view === "player") && loadClips().catch(() => {}));
 addEventListener("blur", () => cancelCapture());
 
 $("#main-btn").onclick = () => {
@@ -952,19 +959,31 @@ gridEl.addEventListener("error", (e) => {
   queueMeta(findClip(el.dataset.path));
 }, true);
 
+/** Files this page deletes or renames right now: no preview of them (it would keep them open), and the player does not take
+ *  them for gone (see leaveGone). */
+const changing = new Set();
 // Hover preview: the clip plays muted in its tile.
 const hover = { el: null, timer: 0 };
 gridEl.addEventListener("pointerover", (e) => {
   const el = e.target.closest(".clip");
   if (el === hover.el) return;
   stopHover();
-  if (!el || !document.hasFocus() || findClip(el.dataset.path).kind === "image") return;
+  if (!el || !document.hasFocus() || findClip(el.dataset.path).kind === "image" || changing.has(el.dataset.path)) return;
+  if (el.unreadable && el.unreadable === clipUrl(el.dataset.path)) return; // (tried already)
   hover.el = el;
   hover.timer = setTimeout(() => {
-    const v = document.createElement("video");
+    const v = document.createElement("video"), url = clipUrl(el.dataset.path);
     v.muted = true; v.loop = true; v.playsInline = true; v.disablePictureInPicture = true;
     v.onplaying = () => v.classList.add("in"); // the picture stays until the first frame is there
-    v.src = clipUrl(el.dataset.path);
+    // Not there any more (deleted in Explorer, say) or broken: the list is read again, which takes away the tile of a file
+    // that is gone. Not again for this file (one that was replaced has another address).
+    v.onerror = () => {
+      if (!v.getAttribute("src")) return; // (let go of, see stopHover)
+      el.unreadable = url;
+      stopHover();
+      loadClips().catch(() => {});
+    };
+    v.src = url;
     el.querySelector(".thumb").append(v);
     v.play().catch(() => {});
   }, 300);
@@ -1178,11 +1197,14 @@ $("#sel-delete").onclick = async () => {
   const paths = [...state.checked];
   if (!(await modal({ title: t("p_delete"), body: t("delete_many", { n: paths.length }), ok: t("delete_ok") }))) return;
   stopHover();
-  await invoke("delete_clips", { paths }).catch((e) => toast(String(e), { error: true }));
-  paths.forEach((p) => state.checked.delete(p)); // (others may have been chosen meanwhile)
-  markTiles();
-  renderSelectBar();
-  loadClips();
+  paths.forEach((p) => changing.add(p)); // (until their tiles are gone)
+  try {
+    await invoke("delete_clips", { paths }).catch((e) => toast(String(e), { error: true }));
+    paths.forEach((p) => state.checked.delete(p)); // (others may have been chosen meanwhile)
+    markTiles();
+    renderSelectBar();
+    await loadClips().catch(() => {});
+  } finally { paths.forEach((p) => changing.delete(p)); }
 };
 $("#sel-montage").onclick = async () => {
   const chosen = [...state.checked], paths = state.clips.filter((c) => state.checked.has(c.path) && c.kind !== "image")
@@ -1323,9 +1345,12 @@ async function clipAction(act, path) {
     if (!v || v === stem) return;
     const from = place(), keep = inPlayer && keepEdit();
     if (keep) releaseVideo(); // (it keeps the file open, which blocks the change)
-    const np = await run("rename_clip", { path, name: v }).catch(() => null);
-    if (keep && place() === from) openClip(np || path, null, keep);
-    else if (np) { state.selected = np; loadClips(); }
+    changing.add(path);
+    try {
+      const np = await run("rename_clip", { path, name: v }).catch(() => null);
+      if (keep && place() === from) openClip(np || path, null, keep);
+      else if (np) { state.selected = np; await loadClips().catch(() => {}); }
+    } finally { changing.delete(path); }
     return;
   }
   if (act === "delete") {
@@ -1333,13 +1358,16 @@ async function clipAction(act, path) {
     if (!ok) return;
     const keep = inPlayer && keepEdit();
     if (keep) releaseVideo();
-    try { await run("clip_action", { action: "delete", path }); } catch {
-      // Back to the clip (the player has let go of it), with the effects that were not saved yet.
-      if (keep && state.view === "player" && state.current === path) openClip(path, null, keep);
-      return;
-    }
-    // (It may have taken a while: the user can be in another clip by now.)
-    if (inPlayer && state.view === "player" && state.current === path) go("clips"); else loadClips();
+    changing.add(path);
+    try {
+      try { await run("clip_action", { action: "delete", path }); } catch {
+        // Back to the clip (the player has let go of it), with the effects that were not saved yet.
+        if (keep && state.view === "player" && state.current === path) openClip(path, null, keep);
+        return;
+      }
+      // (It may have taken a while: the user can be in another clip by now.)
+      if (inPlayer && state.view === "player" && state.current === path) go("clips"); else await loadClips().catch(() => {});
+    } finally { changing.delete(path); }
     return;
   }
   await run("clip_action", { action: act, path });
@@ -1475,16 +1503,42 @@ function reloadVideo() {
   unloadVideo();
   loadVideo(at);
 }
-/** The clip in the player was replaced on the disk (made smaller, say): show the new file. */
+/** The clip in the player was replaced on the disk (made smaller, say): show the new file. Gone: back to the list. (Only one
+ *  that was in the list: one just made may not be there yet, its size is not known then.) */
 function followFile() {
   const c = state.clips.find((x) => x.path === state.current);
-  if (!c) return;
+  if (!c) { if (tl.size !== null) leaveGone(); return; }
   const replaced = tl.size !== null && tl.size !== c.size;
   tl.size = c.size;
   if (!replaced) return;
   tl.retried = false;
   reloadVideo();
 }
+/** The clip in the player is not on the disk any more (deleted in Explorer or on the phone, or by the cleanup): back to the
+ *  list, with a message. Not while this page deletes or renames it itself: that knows where to go on. Looked at once more a
+ *  moment later (a drive that was away for a moment, the archive swapping the file); with effects not saved yet only the
+ *  message, once: they are not thrown away without asking. */
+let goneCheck = false, goneTold = null;
+function leaveGone() {
+  const path = state.current;
+  if (state.view !== "player" || changing.has(path) || goneCheck || goneTold === path) return;
+  goneCheck = true;
+  setTimeout(async () => {
+    try {
+      if (state.view !== "player" || state.current !== path || changing.has(path)) return;
+      await loadClips().catch(() => {});
+      if (state.view !== "player" || state.current !== path || changing.has(path) || state.clips.some((c) => c.path === path)) return;
+      if (unsavedFx()) goneTold = path;
+      else go("clips");
+      toast(t("file_gone"), { error: true });
+    } finally {
+      goneCheck = false;
+    }
+  }, 1000);
+}
+/** The player cannot read its clip, also when tried again: is it gone? (The list is read again. A file that is there but
+ *  cannot be played stays open.) */
+const clipGone = () => loadClips().then(() => state.clips.some((c) => c.path === state.current) || leaveGone()).catch(() => {});
 
 /** The player's picture starts at the tile `r` and grows to its place. */
 function flyIn(r) {
@@ -1934,9 +1988,10 @@ video.onloadedmetadata = () => {
   if (pos > 0) seekTo(pos);
   drawTimeline(); drawFx(); drawMarks(); drawPerf(); layoutCrop();
 };
-// A file that cannot be read (just being replaced, say) is tried once more.
+// A file that cannot be read (just being replaced, say) is tried once more; then it may be gone.
 video.onerror = () => {
-  if (tl.retried || !video.getAttribute("src")) return;
+  if (!video.getAttribute("src")) return;
+  if (tl.retried) return void clipGone();
   tl.retried = true;
   setTimeout(() => video.error && reloadVideo(), 500);
 };
@@ -2141,6 +2196,41 @@ const sel = (id, opts, cls = "") => `<select id="${id}" class="${cls}">${opts.ma
 /** Toggle chips for the auto-clip categories of one game. */
 const chips = (game, opts) => `<div class="chips" data-game="${game}">${opts.map(([v, l]) =>
   `<button class="chip-opt" data-cat="${v}">${esc(l)}</button>`).join("")}</div>`;
+/** Apps whose sound can go into the clip: [name, exe files]. The first SOUND_APPS_SHOWN are always offered,
+ * the others when they are chosen or have sound open now. */
+const SOUND_APPS = [
+  ["Discord", ["discord.exe", "discordptb.exe", "discordcanary.exe"]], ["TeamSpeak", ["ts3client_win64.exe", "teamspeak.exe"]],
+  ["Mumble", ["mumble.exe"]], ["Spotify", ["spotify.exe"]], ["Chrome", ["chrome.exe"]], ["Edge", ["msedge.exe"]],
+  ["Firefox", ["firefox.exe"]], ["Opera", ["opera.exe"]],
+  ["Guilded", ["guilded.exe"]], ["Brave", ["brave.exe"]], ["VLC", ["vlc.exe"]], ["Teams", ["ms-teams.exe", "teams.exe"]],
+  ["Zoom", ["zoom.exe"]], ["Telegram", ["telegram.exe"]], ["WhatsApp", ["whatsapp.exe", "whatsapp.root.exe"]],
+  ["Apple Music", ["applemusic.exe"]], ["TIDAL", ["tidal.exe"]], ["Deezer", ["deezer.exe"]],
+];
+const SOUND_APPS_SHOWN = 8;
+/** Programs that have sound open now (playing_apps), offered as well. */
+let playingApps = [];
+/** The chips of the apps in the clip, `chosen` (exe files) switched on. */
+function fillSoundApps(chosen) {
+  const box = $("#sound-apps");
+  if (!box) return;
+  const on = new Set(chosen), known = new Set(SOUND_APPS.flatMap(([, exes]) => exes));
+  const groups = SOUND_APPS.map(([name, exes], i) => [name, exes, i < SOUND_APPS_SHOWN]);
+  for (const exe of [...chosen, ...playingApps]) {
+    if (!known.has(exe)) { known.add(exe); groups.push([exe.replace(/\.exe$/i, ""), [exe], true]); }
+  }
+  box.innerHTML = groups.filter(([, exes, always]) => always || exes.some((e) => on.has(e) || playingApps.includes(e)))
+    .map(([name, exes]) => `<button class="chip-opt${exes.some((e) => on.has(e)) ? " on" : ""}" data-exes="${esc(exes.join("|"))}" title="${esc(exes.join(", "))}">${esc(name)}</button>`)
+    .join("");
+  soundAppsState();
+}
+/** The exe files of the chips that are on. */
+const chosenSoundApps = () => $$("#sound-apps .chip-opt.on").flatMap((b) => b.dataset.exes.split("|"));
+/** The choice only counts with "game and chosen apps": with "everything you hear", every app is in the clip. */
+function soundAppsState() {
+  const game = $("#game_audio").checked, apps = game && $("#audio_source").value === "apps";
+  $$("#sound-apps .chip-opt").forEach((b) => (b.disabled = !apps));
+  setHint("sound-apps-row", t(apps || !game ? "h_sound_apps" : "h_sound_apps_all"));
+}
 /** Pages of the settings: [id, icon]. Their texts are "sec_" + id. */
 const SECTIONS = [["general", "&#xE713;"], ["capture", "&#xE714;"], ["auto", "&#xE945;"], ["video", "&#xE7F4;"], ["audio", "&#xE767;"],
   ["stream", "&#xE93E;"], ["phone", "&#xE8EA;"], ["share", "&#xE72D;"], ["storage", "&#xEDA2;"], ["montage", "&#xE8B2;"]];
@@ -2159,10 +2249,14 @@ const refreshSettings = oneAtATime(async () => {
   if (!(await needSettings())) return toast(t("settings_failed"), { error: true });
   if (unsavedSettings()) return;
   const shown = state.cfg, ask = (cmd) => invoke(cmd).catch(() => null);
-  const [cfg, devs, autostart, mons] = await Promise.all(["get_config", "list_devices", "get_autostart", "list_monitors"].map(ask));
+  const [cfg, devs, autostart, mons, apps] = await Promise.all(["get_config", "list_devices", "get_autostart", "list_monitors", "playing_apps"].map(ask));
   devices = devs || devices;
   monitors = mons || monitors;
   fillDevices();
+  if (apps) {
+    playingApps = apps;
+    fillSoundApps(chosenSoundApps()); // (keeps what was switched meanwhile)
+  }
   updateLabels();
   const late = unsavedSettings() || state.cfg !== shown; // edited or applied in the meantime
   if (autostart !== null && (!late || autostartSaved === null)) { autostartSaved = autostart; showAutostart(); }
@@ -2258,7 +2352,7 @@ function buildSettings() {
       row(t("s_hotkey_session"), t("h_hotkey_session"), hkBtn("hotkey_session"), "hotkey_session-row"),
       row(t("s_session_auto"), t("h_session_auto"), sw("session_auto")),
       row(t("s_recap"), t("h_recap"), sw("session_recap")),
-      row(t("s_recap_now"), t("h_recap_now"), `<span class="muted" id="recap-result"></span><button id="recap-now" class="ghost">${esc(t("bestof_now"))}</button>`),
+      row(t("s_recap_now"), t("h_recap_now"), `<span class="muted" id="recap-result"></span><button id="recap-now" class="ghost">${esc(t("bestof_now"))}</button>`, "recap-now-row"),
     ])) +
     section("auto", group(t("g_auto"), [
       row(t("s_autoclips"), t("h_autoclips"), sw("auto_clips")),
@@ -2266,9 +2360,6 @@ function buildSettings() {
       row("League of Legends", "", chips("lol", [["1k", "Kill"], ["2k", "Double"], ["3k", "Triple"], ["4k", "Quadra"], ["ace", "Penta"]])),
       row("VALORANT", t("h_auto_valo2"), chips("valorant", [["1k", "1K"], ["2k", "2K"], ["3k", "3K"], ["4k", "4K"], ["ace", "Ace"], ["clutch", "Clutch"]])),
       row(t("s_riot_name"), t("h_riot_name"), `<input id="riot_name" class="narrow" style="width:200px" placeholder="${esc(t("riot_name_ph"))}" spellcheck="false">`),
-    ]) +
-    group(t("g_voice"), [
-      row(t("s_voice"), t("h_voice"), sw("voice_command"), "voice-row"),
     ])) +
     section("video", group(t("g_video"), [
       row(t("s_monitor"), "", `${sel("monitor", monitorOptions(cfg.monitor))}<button id="preview" class="ghost">${esc(t("preview"))}</button>`),
@@ -2287,6 +2378,7 @@ function buildSettings() {
     section("audio", group(t("g_audio"), [
       row(t("s_game"), t("h_game"), sw("game_audio")),
       row(t("s_audio_source"), t("h_audio_source"), sel("audio_source", [["apps", t("as_apps")], ["system", t("as_system")]]), "audio-source-row"),
+      row(t("s_sound_apps"), t("h_sound_apps"), `<div class="chips" id="sound-apps"></div>`, "sound-apps-row"),
       row(t("s_out"), "", sel("game_audio_device", deviceOptions(0, cfg.game_audio_device)), "out-device-row"),
       row(t("s_vol"), "", `<span class="muted" id="game_volume-label"></span><input type="range" id="game_volume" min="0" max="200">`),
       row(t("s_mic"), "", sw("mic"), "mic-row"),
@@ -2329,8 +2421,8 @@ function buildSettings() {
       row(t("s_cleanup_gb"), t("h_cleanup"), sel("cleanup_max_gb", withValue([0, 10, 25, 50, 100, 250], cfg.cleanup_max_gb).map((n) => [n, n ? `${n} GB` : t("unlimited")]), "narrow")),
       row(t("s_archive"), t("h_archive"), sel("archive_days", [never, ["game", t("after_game")], ...later], "mid"), "archive-row"),
       row(t("s_archive_favs"), "", sw("archive_favorites")),
-      row(t("s_archive_now"), t("h_archive_now"), `<span class="muted" id="archive-result"></span><button id="archive-now" class="ghost">${esc(t("archive_now"))}</button>`),
-      row("", "", `<span class="muted" id="cleanup-result"></span><button id="cleanup-now" class="ghost">${esc(t("cleanup_now"))}</button>`),
+      row(t("s_archive_now"), t("h_archive_now"), `<span class="muted" id="archive-result"></span><button id="archive-now" class="ghost">${esc(t("archive_now"))}</button>`, "archive-now-row"),
+      row("", "", `<span class="muted" id="cleanup-result"></span><button id="cleanup-now" class="ghost">${esc(t("cleanup_now"))}</button>`, "cleanup-now-row"),
     ])) +
     section("montage", group(t("g_montage"), [
       row(t("s_transition"), "", transitionSelect("montage_transition")),
@@ -2339,7 +2431,7 @@ function buildSettings() {
       row(t("s_music_vol"), "", `<span class="muted" id="montage_music_volume-label"></span><input type="range" id="montage_music_volume" min="0" max="100" step="5">`),
       row(t("s_game_vol"), "", `<span class="muted" id="montage_game_volume-label"></span><input type="range" id="montage_game_volume" min="0" max="100" step="5">`),
       row(t("s_bestof"), t("h_bestof"), sw("bestof_weekly")),
-      row(t("s_bestof_now"), t("h_bestof_now"), `<span class="muted" id="bestof-result"></span><button id="bestof-now" class="ghost">${esc(t("bestof_now"))}</button>`),
+      row(t("s_bestof_now"), t("h_bestof_now"), `<span class="muted" id="bestof-result"></span><button id="bestof-now" class="ghost">${esc(t("bestof_now"))}</button>`, "bestof-now-row"),
     ]));
   showSection(state.section || "general");
   if (!packaged) $("#upd-check").onclick = checkUpdateNow;
@@ -2365,46 +2457,56 @@ function buildSettings() {
   };
   $("#logs").onclick = () => invoke("clip_action", { action: "logs", path: "" });
   for (const id of Object.keys(hotkeys)) $(`#${id}`).onclick = () => captureHotkey(id);
-  $$("#settings-groups .chip-opt").forEach((b) => (b.onclick = () => { b.classList.toggle("on"); setDirty(true); }));
-  $("#recap-now").onclick = async () => {
-    const btn = $("#recap-now"), out = $("#recap-result"), from = place();
-    btn.disabled = true;
-    out.textContent = t("bestof_making");
+  $$("#settings-groups .chips[data-game] .chip-opt").forEach((b) => (b.onclick = () => { b.classList.toggle("on"); setDirty(true); }));
+  // (Its chips are made anew when the list of programs with sound changes.)
+  $("#sound-apps").onclick = (e) => {
+    const b = e.target.closest(".chip-opt");
+    if (!b || b.disabled) return;
+    b.classList.toggle("on");
+    setDirty(true);
+  };
+  // (`out` is looked up when it is written: "Apply" may have built the form anew meanwhile.)
+  $("#recap-now").onclick = () => nowJob("recap-now", async () => {
+    const out = () => $("#recap-result"), from = place();
+    out().textContent = t("bestof_making");
     try {
       const p = await invoke("make_recap");
-      out.textContent = "";
+      out().textContent = "";
       await showResult(p, from, t("exported", { f: p.split("\\").pop() }));
-    } catch (e) { out.textContent = String(e); }
-    btn.disabled = false;
-  };
-  $("#archive-now").onclick = async () => {
-    const btn = $("#archive-now"), out = $("#archive-result");
-    btn.disabled = true;
-    out.textContent = t("archive_busy", { done: 0, total: "…" });
+    } catch (e) { out().textContent = String(e); }
+  });
+  $("#archive-now").onclick = () => nowJob("archive-now", async () => {
+    const out = () => $("#archive-result");
+    out().textContent = t("archive_busy", { done: 0, total: "…" });
     try {
       const [n, saved] = await invoke("archive_now");
-      out.textContent = n ? t("archive_done", { n, size: fmtSize(saved) }) : t("archive_nothing");
+      out().textContent = n ? t("archive_done", { n, size: fmtSize(saved) }) : t("archive_nothing");
       loadClips();
-    } catch (e) { out.textContent = String(e); }
-    btn.disabled = false;
-  };
+    } catch (e) {
+      // (One runs in the background already: its progress comes here, see "archive-progress".)
+      out().textContent = String(e) === "archive-running" ? t("archive_running") : String(e);
+    }
+  });
   $("#remote-qr").onclick = () => showRemote();
-  $("#bestof-now").onclick = async () => {
-    const btn = $("#bestof-now"), out = $("#bestof-result"), from = place();
-    btn.disabled = true;
-    out.textContent = t("bestof_making");
+  $("#bestof-now").onclick = () => nowJob("bestof-now", async () => {
+    const out = () => $("#bestof-result"), from = place();
+    out().textContent = t("bestof_making");
     try {
       const p = await invoke("make_bestof");
-      out.textContent = "";
+      out().textContent = "";
       await showResult(p, from, t("exported", { f: p.split("\\").pop() }));
-    } catch (e) { out.textContent = String(e); }
-    btn.disabled = false;
-  };
-  $("#cleanup-now").onclick = async () => {
-    const [n, bytes] = await invoke("cleanup_now");
-    $("#cleanup-result").textContent = t("cleanup_done", { n, size: fmtSize(bytes) });
+    } catch (e) { out().textContent = String(e); }
+  });
+  $("#cleanup-now").onclick = () => nowJob("cleanup-now", async () => {
+    // Many clips may go at once (to the recycle bin): asked first. (With nothing set nothing goes.)
+    const c = state.cfg;
+    if ((c.cleanup_days || c.cleanup_max_gb) && !(await modal({ title: t("cleanup_now"), body: t("cleanup_ask"), ok: t("cleanup_now") }))) return;
+    try {
+      const [n, bytes] = await invoke("cleanup_now");
+      $("#cleanup-result").textContent = t("cleanup_done", { n, size: fmtSize(bytes) });
+    } catch (e) { $("#cleanup-result").textContent = String(e); }
     loadClips();
-  };
+  });
   $$(".theme-opt").forEach((b) => (b.onclick = () => {
     themeValue = b.dataset.themeValue;
     state.previewTheme = themeValue; // live preview; "Discard" switches back
@@ -2445,8 +2547,10 @@ function findSettings() {
   $("#set-none").classList.toggle("hidden", !q || hits > 0);
 }
 $("#set-search").oninput = () => { findSettings(); $(".settings-scroll").scrollTop = 0; };
-$("#settings-groups").addEventListener("input", () => { updateLabels(); setDirty(true); });
-$("#settings-groups").addEventListener("change", () => { updateLabels(); setDirty(true); });
+// (File pickers say themselves when there is something to apply: an upload that failed changes nothing.)
+const formEdited = (e) => { if (e.target.type !== "file") { updateLabels(); setDirty(true); } };
+$("#settings-groups").addEventListener("input", formEdited);
+$("#settings-groups").addEventListener("change", formEdited);
 
 function markTheme() {
   $$(".theme-opt").forEach((b) => b.classList.toggle("active", b.dataset.themeValue === themeValue));
@@ -2473,7 +2577,7 @@ function fillSettings() {
   $("#stream_key").type = "password";
   for (const k of ["draw_mouse", "game_audio", "mic", "start_buffer_on_launch", "sound_feedback", "auto_game", "bitrate_auto",
     "overlay", "windows_notices", "auto_clips", "capture_window", "separate_tracks", "bestof_weekly", "watermark", "hdr_tonemap", "session_auto",
-    "voice_command", "overlay_chat", "overlay_alerts", "perf_data", "session_recap", "montage_beats", "archive_favorites",
+    "overlay_chat", "overlay_alerts", "perf_data", "session_recap", "montage_beats", "archive_favorites",
     "remote_enabled", "away_enabled", "away_control"]) $(`#${k}`).checked = !!c[k];
   for (const k of ["twitch_channel", "overlay_text", "overlay_chat_pos", "archive_days", "relay_code"]) set(k);
   if (c.archive_days && c.archive_after_game) $("#archive_days").value = "game";
@@ -2487,6 +2591,7 @@ function fillSettings() {
   choose($("#monitor"), c.monitor_auto ? "auto" : c.monitor);
   fillDevices();
   $("#riot_name").value = c.riot_name || "";
+  fillSoundApps(c.sound_apps || []);
   for (const [game, list] of [["cs2", c.auto_cs2 || []], ["lol", c.auto_lol || []], ["valorant", c.auto_valorant || []]]) {
     $$(`.chips[data-game="${game}"] .chip-opt`).forEach((b) => b.classList.toggle("on", list.includes(b.dataset.cat)));
   }
@@ -2572,8 +2677,8 @@ function updateLabels() {
   $("#archive_favorites").disabled = archive === "0";
   setHint("archive-row", t(archive === "game" ? "h_archive_game" : "h_archive"));
   $("#audio_source").disabled = !$("#game_audio").checked;
+  soundAppsState();
   $("#mic_denoise").disabled = !$("#mic").checked;
-  voiceHint();
   micHint();
   hotkeyHints();
 }
@@ -2605,19 +2710,11 @@ function hotkeyHints() {
   const taken = ids.filter((id) => state.cfg[id] && hotkeys[id] === state.cfg[id] && (err.includes(`„${state.cfg[id]}“`) || err.includes(`“${state.cfg[id]}”`)));
   const known = ids.some((id) => state.cfg[id] && err.includes(state.cfg[id]));
   for (const id of ids) {
-    const bad = taken.includes(id) ? t("hotkey_taken") : !known && id === "hotkey" ? err : "";
+    // (F12 alone is not taken by another program: Windows keeps it.)
+    const bad = taken.includes(id) ? t(/^f12$/i.test(state.cfg[id].trim()) ? "hotkey_reserved" : "hotkey_taken") : !known && id === "hotkey" ? err : "";
     setHint(`${id}-row`, bad || t(id === "hotkey_screenshot" ? "h_hotkey_shot" : `h_${id}`));
     $(`#${id}-row-hint`).classList.toggle("error", !!bad);
   }
-}
-/** Voice command row: whether it listens, or what went wrong. */
-function voiceHint() {
-  const box = $("#voice_command");
-  if (!box || !state.cfg) return;
-  const v = state.info ? state.info.voice : "off";
-  setHint("voice-row", box.checked && state.cfg.voice_command
-    ? (v === "on" ? t("h_voice_on") : v === "off" ? t("h_voice_starting") : v) : t("h_voice"));
-  $("#voice-row-hint").classList.toggle("error", box.checked && state.cfg.voice_command && v !== "on" && v !== "off");
 }
 /** Microphone row: what is wrong when Windows does not let ClipTool use it. */
 function micHint() {
@@ -2646,7 +2743,28 @@ function setDirty(d) {
   $("#apply-bar").classList.toggle("hidden", !d); // only there when there is something to apply
   $("#revert").classList.toggle("hidden", !d);
   $("#dirty").textContent = d ? t("unsaved") : t("saved_all");
+  markNowJobs();
   noteBusy();
+}
+/** Buttons of the settings that start a job, with the hint of their row. The job goes by the saved settings: while there are
+ *  changes that are not applied it waits ("Clean up now" would go by the old limit, "Convert" by the old favorites switch). */
+const NOW_JOBS = { "recap-now": "h_recap_now", "archive-now": "h_archive_now", "bestof-now": "h_bestof_now", "cleanup-now": "" };
+const nowRunning = new Set();
+function markNowJobs() {
+  const wait = unsavedSettings();
+  for (const [id, hint] of Object.entries(NOW_JOBS)) {
+    const b = $(`#${id}`);
+    if (!b) continue;
+    b.disabled = wait || nowRunning.has(id);
+    setHint(`${id}-row`, wait ? t("apply_first") : hint && t(hint));
+  }
+}
+/** The job of such a button: one at a time, and not while changes wait for "Apply". */
+async function nowJob(id, work) {
+  if (nowRunning.has(id) || unsavedSettings()) return;
+  nowRunning.add(id);
+  markNowJobs();
+  try { await work(); } finally { nowRunning.delete(id); markNowJobs(); }
 }
 
 function collect() {
@@ -2669,6 +2787,7 @@ function collect() {
     perf_profile: $("#perf_profile").value,
     hdr_tonemap: $("#hdr_tonemap").checked,
     audio_source: $("#audio_source").value,
+    sound_apps: chosenSoundApps(),
     mic_denoise: $("#mic_denoise").value,
     session_auto: $("#session_auto").checked,
     stream_service: $("#stream_service").value,
@@ -2677,7 +2796,6 @@ function collect() {
     stream_height: n("stream_height"),
     stream_fps: n("stream_fps"),
     stream_bitrate_kbps: n("stream_bitrate_kbps"),
-    voice_command: $("#voice_command").checked,
     share_host: $("#share_host").value,
     twitch_channel: $("#twitch_channel").value.trim().replace(/^.*twitch\.tv\//i, "").replace(/[^A-Za-z0-9_]/g, ""),
     overlay_chat: $("#overlay_chat").checked,
@@ -2758,7 +2876,7 @@ async function checkUpdateNow() {
   btn.disabled = false;
 }
 
-$("#apply").onclick = async () => {
+async function applySettings() {
   const cfg = collect();
   let autostart = $("#autostart") && autostartSaved !== null ? $("#autostart").checked : autostartSaved;
   try {
@@ -2781,6 +2899,13 @@ $("#apply").onclick = async () => {
   loadClips();                   // dates and "other" group in the new language
   // Applying has registered the hotkeys: whether that worked counts more than that the settings are saved.
   if (state.info.hotkey_error) toast(state.info.hotkey_error, { error: true }); else toast(t("settings_saved"));
+}
+/** One at a time: a double click would save, and send the watermark, twice. */
+let applying = false;
+$("#apply").onclick = async () => {
+  if (applying) return;
+  applying = true;
+  try { await applySettings(); } finally { applying = false; }
 };
 $("#revert").onclick = fillSettings;
 
@@ -3158,7 +3283,7 @@ Object.assign(STR.de, {
   fx_sound: "Sound", fx_sound_tip: "Sound-Effekt an der aktuellen Stelle einfügen", fx_sound_own: "Eigener Sound …",
   fx_hear: "Anhören", fx_louder: "Lauter", fx_quieter: "Leiser",
   sfx_hit: "Hitmarker", sfx_airhorn: "Airhorn", sfx_boom: "Boom", sfx_whoosh: "Whoosh", sfx_ding: "Ding",
-  mix_voice: "Sprach-Chat (Discord …)", mix_label3: "Ton: Spiel {g} % · Stimme {m} % · Chat {v} %",
+  mix_voice: "Apps (Discord …)", mix_label3: "Ton: Spiel {g} % · Stimme {m} % · Apps {v} %",
   share_btn: "Link", share_tip: "Hochladen und Link kopieren – zum Teilen in Discord, WhatsApp …",
   share_menu: "Link zum Teilen erstellen",
   share_first_title: "Clip öffentlich hochladen?",
@@ -3180,18 +3305,18 @@ Object.assign(STR.de, {
   s_perf: "Leistungsprofil", h_perf: "Wie viel Rechenzeit der Encoder bekommt",
   perf_performance: "Leistung – meiste FPS im Spiel", perf_balanced: "Ausgewogen", perf_quality: "Qualität – schönstes Bild",
   s_hdr: "HDR richtig aufnehmen", h_hdr: "Bei HDR-Bildschirmen: Farben werden umgerechnet, damit Clips überall richtig aussehen",
-  s_audio_source: "Tonquelle", h_audio_source: "Mit „Nur Spiel und Sprach-Chat“ bleiben Spotify, Browser & Co. draußen",
-  as_apps: "Nur Spiel und Sprach-Chat", as_system: "Alles, was du hörst",
+  s_audio_source: "Tonquelle", h_audio_source: "Mit „Spiel und ausgewählte Apps“ bestimmst du darunter, welche Programme mit in den Clip kommen",
+  s_sound_apps: "Apps im Clip", h_sound_apps: "Ihr Ton kommt mit in den Clip, alle anderen bleiben draußen. Ohne erkanntes Spiel ist alles drin, was du hörst.",
+  h_sound_apps_all: "Bei „Alles, was du hörst“ ist jede App im Clip.",
+  as_apps: "Spiel und ausgewählte Apps", as_system: "Alles, was du hörst",
   s_denoise: "Rauschfilter", h_denoise: "Filtert Lüfter, Tastatur und Rauschen aus dem Mikrofon",
   dn_off: "Aus", dn_normal: "Normal", dn_strong: "Stark",
-  h_tracks3: "Spiel, Mikrofon und Sprach-Chat zusätzlich einzeln, zum Nachbearbeiten",
+  h_tracks3: "Spiel, Mikrofon und Apps zusätzlich einzeln, zum Nachbearbeiten",
   g_stream: "Live-Stream", s_stream_service: "Dienst", stream_custom: "Eigener Server",
   s_stream_server: "Server", h_stream_server: "RTMP-Adresse deines Servers",
   s_stream_key: "Stream-Schlüssel", h_stream_key: "Aus dem Dashboard von Twitch bzw. YouTube Studio – gib ihn niemandem",
   stream_key_show: "Schlüssel zeigen", s_stream_quality: "Stream-Qualität", h_stream_quality: "Auflösung, Bildrate und Bitrate. Twitch nimmt bis etwa 8 Mbit/s, YouTube bis 50 Mbit/s", h_stream_quality_own: "Höchstens so viel, wie das Spiel (Auflösung) und die Aufnahme (FPS) haben. Grafikkarte, Leitung und Server müssen mithalten",
   s_hotkey_stream: "Live gehen", h_hotkey_stream: "Startet und beendet den Live-Stream",
-  g_voice: "Sprachbefehl", s_voice: "„Clip das“ sagen", h_voice: "Sag „Clip das“ oder „Clip speichern“, um einen Clip zu speichern",
-  h_voice_on: "Hört zu – sag „Clip das“", h_voice_starting: "Wird gestartet …",
 });
 Object.assign(STR.en, {
   q_session: "Session", q_session_tip: "Record the whole session – until you click again",
@@ -3211,7 +3336,7 @@ Object.assign(STR.en, {
   fx_sound: "Sound", fx_sound_tip: "Add a sound effect at the current position", fx_sound_own: "Own sound …",
   fx_hear: "Listen", fx_louder: "Louder", fx_quieter: "Quieter",
   sfx_hit: "Hitmarker", sfx_airhorn: "Airhorn", sfx_boom: "Boom", sfx_whoosh: "Whoosh", sfx_ding: "Ding",
-  mix_voice: "Voice chat (Discord …)", mix_label3: "Sound: game {g} % · voice {m} % · chat {v} %",
+  mix_voice: "Apps (Discord …)", mix_label3: "Sound: game {g} % · voice {m} % · apps {v} %",
   share_btn: "Link", share_tip: "Upload and copy a link – to share in Discord, WhatsApp …",
   share_menu: "Create a share link",
   share_first_title: "Upload the clip publicly?",
@@ -3233,18 +3358,18 @@ Object.assign(STR.en, {
   s_perf: "Performance profile", h_perf: "How much computing time the encoder gets",
   perf_performance: "Performance – most FPS in game", perf_balanced: "Balanced", perf_quality: "Quality – best picture",
   s_hdr: "Record HDR correctly", h_hdr: "HDR screens: colors are converted so clips look right everywhere",
-  s_audio_source: "Sound source", h_audio_source: "With “Game and voice chat only”, Spotify, browsers and co. stay out",
-  as_apps: "Game and voice chat only", as_system: "Everything you hear",
+  s_audio_source: "Sound source", h_audio_source: "With “Game and chosen apps” you choose below which programs are in the clip",
+  s_sound_apps: "Apps in the clip", h_sound_apps: "Their sound goes into the clip, all others stay out. Without a detected game, everything you hear is in it.",
+  h_sound_apps_all: "With “Everything you hear”, every app is in the clip.",
+  as_apps: "Game and chosen apps", as_system: "Everything you hear",
   s_denoise: "Noise filter", h_denoise: "Filters fans, keyboard and hiss out of the microphone",
   dn_off: "Off", dn_normal: "Normal", dn_strong: "Strong",
-  h_tracks3: "Game, microphone and voice chat also on their own, for editing",
+  h_tracks3: "Game, microphone and apps also on their own, for editing",
   g_stream: "Live stream", s_stream_service: "Service", stream_custom: "Own server",
   s_stream_server: "Server", h_stream_server: "RTMP address of your server",
   s_stream_key: "Stream key", h_stream_key: "From the Twitch dashboard or YouTube Studio – never share it",
   stream_key_show: "Show key", s_stream_quality: "Stream quality", h_stream_quality: "Resolution, frame rate and bitrate. Twitch takes up to about 8 Mbit/s, YouTube up to 50 Mbit/s", h_stream_quality_own: "At most what the game (resolution) and the recording (FPS) have. Graphics card, line and server have to keep up",
   s_hotkey_stream: "Go live", h_hotkey_stream: "Starts and ends the live stream",
-  g_voice: "Voice command", s_voice: "Say “clip that”", h_voice: "Say “clip that” or “save clip” to save a clip",
-  h_voice_on: "Listening – say “clip that”", h_voice_starting: "Starting …",
 });
 
 const fmtClock = (s) => { s = Math.max(0, Math.floor(s || 0)); const h = Math.floor(s / 3600);
@@ -3266,13 +3391,14 @@ function renderQuick() {
   const replay = $("#replay-btn");
   replay.disabled = i.state !== "running";
   setTitle(replay, t("q_replay_tip") + (i.hotkey_replay ? ` (${fmtHotkey(i.hotkey_replay)})` : ""));
-  if (state.view === "settings") { voiceHint(); micHint(); hotkeyHints(); }
+  if (state.view === "settings") { micHint(); hotkeyHints(); }
 }
 $("#session-btn").onclick = () => invoke("session_toggle").then(() => setTimeout(refreshInfo, 300));
 $("#stream-btn").onclick = async () => {
   if (state.info && !state.info.streaming && state.cfg && !state.cfg.stream_key && state.cfg.stream_service !== "custom") {
     // No key yet: straight to the stream settings.
     await leavePlayerTo("settings");
+    if (state.view !== "settings") return; // (the effects in the player were not to be dropped)
     state.section = "stream";
     await needSettings();
     const k = $("#stream_key");
@@ -3543,9 +3669,12 @@ Object.assign(STR.en, {
 });
 
 T.event.listen("archive-progress", (e) => {
-  const [done, total, saved] = e.payload;
+  // `converted`: the clips really made smaller, not the ones skipped or failed (`done` counts them all).
+  const [done, total, saved, converted = done] = e.payload;
   const out = $("#archive-result");
-  if (out && total) out.textContent = done < total ? t("archive_busy", { done, total }) : t("archive_done", { n: done, size: fmtSize(saved) });
+  if (!out || !total) return;
+  out.textContent = done < total ? t("archive_busy", { done, total })
+    : converted ? t("archive_done", { n: converted, size: fmtSize(saved) }) : t("archive_nothing");
 });
 T.event.listen("clips-changed", () => !document.hidden && (state.view === "clips" || state.view === "player") && loadClips());
 
@@ -3660,22 +3789,32 @@ addEventListener("resize", () => perf.open && drawPerf());
 Object.assign(STR.de, {
   settings_failed: "Die Einstellungen ließen sich nicht laden.",
   hotkey_taken: "Schon von einem anderen Programm belegt – bitte eine andere Taste wählen",
+  hotkey_reserved: "F12 ohne Zusatztaste hält Windows frei – bitte Strg, Alt oder Umschalt dazunehmen",
   discord_nocopy: "Gespeichert: {f}. Kopieren ging nicht, die Zwischenablage ist gerade belegt.",
   share_nocopy_title: "Link erstellt", share_nocopy_body: "Kopieren ging nicht, die Zwischenablage ist gerade belegt. Hier ist der Link:",
   share_copy_first: "Link kopieren", share_nocopy: "Kopieren ging nicht.",
   after_game: "Direkt nach dem Spiel", h_archive_game: "Clips werden in AV1 umgewandelt, sobald kein Spiel mehr läuft – gleiches Bild, meist 60–80 % kleiner",
   s_cost: "Platzbedarf", cost: "Höchstens ≈ {mb} MB pro Clip ({s} s) · Puffer höchstens ≈ {gb} GB", cost_ram: "im Arbeitsspeicher", cost_disk: "auf der Festplatte",
   save_space: "Platzsparend einstellen", save_space_done: "Eingetragen – mit „Übernehmen“ speichern",
+  file_gone: "Der Clip ist nicht mehr da – gelöscht, umbenannt oder verschoben.",
+  apply_first: "Erst mit „Übernehmen“ speichern – bis dahin gelten die alten Einstellungen",
+  cleanup_ask: "Clips, die nach diesen Einstellungen zu alt sind oder über die Ordnergröße gehen, jetzt in den Papierkorb verschieben? Favoriten bleiben.",
+  archive_running: "Läuft schon im Hintergrund …",
 });
 Object.assign(STR.en, {
   settings_failed: "The settings could not be loaded.",
   hotkey_taken: "Already used by another program – please pick another key",
+  hotkey_reserved: "Windows keeps F12 without a modifier key – please add Ctrl, Alt or Shift",
   discord_nocopy: "Saved: {f}. It could not be copied, the clipboard is in use right now.",
   share_nocopy_title: "Link created", share_nocopy_body: "It could not be copied, the clipboard is in use right now. Here is the link:",
   share_copy_first: "Copy link", share_nocopy: "It could not be copied.",
   after_game: "Right after the game", h_archive_game: "Clips are converted to AV1 as soon as no game runs – same picture, usually 60–80 % smaller",
   s_cost: "Space needed", cost: "At most ≈ {mb} MB per clip ({s} s) · buffer at most ≈ {gb} GB", cost_ram: "in memory", cost_disk: "on the drive",
   save_space: "Set to save space", save_space_done: "Filled in – save it with “Apply”",
+  file_gone: "The clip is gone – deleted, renamed or moved.",
+  apply_first: "Save with “Apply” first – until then the old settings count",
+  cleanup_ask: "Move the clips that are too old by these settings, or above the folder size, to the recycle bin now? Favorites stay.",
+  archive_running: "Already running in the background …",
 });
 
 // --- where the user was, for the page of the next opening

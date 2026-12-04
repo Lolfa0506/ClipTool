@@ -399,9 +399,10 @@ impl Server {
 
 static SERVER: Mutex<Option<Server>> = Mutex::new(None);
 
-/// Whether a phone that comes through ClipTool's server may also delete, rename, record, stream and
-/// take screenshots. Who runs that server (or breaks into it) could do it too, so it is off by default;
-/// in the home network and with an own server it is always allowed.
+/// Whether a phone that comes through ClipTool's server may also delete, rename, take a clip's star
+/// away (the automatic cleanup may then delete it), record, stream and take screenshots. Who runs
+/// that server (or breaks into it) could do it too, so it is off by default; in the home network and
+/// with an own server it is always allowed.
 static AWAY_CONTROL: AtomicBool = AtomicBool::new(false);
 
 pub fn set_away_control(on: bool) {
@@ -432,7 +433,7 @@ fn too_often_away(route: &Route) -> bool {
 
 fn locked_away(route: &Route) -> bool {
     match route {
-        Route::Delete(_) | Route::Rename(_) => true,
+        Route::Delete(_) | Route::Rename(_) | Route::Favorite(_, false) => true,
         Route::Action(a) => matches!(a, Action::Screenshot | Action::Record | Action::Session | Action::Stream),
         _ => false,
     }
@@ -717,13 +718,16 @@ fn clips() -> Vec<ClipEntry> {
     list_in(&mut lock(&LIST), LIST_FRESH).to_vec()
 }
 
-/// Only files of the list can be reached, by their id. (One that is not in it may be new.)
+/// Only files of the list can be reached, by their id. (One that is not in it may be new. One whose file
+/// is not there any more was deleted or renamed on the PC, maybe after the list was read.)
 fn clip(id: &str) -> Option<ClipEntry> {
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut cache = lock(&LIST);
-    [IDS_FRESH, LIST_FRESH].iter().find_map(|fresh| list_in(&mut cache, *fresh).iter().find(|c| c.id == id).cloned())
+    [IDS_FRESH, LIST_FRESH]
+        .iter()
+        .find_map(|fresh| list_in(&mut cache, *fresh).iter().find(|c| c.id == id && c.path.exists()).cloned())
 }
 
 // ------------------------------------------------------------------- work
@@ -1137,6 +1141,12 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
     let not_allowed = |stream: &mut TcpStream, allow: &str| {
         send(stream, "405 Method Not Allowed", "", CSP_NONE, &[("Allow", allow.into())], b"", head)
     };
+    // A clip that is not there (any more): the page says so and takes it out of its list. A 404 would
+    // tell it the link is wrong.
+    let gone = |stream: &mut TcpStream| {
+        let message = tr(shared.cfg().lang, "gone");
+        send_json(stream, "200 OK", &serde_json::json!({ "ok": false, "message": message, "gone": true }), false)
+    };
     if req.away && locked_away(&route) && !AWAY_CONTROL.load(Ordering::SeqCst) {
         let message = tr(shared.cfg().lang, "away_locked");
         return send_json(&mut stream, "200 OK", &serde_json::json!({ "ok": false, "message": message }), head);
@@ -1159,17 +1169,24 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
                 *lock(&LIST) = None;
                 send_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true }), false)
             }
-            None => send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", false),
+            None => gone(&mut stream),
         },
         Route::Favorite(..) => not_allowed(&mut stream, "POST"),
-        Route::Make(m) if req.method == "POST" => match make(m, &req.query, shared.cfg().lang) {
-            Ok(info) => send_json(&mut stream, "200 OK", &info, false),
-            Err(message) => send_json(&mut stream, "200 OK", &serde_json::json!({ "ok": false, "message": message }), false),
-        },
+        Route::Make(m) if req.method == "POST" => {
+            let lang = shared.cfg().lang;
+            match make(m, &req.query, lang) {
+                Ok(info) => send_json(&mut stream, "200 OK", &info, false),
+                Err(message) => {
+                    let gone = message == tr(lang, "gone"); // (what `make` says of a clip that is not there)
+                    let reply = serde_json::json!({ "ok": false, "message": message, "gone": gone });
+                    send_json(&mut stream, "200 OK", &reply, false)
+                }
+            }
+        }
         Route::Delete(id) if req.method == "POST" => {
             let lang = shared.cfg().lang;
             let (Some(c), Some(lib)) = (clip(&id), lock(&LIBRARY).clone()) else {
-                return send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", false);
+                return gone(&mut stream);
             };
             let res = (lib.delete)(&c.path);
             *lock(&LIST) = None;
@@ -1182,7 +1199,7 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
         }
         Route::Rename(id) if req.method == "POST" => {
             let (Some(c), Some(lib)) = (clip(&id), lock(&LIBRARY).clone()) else {
-                return send(&mut stream, "404 Not Found", "", CSP_NONE, &[], b"", false);
+                return gone(&mut stream);
             };
             let name = param(&req.query, "name").unwrap_or_default();
             let res = (lib.rename)(&c.path, name.trim());
@@ -1667,7 +1684,8 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function toast(msg,bad){const t=$('toast');t.textContent=msg;t.classList.toggle('bad',!!bad);t.classList.add('show');
 clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('show'),3000)}
 const okId=s=>typeof s==='string'&&/^[0-9a-f]{32}$/.test(s);
-/* JSON from the PC; {status, json} (json null when there is none). */
+/* JSON from the PC; {status, j} (j null when there is none). A 404 without JSON: the link is wrong (the PC
+and the relay say so that way); a clip that is gone comes as JSON. (job/: a job the PC does not know.) */
 async function api(path,method){const r=await fetch(path,{method:method||'GET',cache:'no-store'});let j=null;try{j=await r.json()}catch(e){}
 if(r.status===404&&!j&&!path.startsWith('job/')){expired=true}return {status:r.status,j}}
 function setOnline(on){online=on;document.body.classList.toggle('off',!on);
@@ -1716,14 +1734,22 @@ const wantSmall=()=>quality==='small'||(quality==='auto'&&!lan);
 /* ---- work on the PC (phone version, cut, recap, montage): started, then asked how it goes */
 const running=new Map();let jobSeq=0;
 function showJobs(){const l=[...running.values()].filter(x=>x);$('jobs').hidden=!l.length;if(l.length)$('jobt').textContent=l[l.length-1]}
+/* An error that says why: .gone (the clip is not on the PC any more), .offline (no answer from the PC). */
+const fail=(m,why)=>Object.assign(new Error(m),why);
 async function runJob(path,text){const n=++jobSeq;
-try{let {j,status}=await api(path,'POST');if(!j)throw new Error(status===404?T.gone:T.offline);
-if(j.ok===false)throw new Error(j.message||T.failed);
+try{let {j,status}=await api(path,'POST').catch(()=>({status:0,j:null}));
+if(!j)throw status===404?fail(T.expired):fail(T.offline,{offline:true});
+if(j.ok===false)throw fail(j.message||T.failed,{gone:!!j.gone});
 if(j.id&&!okId(j.id))throw new Error(T.failed);
 running.set(n,text);showJobs();
 for(let tries=0;j.state==='waiting'||j.state==='running';tries++){await sleep(tries<10?700:1500);
-let r;try{r=await api('job/'+j.id)}catch(e){if(tries>400)throw new Error(T.offline);continue}
-if(!r.j||!okId(r.j.id))throw new Error(T.failed);j=r.j}
+let r=null;try{r=await api('job/'+j.id)}catch(e){}
+/* No answer, or none from the PC (502/504 of the relay, a page in between): ask again. 404: the PC does not
+know the job (ClipTool started again), or the link is not valid any more (a new one was made on the PC). */
+if(!r||!r.j){if(r&&r.status===404){const st=await fetch('status',{cache:'no-store'}).catch(()=>null);
+if(st&&st.status===404){expired=true;throw fail(T.expired)}throw new Error(T.failed)}
+if(tries>400)throw fail(T.offline,{offline:true});continue}
+if(!okId(r.j.id))throw new Error(r.j.message||T.failed);j=r.j}
 if(j.state!=='done')throw new Error(j.error||T.failed);if(j.clip!=null&&!okId(j.clip))throw new Error(T.failed);return j.clip}
 finally{running.delete(n);showJobs()}}
 /* ---- gallery */
@@ -1732,10 +1758,13 @@ const loc=document.documentElement.lang==='de'?'de-DE':'en-GB';
 const size=b=>b>=1e9?(b/1e9).toFixed(1)+' GB':b>=1e6?Math.round(b/1e6)+' MB':Math.round(b/1e3)+' KB';
 const when=d=>new Date(d*1000).toLocaleString(loc,{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
 const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
-/* Preview pictures one after another (the PC makes missing ones first). */
+/* Preview pictures one after another (the PC makes missing ones first). One that does not come is asked for
+twice more, a moment later (on the go a request may get lost). */
 const queue=[];let loading=0;
-function pump(){while(loading<3&&queue.length){const img=queue.shift();loading++;
-img.onload=()=>{img.classList.add('ok');loading--;pump()};img.onerror=()=>{loading--;pump()};img.src=img.dataset.src}}
+function pump(){while(loading<3&&queue.length){const img=queue.shift(),n=+img.dataset.tries||0;loading++;
+img.onload=()=>{img.classList.add('ok');loading--;pump()};
+img.onerror=()=>{loading--;if(n<2)setTimeout(()=>{if(img.isConnected){img.dataset.tries=n+1;queue.push(img);pump()}},1500*(n+1));pump()};
+img.src=img.dataset.src+(n?'?again='+n:'')}}
 const seen=new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){seen.unobserve(e.target);queue.push(e.target);pump()}},{rootMargin:'300px'});
 function shown(){return clips.filter(c=>filter==='*'||(filter==='fav'?c.favorite:c.game===filter))}
 function renderFilters(){
@@ -1765,8 +1794,8 @@ function openFromHash(){const m=location.hash.match(/clip=([0-9a-f]{32})/);if(!m
 history.replaceState(null,'',location.pathname);const c=clips.find(x=>x.id===m[1]);if(c){show('clips');open(c)}}
 addEventListener('hashchange',()=>loadClips(true));
 /* ---- viewer */
-let current=null,openSeq=0,small=false,share=null;
-function open(c,again){current=c;const n=++openSeq;small=false;share=null;
+let current=null,openSeq=0,small=false,smallTried=false,share=null,retried='';
+function open(c,again){current=c;const n=++openSeq;small=false;smallTried=false;share=null;retried='';
 $('vtitle').textContent=c.title||T.other;
 $('vmeta').textContent=when(c.date)+' · '+size(c.size)+(c.duration?' · '+fmt(c.duration):'');
 const v=$('vvideo'),img=$('vimg');$('verr').hidden=true;$('vload').hidden=true;
@@ -1778,29 +1807,51 @@ else if(wantSmall())playSmall(c,n);
 else{v.src='media/'+c.id;v.play().catch(()=>{})}
 $('vdl').href='download/'+c.id;
 if(!again){$('viewer').hidden=false;history.pushState({v:1},'')}}
-async function playSmall(c,n){const v=$('vvideo');small=true;$('vload').hidden=false;
+/* The phone version, else the original; asked for once per opening, so the two never take turns. */
+async function playSmall(c,n){const v=$('vvideo');small=true;smallTried=true;$('vload').hidden=false;
 try{await runJob('make/small/'+c.id,null);if(n!==openSeq)return;v.src='small/'+c.id;v.play().catch(()=>{})}
-catch(e){if(n!==openSeq)return;toast(e.message,true);small=false;v.src='media/'+c.id}
+catch(e){if(e.gone){vanished(c);return}if(n!==openSeq)return;
+/* No answer (or a link that no longer works): the original would not come either. */
+if(e.offline||expired){videoError(expired?T.expired:lan?T.offline:T.offline_away);return}
+toast(e.message,true);small=false;v.src='media/'+c.id}
 finally{if(n===openSeq)$('vload').hidden=true}}
+/* The clip is not on the PC any more (deleted or renamed there): one hint, out of the list and the viewer. */
+function vanished(c){clips=clips.filter(x=>x.id!==c.id);renderFilters();renderGallery();
+if(current&&current.id===c.id)history.back();toast(T.gone,true)}
 function close(){openSeq++;const v=$('vvideo');v.pause();v.removeAttribute('src');v.load();$('vimg').removeAttribute('src');$('viewer').hidden=true;current=null;share=null}
 function markFav(){$('vfav').classList.toggle('on',!!(current&&current.favorite))}
-/* The original does not play (AV1 on an older phone): the phone version does. */
-$('vvideo').addEventListener('error',()=>{if(!current||current.image||!$('vvideo').getAttribute('src'))return;
-if(!small)playSmall(current,openSeq);else $('verr').hidden=false});
+/* The original does not play (AV1 on an older phone): the phone version does. A connection that broke is
+tried once more, from where it was. */
+function videoError(text){$('verr').textContent=text;$('verr').hidden=false}
+$('vvideo').addEventListener('playing',()=>{retried=''});
+$('vvideo').addEventListener('error',()=>{const v=$('vvideo'),src=v.getAttribute('src'),code=v.error&&v.error.code,n=openSeq;
+if(!current||current.image||!src)return;
+if(code===3||code===4){if(!small&&!smallTried)playSmall(current,n);else videoError(T.cant_play);return}
+if(code!==2)return;
+if(retried===src){videoError(lan?T.offline:T.offline_away);return}
+retried=src;const at=v.currentTime||0,go=!v.paused;
+setTimeout(()=>{if(n!==openSeq||v.getAttribute('src')!==src)return;
+if(at)v.addEventListener('loadedmetadata',()=>{if(n===openSeq&&v.getAttribute('src')===src)v.currentTime=at},{once:true});
+v.load();if(go)v.play().catch(()=>{})},1500)});
 $('vclose').onclick=()=>history.back();
 addEventListener('popstate',()=>{if(!$('viewer').hidden)close()});
-$('vfav').onclick=async()=>{if(!current)return;const c=current,on=!c.favorite;
-try{const r=await fetch('favorite/'+c.id+'/'+(on?'on':'off'),{method:'POST'});if(!r.ok)throw 0;
-c.favorite=on;markFav();renderFilters();renderGallery();if(navigator.vibrate)navigator.vibrate(20)}catch(e){toast(T.offline,true)}};
+$('vfav').onclick=async()=>{if(!current)return;const c=current,on=!c.favorite;let j=null;
+try{j=(await api('favorite/'+c.id+'/'+(on?'on':'off'),'POST')).j}catch(e){}
+/* Not done (locked on the go, the clip is gone, no connection): the star stays as it was. */
+if(j&&j.ok){c.favorite=on;renderFilters();renderGallery();if(navigator.vibrate)navigator.vibrate(20)}
+else if(j&&j.gone)vanished(c);else toast(j&&j.message||T.offline,true);
+markFav()};
 /* After a change on the PC: the new list, and this clip again (its id may have changed). */
 async function reopen(id){await loadClips(true);const n=clips.find(x=>x.id===id);if(n){if($('viewer').hidden)open(n);else open(n,true)}return n}
 $('vren').onclick=async()=>{if(!current)return;const c=current;const parts=(c.title||'').split(' · ');
 const old=parts.length>1?parts.slice(1).join(' · '):(c.title||'');
 const name=prompt(T.rename_q,old);if(name==null||!name.trim()||name.trim()===old)return;
-try{const {j}=await api('rename/'+c.id+'?'+q({name:name.trim()}),'POST');if(!j||!j.ok)throw new Error(j&&j.message||T.failed);
+try{const {j}=await api('rename/'+c.id+'?'+q({name:name.trim()}),'POST');if(j&&j.gone){vanished(c);return}
+if(!j||!j.ok)throw new Error(j&&j.message||T.failed);
 if(current===c)await reopen(j.id);toast(T.renamed)}catch(e){toast(e.message,true)}};
 $('vdel').onclick=async()=>{if(!current)return;const c=current;if(!confirm(T.delete_q))return;
-try{const {j}=await api('delete/'+c.id,'POST');if(!j||!j.ok)throw new Error(j&&j.message||T.failed);
+try{const {j}=await api('delete/'+c.id,'POST');if(j&&j.gone){vanished(c);return}
+if(!j||!j.ok)throw new Error(j&&j.message||T.failed);
 clips=clips.filter(x=>x.id!==c.id);if(current===c)history.back();renderFilters();renderGallery();toast(T.deleted)}catch(e){toast(e.message,true)}};
 /* ---- share: first the file onto the phone, then the share sheet (it needs a fresh tap) */
 function canShare(){try{return !!(window.isSecureContext&&navigator.canShare&&navigator.canShare({files:[new File([''],'a.mp4',{type:'video/mp4'})]}))}catch(e){return false}}
@@ -1821,7 +1872,7 @@ if(!c.image&&(c.size>80e6||wantSmall())){await runJob('make/small/'+c.id,null);s
 const blob=await fetchFile(src,p=>{if(current===c)shareLabel(T.loading+' '+p+' %')});
 if(current!==c)return;
 share.file=new File([blob],fileName(c),{type:c.image?'image/png':'video/mp4'});shareLabel(T.share_now,true)}
-catch(e){share=null;shareLabel(T.share);toast(e.message,true)}};
+catch(e){share=null;shareLabel(T.share);if(e.gone)vanished(c);else toast(e.message,true)}};
 /* ---- cut */
 let cut={s:0,e:0,up:0,x:0.5};
 function showCut(on){$('cutp').hidden=!on;$('vmain').hidden=on}
@@ -1839,7 +1890,7 @@ document.querySelectorAll('#cpos button').forEach(b=>b.onclick=()=>{cut.x=+b.dat
 $('cno').onclick=()=>showCut(false);
 $('cgo').onclick=async()=>{if(!current)return;const c=current;showCut(false);$('vvideo').pause();
 try{const id=await runJob('make/cut/'+c.id+'?'+q({s:cut.s.toFixed(2),e:cut.e.toFixed(2),up:cut.up,x:cut.x}),T.making_cut);
-toast(T.ready);if(current===c||$('viewer').hidden)await reopen(id);else loadClips(true)}catch(e){toast(e.message,true)}};
+toast(T.ready);if(current===c||$('viewer').hidden)await reopen(id);else loadClips(true)}catch(e){if(e.gone)vanished(c);else toast(e.message,true)}};
 /* ---- recap and montage */
 function favPick(){return clips.filter(c=>c.favorite&&!c.image&&(filter==='*'||filter==='fav'||c.game===filter)).sort((a,b)=>a.date-b.date).slice(-20)}
 $('mk').onclick=()=>{const f=favPick();$('mmont').disabled=f.length<2;
@@ -1847,7 +1898,7 @@ $('mmonts').textContent=f.length<2?T.montage_none:T.montage_sub.replace('{n}',f.
 $('mno').onclick=()=>{$('sheet').hidden=true};
 $('sheet').onclick=e=>{if(e.target===$('sheet'))$('sheet').hidden=true};
 async function make(path,text){$('sheet').hidden=true;
-try{const id=await runJob(path,text);toast(T.ready);await reopen(id)}catch(e){toast(e.message,true)}}
+try{const id=await runJob(path,text);toast(T.ready);await reopen(id)}catch(e){toast(e.message,true);if(e.gone)loadClips(true)}}
 $('mrecap').onclick=()=>make('make/recap',T.making_recap);
 $('mmont').onclick=()=>{const f=favPick();if(f.length>=2)make('make/montage?'+q({ids:f.map(c=>c.id).join(',')}),T.making_montage)};
 /* ---- settings: quality */
@@ -2013,6 +2064,8 @@ mod tests {
             assert!(locked_away(&r(p)), "{p}");
         }
         assert!(locked_away(&r(&format!("delete/{id}"))) && locked_away(&r(&format!("rename/{id}"))));
+        // Without its star the automatic cleanup may delete a clip; giving one is harmless.
+        assert!(locked_away(&r(&format!("favorite/{id}/off"))));
         for p in ["", "clips", "status", "action/save", "action/long", "action/marker", "action/replay", "make/recap", "push/key"] {
             assert!(!locked_away(&r(p)), "{p}");
         }
@@ -2062,6 +2115,8 @@ mod tests {
         assert!(ask(&delete, true).contains("Unterwegs gesperrt") && clip.exists());
         assert!(ask("action/record", true).contains("Unterwegs gesperrt"));
         assert!(ask(&format!("rename/{}?name=x", entry().id), true).contains("Unterwegs gesperrt"));
+        assert!(ask(&format!("favorite/{}/off", entry().id), true).contains("Unterwegs gesperrt"));
+        assert!(ask(&format!("favorite/{}/on", entry().id), true).contains("\"ok\":true"));
         assert!(ask("action/marker", true).contains("\"ok\":true"));
         set_away_control(true);
         assert!(ask("action/record", true).contains("\"ok\":true"));
@@ -2203,7 +2258,13 @@ mod tests {
         assert!(dir.join("VALORANT_2026-11-29_20-00-00_Mein Clip.mp4").exists());
         assert_eq!(json("POST", &format!("delete/{new_id}"))["ok"], true);
         assert!(!json("GET", "clips").as_array().unwrap().iter().any(|c| c["id"] == new_id.as_str()));
-        assert_eq!(http(&info.url, "POST", &format!("{b}delete/{new_id}")).unwrap().0, 404, "gone");
+        // A clip that is gone: said as JSON, not with a 404 (the page takes that as a dead link), and
+        // marked, so the page takes it out of its list instead of trying the original again.
+        for what in [format!("delete/{new_id}"), format!("rename/{new_id}?name=x"), format!("make/small/{new_id}")] {
+            let again = json("POST", &what);
+            assert!(again["ok"] == false && again["message"] == tr(Lang::De, "gone") && again["gone"] == true, "{what}: {again}");
+        }
+        assert_eq!(json("POST", &format!("make/cut/{ace}?s=3&e=3.2"))["gone"], false);
         assert_eq!(http(&info.url, "GET", &format!("{b}delete/{ace}")).unwrap().0, 405);
 
         // Service worker and notifications.
@@ -2411,6 +2472,9 @@ mod tests {
         assert!(clips().len() == 1 && n() == 4);
         older(3);
         assert!(clips().len() == 1 && n() == 5);
+        // Deleted or renamed on the PC: gone at once, also while the list read before still has it.
+        std::fs::remove_file(&a).unwrap();
+        assert!(clip(&ida).is_none() && n() == 5);
         // No gallery (any more): nothing to find.
         set_library(None);
         assert!(clip(&ida).is_none() && clips().is_empty() && n() == 5);
@@ -2593,6 +2657,11 @@ mod tests {
         assert_eq!(http(&info.url, "GET", &format!("{b}favorite/{id}/on")).unwrap().0, 405);
         assert_eq!(http(&info.url, "POST", &format!("{b}favorite/{id}/on")).unwrap().0, 200);
         assert_eq!(lock(&favs).as_slice(), &[(video.clone(), true)]);
+        // A clip that is not there (any more) is no wrong link; a wrong token is.
+        let (code, _, body) = http(&info.url, "POST", &format!("{b}favorite/{}/off", "0".repeat(32))).unwrap();
+        assert!(code == 200 && body.contains("\"ok\":false") && body.contains("\"gone\":true") && body.contains(tr(Lang::De, "gone")), "{body}");
+        assert_eq!(http(&info.url, "POST", &format!("/{}/favorite/{id}/on", "0".repeat(32))).unwrap().0, 404);
+        assert_eq!(lock(&favs).len(), 1);
         assert_eq!(http_raw(&info.url, "GET", &format!("{b}icon.png"), "").unwrap().0, 200);
         // Wrong token: nothing, not even the list.
         assert_eq!(http(&info.url, "GET", "/00000000000000000000000000000000/clips").unwrap().0, 404);

@@ -69,7 +69,6 @@ features = [
     "Win32_System_WinRT",
     "Win32_Storage_Packaging_Appx",
     "Win32_Media_Audio",
-    "Media_SpeechRecognition",
     "Storage",
     "Data_Xml_Dom",
     "Win32_System_Com",

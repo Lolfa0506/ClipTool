@@ -39,6 +39,24 @@ pub fn ffmpeg_log() -> PathBuf {
     app_dir().join("ffmpeg.log")
 }
 
+/// Apps whose sound is in the clip besides the game, unless the user chose others: voice chat.
+pub const DEFAULT_SOUND_APPS: [&str; 7] =
+    ["discord.exe", "discordptb.exe", "discordcanary.exe", "ts3client_win64.exe", "teamspeak.exe", "mumble.exe", "guilded.exe"];
+
+/// Exe file names, lower case, each once: what the page or a file changed by hand gives may be anything.
+pub fn clean_sound_apps(list: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for a in list {
+        let a = a.trim().to_lowercase();
+        let fine = a.len() > 4 && a.len() <= 80 && a.ends_with(".exe")
+            && !a.chars().any(|c| c.is_control() || "\\/:*?\"<>|".contains(c));
+        if fine && !out.contains(&a) && out.len() < 100 {
+            out.push(a);
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -139,11 +157,14 @@ pub struct Config {
     pub perf_profile: String,
     /// HDR screens: record converted to normal (SDR) video.
     pub hdr_tonemap: bool,
-    /// "apps": only the game and voice chat apps (music, browser stay out); "system": everything you hear.
+    /// "apps": only the game and the apps of `sound_apps` (the others, music, browser, stay out); "system":
+    /// everything you hear.
     pub audio_source: String,
+    /// With audio_source "apps": the programs (exe files, lower case) whose sound is in the clip besides the game.
+    pub sound_apps: Vec<String>,
     /// Microphone noise suppression: "off", "normal" or "strong".
     pub mic_denoise: String,
-    // sessions, live stream, voice command, instant replay, share links
+    // sessions, live stream, instant replay, share links
     pub hotkey_session: String,
     /// Record the whole session while a game runs.
     pub session_auto: bool,
@@ -156,8 +177,6 @@ pub struct Config {
     pub stream_height: u32,
     pub stream_fps: u32,
     pub hotkey_stream: String,
-    /// Say "Clip das" / "clip that" to save a clip.
-    pub voice_command: bool,
     /// Show the last seconds in a small window over the game.
     pub hotkey_replay: String,
     pub replay_seconds: u32,
@@ -253,6 +272,7 @@ impl Default for Config {
             perf_profile: "balanced".into(),
             hdr_tonemap: true,
             audio_source: "apps".into(),
+            sound_apps: DEFAULT_SOUND_APPS.map(String::from).to_vec(),
             mic_denoise: "normal".into(),
             hotkey_session: String::new(),
             session_auto: false,
@@ -263,7 +283,6 @@ impl Default for Config {
             stream_height: 1080,
             stream_fps: 60,
             hotkey_stream: String::new(),
-            voice_command: false,
             hotkey_replay: "alt+f12".into(),
             replay_seconds: 10,
             share_host: "litterbox".into(),
@@ -293,6 +312,17 @@ pub fn music_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_apps_are_cleaned() {
+        let list: Vec<String> = [" Discord.EXE ", "discord.exe", "", ".exe", "bad\\x.exe", "a/b.exe", "spotify", "my app.exe"]
+            .map(String::from).to_vec();
+        assert_eq!(clean_sound_apps(&list), vec!["discord.exe", "my app.exe"]);
+        assert_eq!(Config::default().sound_apps.len(), DEFAULT_SOUND_APPS.len());
+        let mut c: Config = serde_json::from_str("{}").unwrap();
+        c.fix_numbers();
+        assert!(c.sound_apps.contains(&"discord.exe".to_string()), "older settings keep voice chat in the clip");
+    }
 
     #[test]
     fn secrets_in_the_file() {
@@ -334,6 +364,7 @@ mod tests {
         assert!(a.needs_restart(&Config { max_bitrate_mbps: 40, bitrate_auto: false, ..a.clone() }));
         let m = Config { bitrate_auto: false, ..a };
         assert!(m.needs_restart(&Config { max_bitrate_mbps: 40, ..m.clone() }));
+        assert!(m.needs_restart(&Config { perf_data: !m.perf_data, ..m.clone() }), "performance data on or off");
     }
 
     #[test]
@@ -415,6 +446,7 @@ impl Config {
             *v = if v.is_finite() { v.clamp(0.0, 4.0) } else { 1.0 };
         }
         self.audio_bitrate_kbps = self.audio_bitrate_kbps.clamp(64, 512);
+        self.sound_apps = clean_sound_apps(&self.sound_apps);
     }
 
     /// Hotkeys that came later with defaults (marker Alt+F5, replay Alt+F12): if the user already
@@ -499,5 +531,7 @@ impl Config {
             || self.hdr_tonemap != other.hdr_tonemap
             || self.audio_source != other.audio_source
             || self.mic_denoise != other.mic_denoise
+            // (The recording counts the game's pictures for it, and the measuring starts with the recording.)
+            || self.perf_data != other.perf_data
     }
 }

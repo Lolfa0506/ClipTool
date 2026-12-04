@@ -457,6 +457,8 @@ body:has(.view.active .float-bar:not(.hidden)) .toast { bottom: 88px; }
 .chip-opt.on { background: color-mix(in srgb, var(--accent) 16%, transparent); border-color: color-mix(in srgb, var(--accent) 60%, transparent);
   color: var(--text); }
 .chip-opt.on:hover { background: color-mix(in srgb, var(--accent) 24%, transparent); }
+.chip-opt:disabled:hover { background: transparent; color: var(--text-2); }
+.chip-opt.on:disabled:hover { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--text); }
 
 /* ------------------------------------------------------------------ 2.5 */
 #edit-btn.on { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--text); }
@@ -663,7 +665,7 @@ body:has(.view.active .float-bar:not(.hidden)) .toast { bottom: 88px; }
 .sticker-form .fx-row .spacer { flex: 1; }
 .sticker-form .st-own { gap: 7px; }
 
-/* share link dialog, voice status */
+/* share link dialog, hint errors */
 .share-url { user-select: text; color: var(--text); font-family: "Cascadia Mono", Consolas, monospace; font-size: 12.5px; word-break: break-all;
   padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
 .share-actions { display: flex; gap: 8px; }

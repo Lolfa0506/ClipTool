@@ -43,6 +43,9 @@ const CONTROL_SILENCE: Duration = Duration::from_secs(70);
 const STEADY: Duration = Duration::from_secs(60);
 /// Longest wait before the next try (seconds).
 const MAX_WAIT: u64 = 30;
+/// Tries in a row that may fail before the app shows an error: mostly it is only a moment without
+/// network (the PC just woke up) or the relay restarting.
+const QUIET_TRIES: u32 = 3;
 /// Largest message taken from the relay (a request: path and range), and requests taken in a second.
 const MAX_MESSAGE: usize = 64 * 1024;
 const MAX_RATE: usize = 60;
@@ -283,9 +286,11 @@ fn run(gen: u64, relay: Relay, token_hash: String, local: LocalFn, ctl: Arc<Run>
     let mut wait = 1u64;
     let mut last_error = String::new();
     let mut short = 0u32; // connections in a row that did not hold
+    let mut failed = 0u32; // tries in a row that did not connect
     while !ctl.ended() {
         match connect(&relay, relay.control_path(), CONTROL_SILENCE, &token_hash) {
             Ok((mut ws, raw)) => {
+                failed = 0;
                 *lock(&ctl.control) = Some(raw);
                 if ctl.ended() {
                     break; // stopped while connecting: `end` found no socket to close
@@ -334,11 +339,19 @@ fn run(gen: u64, relay: Relay, token_hash: String, local: LocalFn, ctl: Arc<Run>
                 set_status(gen, "connecting", None);
             }
             Err(e) => {
-                if e != last_error {
-                    log::warn!("relay: {e}");
-                    last_error = e.clone();
+                failed += 1;
+                // A key the server refuses is shown at once, anything else only after a few tries.
+                let lasting = e == crate::i18n::t("relay_bad_code") || e == crate::i18n::t("relay_no_guests");
+                if failed <= QUIET_TRIES && !lasting {
+                    log::info!("relay: {e}");
+                    set_status(gen, "connecting", None);
+                } else {
+                    if e != last_error {
+                        log::warn!("relay: {e}");
+                        last_error = e.clone();
+                    }
+                    set_status(gen, "error", Some(e));
                 }
-                set_status(gen, "error", Some(e));
             }
         }
         ctl.pause(Duration::from_secs(wait));
@@ -500,6 +513,10 @@ fn finish(mut ws: Ws) {
 /// One request: asked of the local server, its answer sent to the relay as it comes.
 fn answer(relay: &Relay, local: Option<SocketAddr>, job: &Job) -> Result<(), String> {
     let held = slot(Duration::from_secs(20));
+    // The way back first: without it the answer would be lost after the local server did the
+    // request, and the phone would ask again (a recording started, then stopped).
+    let (mut ws, raw) = connect(relay, &relay.data_path(&job.id), Duration::from_secs(15), "")?;
+    let _ = raw; // the socket closes with `ws`
     let asked = local.ok_or("phone app is off").and_then(|addr| {
         if held.is_none() {
             return Err("busy");
@@ -510,8 +527,6 @@ fn answer(relay: &Relay, local: Option<SocketAddr>, job: &Job) -> Result<(), Str
         conn.write_all(head.as_bytes()).map_err(|_| "phone app not reachable")?;
         Ok(conn)
     });
-    let (mut ws, raw) = connect(relay, &relay.data_path(&job.id), Duration::from_secs(15), "")?;
-    let _ = raw; // the socket closes with `ws`
     let mut conn = match asked {
         Ok(c) => c,
         Err(e) => {
@@ -573,6 +588,9 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc;
     use tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+    /// The app's tunnel and its status are globals: tests that use them run one after another.
+    static ONE_TUNNEL: Mutex<()> = Mutex::new(());
 
     #[test]
     fn parse_code() {
@@ -652,6 +670,7 @@ mod tests {
     /// that answers with part of a video.
     #[test]
     fn round_trip() {
+        let _one = lock(&ONE_TUNNEL);
         let body: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
         // The local phone app server.
         let local = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -873,6 +892,78 @@ mod tests {
         ctl.end();
         t.join().unwrap();
         assert!(asked.elapsed() < Duration::from_secs(1), "{:?}", asked.elapsed());
+    }
+
+    /// A relay that is away for a moment (here the proxy in front of it says 502, as while it
+    /// restarts) is "connecting" at first, an error only after a few tries.
+    #[test]
+    fn short_outage_is_no_error() {
+        let _one = lock(&ONE_TUNNEL);
+        let relay = TcpListener::bind("127.0.0.77:0").unwrap();
+        let addr = relay.local_addr().unwrap();
+        let (came_tx, came) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            while let Ok((mut s, _)) = relay.accept() {
+                let mut buf = Vec::new();
+                let mut b = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut b) {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                        _ => break,
+                    }
+                }
+                // The test looks at the status while this try waits for its answer.
+                if came_tx.send(()).is_err() || go_rx.recv().is_err() {
+                    return;
+                }
+                let _ = s.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let gen = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        let connecting = Status { state: "connecting", error: None };
+        *lock(&STATUS) = (gen, connecting.clone());
+        let r = Relay { base: format!("http://{addr}"), key: "x".repeat(40), guest: false };
+        let ctl = Arc::new(Run::default());
+        let c = ctl.clone();
+        let t = std::thread::spawn(move || run(gen, r, String::new(), Arc::new(|| None), c));
+        for n in 1..=QUIET_TRIES + 1 {
+            came.recv_timeout(Duration::from_secs(15)).expect("next try");
+            assert_eq!(status(), connecting, "after {} failed tries", n - 1);
+            go.send(()).unwrap();
+        }
+        let end = Instant::now() + Duration::from_secs(5);
+        while status().state != "error" && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let s = status();
+        assert!(s.state == "error" && s.error.as_deref().is_some_and(|e| e.starts_with(crate::i18n::t("relay_unreachable"))), "{s:?}");
+        ctl.end();
+        t.join().unwrap();
+        *lock(&STATUS) = (GENERATION.fetch_add(1, Ordering::SeqCst) + 1, OFF);
+    }
+
+    /// Without the way back to the relay the local server is not asked: it would do what the phone,
+    /// left without an answer, asks for again.
+    #[test]
+    fn no_way_back_no_request() {
+        let local = TcpListener::bind("127.0.0.77:0").unwrap();
+        local.set_nonblocking(true).unwrap();
+        let relay = TcpListener::bind("127.0.0.77:0").unwrap();
+        let addr = relay.local_addr().unwrap();
+        // The relay does not wait for this answer any more (the phone gave up).
+        std::thread::spawn(move || {
+            let (c, _) = relay.accept().unwrap();
+            let _ = tungstenite::accept_hdr(c, |_: &Request, _: Response| -> Result<Response, ErrorResponse> {
+                let mut r = ErrorResponse::new(None);
+                *r.status_mut() = tungstenite::http::StatusCode::NOT_FOUND;
+                Err(r)
+            });
+        });
+        let r = Relay { base: format!("http://{addr}"), key: "x".repeat(40), guest: false };
+        let job = Job { id: "ab".into(), method: "POST".into(), path: "/tok/action/record".into(), range: None };
+        assert!(answer(&r, Some(local.local_addr().unwrap()), &job).is_err());
+        assert!(local.accept().is_err(), "the local server was asked");
     }
 
     #[test]

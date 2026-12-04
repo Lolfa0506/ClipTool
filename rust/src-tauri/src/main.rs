@@ -42,7 +42,6 @@ mod updater;
 mod upload;
 mod util;
 mod valorant;
-mod voice;
 mod watermark;
 
 use std::collections::HashMap;
@@ -67,7 +66,8 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 struct AppState {
     cfg: Arc<Mutex<Config>>,
     recorder: Arc<Recorder>,
-    hotkeys: Mutex<Vec<hotkey::HotkeyListener>>,
+    /// The hotkeys that work, each with what it is for (see `register_hotkey`).
+    hotkeys: Mutex<Vec<(String, hotkey::HotkeyListener)>>,
     hotkey_error: Mutex<Option<String>>,
     status: Mutex<(String, String)>,
     tray_toggle: Mutex<Option<MenuItem<Wry>>>,
@@ -87,11 +87,6 @@ struct AppState {
     cs2_status: Mutex<String>,
     /// A best-of montage is being made.
     bestof_busy: AtomicBool,
-    /// Voice command recognizer and its language, while the setting is on.
-    voice: Mutex<Option<(voice::VoiceCommands, &'static str)>>,
-    /// "off", "on" or what went wrong.
-    voice_status: Mutex<String>,
-    voice_lock: Mutex<()>,
     /// The running session was started by game detection (it ends with the game).
     session_auto: AtomicBool,
     /// Game running since (unix time), and the last finished game session, for recaps.
@@ -150,7 +145,6 @@ struct AppInfo {
     streaming: bool,
     stream_secs: Option<u64>,
     stream_error: Option<String>,
-    voice: String,
     /// Whether Windows lets ClipTool use the microphone: "allowed", "denied" or "ask" (Store version, not asked yet).
     mic_access: String,
     /// Whether Windows lets ClipTool record a window without the yellow border around it: "allowed", "denied"
@@ -869,16 +863,23 @@ fn game_watch(app: AppHandle) {
 }
 
 /// Look on GitHub for a newer release and remember it. Returns the new version, if any.
-fn check_and_store(app: &AppHandle) -> Result<Option<String>, String> {
+fn check_and_store(app: &AppHandle) -> Result<Option<String>, updater::CheckFailed> {
+    let st = state(app);
     let info = match updater::check() {
         Ok(Some(info)) => info,
-        Ok(None) => return Ok(None),
+        Ok(None) => {
+            // One found before is not to be installed any more (taken back, or no longer the newest).
+            if !st.updating.load(Ordering::SeqCst) && st.update.lock().unwrap().take().is_some() {
+                log::info!("update: no newer release any more");
+                let _ = app.emit("update", "");
+            }
+            return Ok(None);
+        }
         Err(e) => {
-            log::warn!("update check failed: {e}");
+            log::warn!("update check failed: {}", e.error);
             return Err(e);
         }
     };
-    let st = state(app);
     let version = info.version.clone();
     let is_new = st.update.lock().unwrap().as_ref().map(|u| u.version != version).unwrap_or(true);
     *st.update.lock().unwrap() = Some(info);
@@ -929,7 +930,10 @@ fn update_flow(app: AppHandle) {
             Ok(setup) => {
                 notify(&app, t("update_title"), &tf("updating", &[("v", &info.version)]));
                 let recording = st.recorder.running();
-                st.hotkeys.lock().unwrap().clear();
+                {
+                    let _turn = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+                    st.hotkeys.lock().unwrap().clear();
+                }
                 events::flush(true);
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 st.recorder.wait_saved(std::time::Duration::from_secs(20));
@@ -943,7 +947,10 @@ fn update_flow(app: AppHandle) {
                     }
                     // It did not start, or nobody allowed it: everything goes on as before.
                     Err(e) => {
-                        register_hotkey(&app);
+                        {
+                            let _turn = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+                            register_hotkey(&app, true);
+                        }
                         if recording {
                             start_recording(&app);
                         }
@@ -987,7 +994,7 @@ fn tidy(app: &AppHandle) {
             }
         }
     }
-    // (Grammar files of the voice command of a run that was cut off.)
+    // (Grammar files that the voice command of older versions left behind.)
     for e in std::fs::read_dir(&temp).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if name.starts_with("cliptool-voice-") && name.ends_with(".grxml") && older(&e.path(), day) {
@@ -1027,12 +1034,13 @@ fn tidy(app: &AppHandle) {
     }
 }
 
-/// Check at start (after 15 s) and every 6 hours. Nothing is installed without the
-/// user's OK: a found update shows a dialog and a box in the window.
+/// Check at start (after 15 s) and every 6 hours; after a check that failed again soon (see `updater::next_look`).
+/// Nothing is installed without the user's OK: a found update shows a dialog and a box in the window.
 fn update_watch(app: AppHandle) {
     std::thread::sleep(std::time::Duration::from_secs(15));
     let started = std::time::Instant::now();
-    let mut last_check: Option<std::time::Instant> = None;
+    // When to look for an update next (at once), and how many looks failed in a row.
+    let (mut next_check, mut failed) = (std::time::Instant::now(), 0u32);
     let mut last_cleanup: Option<std::time::Instant> = None;
     loop {
         let st = state(&app);
@@ -1041,14 +1049,28 @@ fn update_watch(app: AppHandle) {
         if cfg.bestof_weekly && started.elapsed() >= std::time::Duration::from_secs(105) && quiet(&app) {
             util::stoppable(&BACKGROUND_STOP, || weekly_bestof(&app));
         }
-        if cfg.update_check && !util::is_packaged()
-            && last_check.map_or(true, |c| c.elapsed() >= std::time::Duration::from_secs(6 * 3600)) {
-            last_check = Some(std::time::Instant::now());
-            let _ = check_and_store(&app);
+        if cfg.update_check && !util::is_packaged() && std::time::Instant::now() >= next_check {
+            let wait = match check_and_store(&app) {
+                Ok(_) => {
+                    failed = 0;
+                    None
+                }
+                Err(e) => {
+                    failed = failed.saturating_add(1);
+                    e.wait
+                }
+            };
+            let pause = updater::next_look(failed, wait);
+            if failed > 0 {
+                log::info!("update: next look in {} min", pause.as_secs().div_ceil(60));
+            }
+            next_check = std::time::Instant::now() + pause;
         }
         if quiet(&app) && started.elapsed() >= std::time::Duration::from_secs(105) && last_cleanup.map_or(true, |c| c.elapsed() >= std::time::Duration::from_secs(6 * 3600)) {
             last_cleanup = Some(std::time::Instant::now());
-            library::cleanup(&cfg);
+            if library::cleanup(&cfg).0 > 0 {
+                let _ = app.emit("clips-changed", ());
+            }
             tidy(&app);
         }
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -1060,7 +1082,7 @@ async fn check_update(app: AppHandle) -> Result<Option<String>, String> {
     if util::is_packaged() {
         return Ok(None); // the Microsoft Store updates this version
     }
-    tauri::async_runtime::spawn_blocking(move || check_and_store(&app))
+    tauri::async_runtime::spawn_blocking(move || check_and_store(&app).map_err(|e| e.error))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1081,46 +1103,65 @@ fn end_capture(app: &AppHandle) {
         let app = app.clone();
         std::thread::spawn(move || {
             let _turn = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
-            register_hotkey(&app);
+            // (The page may have asked for the next key meanwhile.)
+            if !CAPTURING.load(Ordering::SeqCst) {
+                register_hotkey(&app, true);
+            }
         });
     }
 }
 
-/// Register all hotkeys: clip, long clip, screenshot, marker, replay, session, stream.
-fn register_hotkey(app: &AppHandle) {
+/// Register the hotkeys: clip, long clip, screenshot, marker, replay, session, stream. One that works already, with
+/// the same key for the same action, stays as it is; the others (new, changed, or that did not work so far) are
+/// registered anew. `tell`: a notification says which one does not work, unless that is known already. (Not after
+/// "Apply": the settings page says it itself.)
+fn register_hotkey(app: &AppHandle, tell: bool) {
+    if QUITTING.load(Ordering::SeqCst) {
+        return; // (quit has taken them for good)
+    }
     let st = state(app);
-    st.hotkeys.lock().unwrap().clear(); // unregister the old ones first
     let cfg = st.cfg.lock().unwrap().clone();
     let (a, b, c, d) = (app.clone(), app.clone(), app.clone(), app.clone());
     let (e, f, g) = (app.clone(), app.clone(), app.clone());
     let long = cfg.clip_seconds_long;
-    let list: Vec<(String, Box<dyn Fn() + Send + Sync>)> = vec![
-        (cfg.hotkey.clone(), Box::new(move || save_clip_flow(a.clone(), None, None))),
-        (cfg.hotkey_long.clone(), Box::new(move || save_clip_flow(b.clone(), Some(long), None))),
-        (cfg.hotkey_screenshot.clone(), Box::new(move || screenshot_flow(c.clone()))),
-        (cfg.hotkey_marker.clone(), Box::new(move || marker_flow(d.clone()))),
-        (cfg.hotkey_replay.clone(), Box::new(move || replay_flow(e.clone()))),
-        (cfg.hotkey_session.clone(), Box::new(move || session_toggle_flow(&f))),
-        (cfg.hotkey_stream.clone(), Box::new(move || stream_toggle_flow(&g))),
+    let list: Vec<(&String, Box<dyn Fn() + Send + Sync>)> = vec![
+        (&cfg.hotkey, Box::new(move || save_clip_flow(a.clone(), None, None))),
+        (&cfg.hotkey_long, Box::new(move || save_clip_flow(b.clone(), Some(long), None))),
+        (&cfg.hotkey_screenshot, Box::new(move || screenshot_flow(c.clone()))),
+        (&cfg.hotkey_marker, Box::new(move || marker_flow(d.clone()))),
+        (&cfg.hotkey_replay, Box::new(move || replay_flow(e.clone()))),
+        (&cfg.hotkey_session, Box::new(move || session_toggle_flow(&f))),
+        (&cfg.hotkey_stream, Box::new(move || stream_toggle_flow(&g))),
     ];
+    // What each one is for: the action (its place in the list), its key, and the length of the long clip.
+    let wanted: Vec<(String, &String, Box<dyn Fn() + Send + Sync>)> = list.into_iter().enumerate()
+        .filter(|(_, (combo, _))| !combo.trim().is_empty())
+        .map(|(i, (combo, callback))| (format!("{i} {combo} {}", if i == 1 { long } else { 0 }), combo, callback))
+        .collect();
+    // The old ones go first: the key of one may be the new key of another.
+    let old: Vec<(String, hotkey::HotkeyListener)> = {
+        let mut keys = st.hotkeys.lock().unwrap();
+        let (keep, old) = std::mem::take(&mut *keys).into_iter().partition(|(id, _)| wanted.iter().any(|(w, _, _)| w == id));
+        *keys = keep;
+        old
+    };
+    drop(old); // (unregistered, outside of the lock)
     let mut errors = Vec::new();
-    for (combo, callback) in list {
-        if combo.trim().is_empty() {
+    for (id, combo, callback) in wanted {
+        if st.hotkeys.lock().unwrap().iter().any(|(k, _)| *k == id) {
             continue;
         }
-        match hotkey::HotkeyListener::start(&combo, callback) {
-            Ok(l) => st.hotkeys.lock().unwrap().push(l),
+        match hotkey::HotkeyListener::start(combo, callback) {
+            Ok(l) => st.hotkeys.lock().unwrap().push((id, l)),
             Err(e) => {
                 log::warn!("{e}");
                 errors.push(e);
             }
         }
     }
-    if errors.is_empty() {
-        *st.hotkey_error.lock().unwrap() = None;
-    } else {
-        let msg = errors.join(" ");
-        *st.hotkey_error.lock().unwrap() = Some(msg.clone());
+    let msg = (!errors.is_empty()).then(|| errors.join(" "));
+    let known = std::mem::replace(&mut *st.hotkey_error.lock().unwrap(), msg.clone()) == msg;
+    if let Some(msg) = msg.filter(|_| tell && !known) {
         notify(app, t("hotkey_taken_title"), &format!("{msg} {}", t("hotkey_choose")));
     }
 }
@@ -1381,11 +1422,22 @@ fn recorder_event(app: &AppHandle, e: recorder::RecEvent) {
     }
 }
 
+/// The page of the Windows settings with the switch for the microphone.
+const MIC_SETTINGS: &str = "ms-settings:privacy-microphone";
+
+/// After the button "Allow" Windows often shows no question at all: it answers at once, and its setting still says
+/// "ask" (or "denied"). Then the user gets the page of the Windows settings with the switch. Not after a question that
+/// stood for minutes: the user has seen that one.
+fn open_settings_after(by_user: bool, allowed: bool, asked: std::time::Instant) -> bool {
+    by_user && !allowed && asked.elapsed() < std::time::Duration::from_secs(120)
+}
+
 /// Store version, while Windows has not asked yet whether ClipTool may use the microphone: let Windows ask
 /// now. Only from the thread with the windows does Windows show its question (see `proc_audio::ask_for_mic`).
-/// Once allowed, the recording opens the microphone within 20 s, and the voice command starts again.
+/// Once allowed, the recording opens the microphone within 20 s.
 /// `by_user`: the button on the page. It asks even while an earlier question has no answer yet (it may not have
-/// been shown); otherwise one question at a time.
+/// been shown); otherwise one question at a time. If it is not allowed afterwards, the Windows settings open
+/// (see `open_settings_after`).
 fn ask_mic(app: &AppHandle, by_user: bool) {
     static OPEN: AtomicUsize = AtomicUsize::new(0); // questions without an answer
     if mic::access() != mic::Access::Ask {
@@ -1395,10 +1447,9 @@ fn ask_mic(app: &AppHandle, by_user: bool) {
         OPEN.fetch_sub(1, Ordering::SeqCst);
         return;
     }
-    let h = app.clone();
     let queued = app.run_on_main_thread(move || {
         log::info!("mic: Windows is to ask whether ClipTool may use the microphone");
-        let after = h.clone();
+        let since = std::time::Instant::now();
         let asked = proc_audio::ask_for_mic(std::time::Duration::from_secs(300), move |hr| {
             OPEN.fetch_sub(1, Ordering::SeqCst);
             // Opened: Windows allowed it. Give the setting a moment to say so too.
@@ -1410,14 +1461,20 @@ fn ask_mic(app: &AppHandle, by_user: bool) {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 now = mic::access();
             }
-            log::info!("mic: Windows' question is over (0x{:08X}), microphone {}", hr.0 as u32, now.name());
-            if now == mic::Access::Allowed && state(&after).cfg.lock().unwrap().voice_command {
-                apply_voice(&after);
+            // (0x0 with "ask" afterwards: Windows did not show its question.)
+            if open_settings_after(by_user, now == mic::Access::Allowed, since) {
+                log::info!("mic: Windows answered 0x{:08X}, microphone {}: opening the Windows settings", hr.0 as u32, now.name());
+                util::open_url(MIC_SETTINGS);
+            } else {
+                log::info!("mic: Windows answered 0x{:08X}, microphone {}", hr.0 as u32, now.name());
             }
         });
         if let Err(e) = asked {
             OPEN.fetch_sub(1, Ordering::SeqCst);
             log::warn!("mic: could not let Windows ask: {e}");
+            if by_user {
+                util::open_url(MIC_SETTINGS);
+            }
         }
     });
     if queued.is_err() {
@@ -1449,7 +1506,8 @@ fn border_access(app: &AppHandle) -> border::Access {
 
 /// Store version, while Windows has not asked yet whether ClipTool may record without the yellow border: let
 /// Windows ask now, from the thread with the windows. `by_user`: the button on the page, which asks even while
-/// an earlier question has no answer yet (it may not have been shown); otherwise one question at a time.
+/// an earlier question has no answer yet (it may not have been shown); otherwise one question at a time. If it is
+/// not allowed afterwards, the Windows settings open (see `open_settings_after`).
 fn ask_border(app: &AppHandle, by_user: bool) {
     static OPEN: AtomicUsize = AtomicUsize::new(0); // questions without an answer
     if border_access(app) != border::Access::Ask {
@@ -1463,6 +1521,7 @@ fn ask_border(app: &AppHandle, by_user: bool) {
     let queued = app.run_on_main_thread(move || {
         log::info!("border: Windows is to ask whether ClipTool may record without the yellow border");
         let after = h.clone();
+        let since = std::time::Instant::now();
         let asked = border::ask(std::time::Duration::from_secs(300), move |answer| {
             OPEN.fetch_sub(1, Ordering::SeqCst);
             // Give the setting a moment to say what Windows answered.
@@ -1474,69 +1533,28 @@ fn ask_border(app: &AppHandle, by_user: bool) {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 now = border_access(&after);
             }
+            let open = open_settings_after(by_user, now == border::Access::Allowed, since);
+            let then = if open { ": opening the Windows settings" } else { "" };
             match answer {
-                Ok(a) => log::info!("border: Windows' answer: {a}; without the border: {}", now.name()),
-                Err(e) => log::warn!("border: Windows did not answer: {e}"),
+                Ok(a) => log::info!("border: Windows answered: {a}; without the border: {}{then}", now.name()),
+                // (0x8007041D at once: Windows did not show its question.)
+                Err(e) => log::warn!("border: Windows did not ask ({e}); without the border: {}{then}", now.name()),
+            }
+            if open {
+                util::open_url(border::SETTINGS);
             }
         });
         if let Err(e) = asked {
             OPEN.fetch_sub(1, Ordering::SeqCst);
             log::warn!("border: could not let Windows ask: {e}");
+            if by_user {
+                util::open_url(border::SETTINGS);
+            }
         }
     });
     if queued.is_err() {
         OPEN.fetch_sub(1, Ordering::SeqCst);
     }
-}
-
-/// Listen for "Clip das" / "clip that" while the setting is on. Starting the recognizer takes a
-/// moment, so this runs in the background.
-fn apply_voice(app: &AppHandle) {
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let st = state(&app);
-        let _guard = st.voice_lock.lock().unwrap(); // one change at a time
-        let on = st.cfg.lock().unwrap().voice_command;
-        let lang = if i18n::current() == "de" { "de-DE" } else { "en-US" };
-        let old = st.voice.lock().unwrap().take();
-        if let Some((v, l)) = old {
-            if on && l == lang {
-                *st.voice.lock().unwrap() = Some((v, l)); // already listening in this language
-                return;
-            }
-            v.stop();
-        }
-        if !on {
-            *st.voice_status.lock().unwrap() = "off".into();
-            return;
-        }
-        let h = app.clone();
-        let heard = Arc::new(move |p: String| {
-            log::info!("voice command heard: {p}");
-            let _ = h.emit("toast", tf("voice_heard", &[("p", &p)]));
-            save_clip_flow(h.clone(), None, None);
-        });
-        match voice::VoiceCommands::start(lang, &voice::default_phrases(lang), heard) {
-            Ok(v) => {
-                *st.voice.lock().unwrap() = Some((v, lang));
-                *st.voice_status.lock().unwrap() = "on".into();
-            }
-            Err(e) => {
-                let msg = if e == voice::MIC_BLOCKED {
-                    t("voice_mic_blocked").to_string()
-                } else if e == voice::MIC_ASK {
-                    t("voice_mic_ask").to_string()
-                } else {
-                    tf("voice_failed", &[("e", &e)])
-                };
-                *st.voice_status.lock().unwrap() = msg.clone();
-                // Not allowed yet: Windows asks right now, and the page says it. No notice on top.
-                if e != voice::MIC_ASK {
-                    notify(&app, t("voice_title"), &msg);
-                }
-            }
-        }
-    });
 }
 
 #[derive(Serialize)]
@@ -1805,9 +1823,10 @@ fn archive_flow(app: &AppHandle) -> Result<(usize, u64), String> {
     let age = if cfg.archive_after_game { std::time::Duration::from_secs(120) } else { std::time::Duration::from_secs(days as u64 * 86_400) };
     let list = archive::due(&root, age, cfg.archive_favorites, &|p: &Path| library::is_favorite(&library::key(&root, p)));
     let h = app.clone();
-    let (n, saved) = archive::run(&ffmpeg, cfg.quality, list, &BACKGROUND_STOP, &move |done, total, saved| {
-        let _ = h.emit("archive-progress", (done, total, saved));
-    });
+    // (While a run is going on already: Err(archive::RUNNING), which the settings page shows as such.)
+    let (n, saved) = archive::try_run(&ffmpeg, cfg.quality, list, &BACKGROUND_STOP, &move |done, total, saved, converted| {
+        let _ = h.emit("archive-progress", (done, total, saved, converted));
+    })?;
     if n > 0 {
         let _ = app.emit("clips-changed", ());
     }
@@ -2023,7 +2042,12 @@ fn remote_status(app: &AppHandle) -> remote::Status {
 /// Longer work the phone asked for (see remote::Work); Ok(the file made).
 fn phone_work(app: &AppHandle, work: remote::Work) -> Result<PathBuf, String> {
     phone_work_flow(app, work).map_err(|e| {
-        log::warn!("phone: {e}");
+        // (Stopped on purpose: no phone wants this phone version any more.)
+        if util::stopped() {
+            log::info!("phone: stopped: {e}");
+        } else {
+            log::warn!("phone: {e}");
+        }
         // What ffmpeg says names folders of this PC: the phone gets our own short texts only.
         let ours = e.len() <= 160 && !e.contains(['\\', '/', '\n']) && !e.contains("Error");
         if ours { e } else { t("ffmpeg_error").to_string() }
@@ -2220,7 +2244,17 @@ fn apply_tunnel(app: &AppHandle) {
         remote::set_away_control(c.away_control);
         (c.remote_enabled && link.is_some(), c.away_enabled, c.relay_code.clone())
     };
-    let guest = || tunnel::Relay::guest(tunnel::PUBLIC, &relay_key_file()).map_err(|e| log::warn!("relay: {e}")).ok();
+    let guest = || match tunnel::Relay::guest(tunnel::PUBLIC, &relay_key_file()) {
+        Ok(relay) => {
+            GUEST_FAILS.store(0, Ordering::SeqCst);
+            Some(relay)
+        }
+        Err(e) => {
+            log::warn!("relay: {e}");
+            retry_tunnel(app);
+            None
+        }
+    };
     let relay = match tunnel::Relay::parse(&code) {
         _ if !on => None,
         // (Not if there is a code that does not work: it was meant to go through the own server.)
@@ -2234,6 +2268,35 @@ fn apply_tunnel(app: &AppHandle) {
         }
         None => tunnel::stop(),
     }
+}
+
+/// Failed tries in a row to read or make this PC's key for ClipTool's server.
+static GUEST_FAILS: AtomicU32 = AtomicU32::new(0);
+
+/// The key for ClipTool's server could not be read or made (the disk busy or full, say): "on the go" tries again in a
+/// minute, after more failures less often. Not if it is switched off by then, or ClipTool is ending. (One try waits
+/// at a time.)
+fn retry_tunnel(app: &AppHandle) {
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    if WAITING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let fails = GUEST_FAILS.fetch_add(1, Ordering::SeqCst).min(4);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(60 << fails));
+        // (Like a change of the settings, and not in the middle of one.)
+        let _turn = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+        WAITING.store(false, Ordering::SeqCst);
+        let st = state(&app);
+        let wanted = {
+            let c = st.cfg.lock().unwrap();
+            c.remote_enabled && c.away_enabled && c.relay_code.trim().is_empty()
+        };
+        if wanted && !QUITTING.load(Ordering::SeqCst) {
+            apply_tunnel(&app);
+        }
+    });
 }
 
 /// The phone app's links: in the home network, and from anywhere while the relay is connected.
@@ -2323,10 +2386,13 @@ fn discord_sized(app: &AppHandle, src: &Path, start: f64, end: f64) -> Result<(P
     let st = state(app);
     let ffmpeg = st.recorder.ensure_ffmpeg()?;
     let (fam, _) = st.recorder.pick_encoder()?;
-    let full = start <= 0.05 && media::probe_duration(&ffmpeg, src).map(|d| end >= d - 0.05).unwrap_or(true);
+    let probe = exports::probe(&ffmpeg, src).ok();
+    let full = start <= 0.05 && probe.as_ref().map(|p| end >= p.duration - 0.05).unwrap_or(true);
     let mark = mark_for(app, src);
-    // Small enough already: sent as it is, unless the watermark has to go on.
-    if full && mark.is_none() && src.metadata().map(|m| m.len() <= share::DISCORD_LIMIT).unwrap_or(false) {
+    // Small enough already: sent as it is, unless the watermark has to go on or it is not H.264 (HEVC and AV1,
+    // from the recording settings or "save space", do not play everywhere).
+    let h264 = probe.is_some_and(|p| p.codec == "h264");
+    if full && mark.is_none() && h264 && src.metadata().map(|m| m.len() <= share::DISCORD_LIMIT).unwrap_or(false) {
         return Ok((src.to_path_buf(), None));
     }
     let work = watermark::Work::new("Discord")?;
@@ -2840,6 +2906,8 @@ async fn store_watermark(app: AppHandle, request: tauri::ipc::Request<'_>) -> Re
 #[tauri::command(async)]
 fn save_montage_options(app: AppHandle, transition: String, music: String, music_volume: f32, game_volume: f32)
                         -> Result<Config, String> {
+    // (Not in the middle of "Apply": that writes the file before it changes the settings in memory.)
+    let _turn = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
     let st = state(&app);
     let mut cfg = st.cfg.lock().unwrap();
     cfg.montage_transition = if exports::TRANSITIONS.contains(&transition.as_str()) { transition } else { "fade".into() };
@@ -2890,6 +2958,9 @@ fn list_monitors() -> Vec<display::Output> {
 }
 
 fn start_recording(app: &AppHandle) {
+    if QUITTING.load(Ordering::SeqCst) {
+        return; // (it is being stopped for good)
+    }
     set_status(app, "starting", t("status_starting"));
     let rec = state(app).recorder.clone();
     std::thread::spawn(move || rec.start());
@@ -2904,7 +2975,14 @@ fn toggle_recording_flow(app: &AppHandle) {
         }
         st.auto_started.store(false, Ordering::SeqCst);
         let rec = st.recorder.clone();
-        std::thread::spawn(move || rec.stop());
+        std::thread::spawn(move || {
+            // What was about to become a clip: before the recording ends (like at the end of a game or an update).
+            if events::flush(true) {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                rec.wait_saved(std::time::Duration::from_secs(20));
+            }
+            rec.stop();
+        });
     } else {
         // By hand: it does not end with the game, and it is looked after like one that started by itself.
         st.auto_started.store(false, Ordering::SeqCst);
@@ -3056,21 +3134,11 @@ fn get_info(app: AppHandle) -> AppInfo {
     let cs2 = st.cs2_status.lock().unwrap().clone();
     let session = st.recorder.session_info();
     let stream_error = st.recorder.stream_error.lock().unwrap().clone();
-    let voice = st.voice_status.lock().unwrap().clone();
     let mic_access = mic::access();
     // (Read in any case: that is what notices that Windows allows it now.)
     let border_now = border_access(&app);
     let border_shows = if st.recorder.running() { st.recorder.bordered.load(Ordering::SeqCst) } else { cfg.capture_window };
     let border = if border_shows { border_now } else { border::Access::Allowed };
-    // Allowed in the Windows settings meanwhile (the page is open: the user went there from it): listen now.
-    // Once each time it becomes allowed, so that another error does not start it again every second.
-    static VOICE_RETRY: AtomicBool = AtomicBool::new(true);
-    if mic_access != mic::Access::Allowed {
-        VOICE_RETRY.store(true, Ordering::SeqCst);
-    } else if cfg.voice_command && (voice == t("voice_mic_ask") || voice == t("voice_mic_blocked"))
-        && VOICE_RETRY.swap(false, Ordering::SeqCst) {
-        apply_voice(&app);
-    }
     AppInfo {
         state: s,
         message: m,
@@ -3105,7 +3173,6 @@ fn get_info(app: AppHandle) -> AppInfo {
         streaming: st.recorder.streaming(),
         stream_secs: st.recorder.stream_seconds(),
         stream_error,
-        voice,
         mic_access: mic_access.name().into(),
         border_access: border.name().into(),
         hotkey_replay: cfg.hotkey_replay,
@@ -3129,6 +3196,13 @@ fn list_devices() -> (Vec<String>, Vec<String>) {
     audio::list_devices()
 }
 
+/// Programs that have sound open now, for the choice of apps in the clip.
+#[tauri::command(async)]
+fn playing_apps(app: AppHandle) -> Vec<String> {
+    let game = *state(&app).recorder.current_pid.lock().unwrap();
+    audio::playing_apps(game)
+}
+
 #[tauri::command(async)]
 fn get_autostart() -> bool {
     autostart_enabled()
@@ -3149,6 +3223,9 @@ fn usable_folder(dir: &str) -> bool {
 #[tauri::command(async)]
 fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), String> {
     let _turn = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if QUITTING.load(Ordering::SeqCst) {
+        return Err(t("tip_quitting").into()); // (nothing may start again now)
+    }
     let st = state(&app);
     let old = st.cfg.lock().unwrap().clone();
     let mut new = cfg;
@@ -3176,6 +3253,7 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     }
     new.save().map_err(|e| e.to_string())?;
     *st.cfg.lock().unwrap() = new.clone();
+    audio::set_sound_apps(&new.sound_apps); // (a recording takes them within seconds, without a restart)
     if new.theme != old.theme {
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.set_theme(theme_of(&new.theme));
@@ -3192,13 +3270,8 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     if new.auto_clips && !old.auto_clips {
         *st.cs2_status.lock().unwrap() = events::install_cs2();
     }
-    if new.hotkey != old.hotkey || new.hotkey_long != old.hotkey_long || new.hotkey_screenshot != old.hotkey_screenshot
-        || new.hotkey_marker != old.hotkey_marker || new.hotkey_replay != old.hotkey_replay
-        || new.hotkey_session != old.hotkey_session || new.hotkey_stream != old.hotkey_stream
-        || new.clip_seconds_long != old.clip_seconds_long || st.hotkey_error.lock().unwrap().is_some()
-        || st.hotkeys.lock().unwrap().len() != keys.len() {
-        register_hotkey(&app);
-    }
+    // Only what changed, or did not work so far. (Whether they work, the page says after "Apply".)
+    register_hotkey(&app, false);
     if new.output_dir != old.output_dir {
         allow_asset_dir(&app, Path::new(&new.output_dir));
     }
@@ -3212,10 +3285,7 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     } else if new.relay_code != old.relay_code || new.away_enabled != old.away_enabled || new.away_control != old.away_control {
         apply_tunnel(&app);
     }
-    if new.voice_command != old.voice_command || (new.voice_command && new.language != old.language) {
-        apply_voice(&app);
-    }
-    if (new.mic && !old.mic) || (new.voice_command && !old.voice_command) {
+    if new.mic && !old.mic {
         ask_mic(&app, false);
     }
     if new.capture_window && !old.capture_window {
@@ -3272,7 +3342,7 @@ fn hotkey_capture(app: AppHandle, active: bool) {
         let old = std::mem::take(&mut *state(&app).hotkeys.lock().unwrap()); // otherwise the hotkey fires instead of reaching the page
         drop(old);
     } else if CAPTURING.swap(false, Ordering::SeqCst) {
-        register_hotkey(&app);
+        register_hotkey(&app, true);
     }
 }
 
@@ -3359,7 +3429,7 @@ fn clip_action(app: AppHandle, action: String, path: String) -> Result<(), Strin
         "logs" => util::shell_open(&util::real_path(&config::app_dir())),
         // The microphone: let Windows ask (Store version), or its page in the Windows settings.
         "mic_ask" => ask_mic(&app, true),
-        "mic_settings" => util::open_url("ms-settings:privacy-microphone"),
+        "mic_settings" => util::open_url(MIC_SETTINGS),
         // The yellow border around a recorded window: the same two ways.
         "border_ask" => ask_border(&app, true),
         "border_settings" => util::open_url(border::SETTINGS),
@@ -3442,6 +3512,41 @@ fn quit_app(app: AppHandle) {
     quit(&app);
 }
 
+/// ClipTool was started again (Start menu, desktop, or the autostart of a second installation, Store and GitHub): the
+/// one that runs opens its window. Not for an autostart (no window at the start of Windows). While this one is ending,
+/// the new start comes after it.
+fn second_start(app: &AppHandle, args: &[String]) {
+    if args.iter().any(|a| a == "--minimized") {
+        return;
+    }
+    if QUITTING.load(Ordering::SeqCst) {
+        // (Right away: the new one waits until this one is gone. Left to the end of quitting, a start in its last
+        // moment would be lost.) Also when it is the one started here, which waited too long for this one's end:
+        // one more that waits.
+        let mine = args.iter().any(|a| a.strip_prefix(AFTER).and_then(|p| p.parse::<u32>().ok()) == Some(std::process::id()));
+        if !START_AGAIN.swap(true, Ordering::SeqCst) || mine {
+            log::info!("started again while ending: starts anew afterwards");
+            start_again();
+        }
+    } else {
+        show_window(app);
+    }
+}
+
+/// See `second_start`.
+static START_AGAIN: AtomicBool = AtomicBool::new(false);
+/// "--after=<process id>": started by one that was ending; it waits until that one is gone.
+const AFTER: &str = "--after=";
+
+/// A new ClipTool, which waits until this one has ended (it would end at once otherwise: there is one already).
+fn start_again() {
+    let started = std::env::current_exe()
+        .and_then(|exe| std::process::Command::new(exe).arg(format!("{AFTER}{}", std::process::id())).spawn());
+    if let Err(e) = started {
+        log::warn!("start again: {e}");
+    }
+}
+
 fn quit(app: &AppHandle) {
     if QUITTING.swap(true, Ordering::SeqCst) {
         return;
@@ -3462,7 +3567,10 @@ fn quit(app: &AppHandle) {
     // (Not on the main thread: what is waited for here may want something from it.)
     std::thread::spawn(move || {
         let st = state(&app);
+        // (After a change of the settings that is under way: it would register its hotkeys again.)
+        let turn = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
         let keys = std::mem::take(&mut *st.hotkeys.lock().unwrap());
+        drop(turn);
         drop(keys);
         // A clip that was about to be made, and one that is being saved.
         events::flush(true);
@@ -3473,10 +3581,6 @@ fn quit(app: &AppHandle) {
         remote::stop();
         phone::stop();
         replay::hide(&app);
-        let voice = st.voice.lock().unwrap().take();
-        if let Some((v, _)) = voice {
-            v.stop();
-        }
         st.recorder.stop();
         // A session file being finished would be cut off. (If it takes too long, it is finished at the next start.)
         recorder::wait_finishing(std::time::Duration::from_secs(120));
@@ -3524,7 +3628,11 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "save" => save_clip_flow(app.clone(), None, None),
             "toggle" => toggle_recording_flow(app),
             "folder" => {
-                let _ = clip_action(app.clone(), "folder".into(), String::new());
+                // (Not on this thread, the one of all windows: a folder on a drive that is gone can take long to answer.)
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let _ = clip_action(app, "folder".into(), String::new());
+                });
             }
             "quit" => quit(app),
             _ => {}
@@ -3539,12 +3647,21 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 }
 
 fn main() {
+    // Started by one that was ending (see `start_again`): only once it is gone.
+    if let Some(pid) = std::env::args().find_map(|a| a.strip_prefix(AFTER).and_then(|p| p.parse::<u32>().ok())) {
+        // (Ending may take up to 20 s for a clip and 120 s for a session file.)
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        while games::process_alive(pid) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
     init_logging();
     let cfg = Arc::new(Mutex::new(Config::load()));
     i18n::set(&cfg.lock().unwrap().language);
+    audio::set_sound_apps(&cfg.lock().unwrap().sound_apps);
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_window(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| second_start(app, &args)))
         .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -3566,9 +3683,6 @@ fn main() {
                 cs2_status: Mutex::new(String::new()),
                 bestof_busy: AtomicBool::new(false),
                 tray_hint_shown: AtomicBool::new(false),
-                voice: Mutex::new(None),
-                voice_status: Mutex::new("off".into()),
-                voice_lock: Mutex::new(()),
                 session_auto: AtomicBool::new(false),
                 game_since: Mutex::new(None),
                 last_session: Mutex::new(None),
@@ -3597,7 +3711,7 @@ fn main() {
                 build_window(&handle)?;
             }
             build_tray(&handle)?;
-            register_hotkey(&handle);
+            register_hotkey(&handle, true);
             if cfg.lock().unwrap().auto_clips {
                 let h = handle.clone();
                 std::thread::spawn(move || {
@@ -3654,10 +3768,7 @@ fn main() {
                     log::warn!("remote control: {e}");
                 }
             }
-            if c.voice_command {
-                apply_voice(&handle);
-            }
-            if c.mic || c.voice_command {
+            if c.mic {
                 ask_mic(&handle, false);
             }
             // (Also without a question: what the setting says now, to notice when it changes.)
@@ -3715,7 +3826,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            get_info, get_config, get_encoder, list_devices, get_autostart, apply_settings, toggle_recording,
+            get_info, get_config, get_encoder, list_devices, playing_apps, get_autostart, apply_settings, toggle_recording,
             save_clip, hotkey_capture, list_clips, clip_meta, clip_action, delete_clips, rename_clip, trim_clip,
             preview_monitor, quit_app, list_monitors, check_update, install_update, export_clip, make_montage,
             share_discord, set_favorite, set_tags, cleanup_now, take_screenshot, render_edit, make_bestof,

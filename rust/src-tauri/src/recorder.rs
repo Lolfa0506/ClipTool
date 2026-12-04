@@ -404,6 +404,8 @@ struct MemState {
     ring: Ring,
     header: Vec<u8>,
     current: Option<(u64, SystemTime)>,
+    /// `Recorder::epoch` of this recording.
+    epoch: u64,
 }
 
 /// One file of a session recording (a new part starts when the recording restarts). A thread of its
@@ -421,11 +423,17 @@ impl Part {
     const WAITING: usize = 8;
     const PATIENCE: Duration = Duration::from_millis(1500);
 
+    /// The writer makes the folder and the file, too: a drive that has to wake up first must not hold up
+    /// the recording, which hands the first chunk over. If that fails, the writes fail.
     fn create(ts: PathBuf, header: &[u8], first: u64, markers: Vec<f64>) -> std::io::Result<Part> {
-        let mut file = std::fs::File::create(&ts)?;
-        file.write_all(header)?;
         let (tx, rx) = sync_channel::<Arc<Vec<u8>>>(Self::WAITING);
+        let (path, header) = (ts.clone(), header.to_vec());
         let writer = std::thread::Builder::new().name("session-write".into()).spawn(move || {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let mut file = std::fs::File::create(&path)?;
+            file.write_all(&header)?;
             while let Ok(data) = rx.recv() {
                 file.write_all(&data)?;
             }
@@ -473,6 +481,16 @@ struct Session {
     current: Option<Part>,
     started: Instant,
     bytes: u64,
+}
+
+/// The chunks of a clip, taken out of the buffer (see `Recorder::take`).
+struct Taken {
+    nums: Vec<u64>,
+    src: Src,
+    /// Clip times of the markers in them.
+    markers: Vec<f64>,
+    /// When the first one began and the one after the last (for the performance data).
+    span: Option<(SystemTime, SystemTime)>,
 }
 
 #[derive(Default)]
@@ -546,6 +564,9 @@ pub struct Recorder {
     /// Disk buffer: last segment handed to the session.
     last_emitted: Mutex<Option<u64>>,
     handing: Mutex<()>,
+    /// Goes up whenever a start empties the buffer: chunk numbers begin again then, and a clip chosen
+    /// before must not take chunks of the new recording (see `mark`).
+    epoch: AtomicU64,
     stream: Mutex<Option<StreamTarget>>,
     stream_since: Mutex<Option<Instant>>,
     pub stream_error: Mutex<Option<String>>,
@@ -594,6 +615,7 @@ impl Recorder {
             session: Mutex::new(None),
             last_emitted: Mutex::new(None),
             handing: Mutex::new(()),
+            epoch: AtomicU64::new(0),
             stream: Mutex::new(None),
             stream_since: Mutex::new(None),
             stream_error: Mutex::new(None),
@@ -966,6 +988,7 @@ impl Recorder {
     /// being saved still needs it.)
     fn free_buffer(self: &Arc<Self>) {
         let me = self.clone();
+        let dir = config::buffer_dir(); // (now: where it is may change meanwhile, in tests)
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(1500)); // a hotkey pressed right before
             me.wait_saved(Duration::from_secs(120));
@@ -974,13 +997,16 @@ impl Recorder {
                 return;
             }
             *me.mem.lock().unwrap() = None;
-            Self::clean_buffer();
+            Self::remove_buffer(&dir);
         });
     }
 
     /// Remove the files of the disk buffer.
     pub fn clean_buffer() {
-        let dir = config::buffer_dir();
+        Self::remove_buffer(&config::buffer_dir());
+    }
+
+    fn remove_buffer(dir: &Path) {
         if dir.exists() {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -1053,10 +1079,16 @@ impl Recorder {
         *self.encoder_name.lock().unwrap() = enc.clone();
         let cfg = self.cfg();
         let buf = config::buffer_dir();
-        // Chunk numbers start again with the new recording: old markers no longer fit.
-        self.markers.lock().unwrap().clear();
-        *self.last_emitted.lock().unwrap() = None;
-        let _ = std::fs::remove_dir_all(&buf);
+        {
+            // Chunk numbers start again with the new recording: old markers no longer fit, and a clip chosen
+            // before takes none of its chunks (`epoch`). Under `handing`: a hand-over of the recording before
+            // (its cleanup may still run) never sees its segments without `last_emitted`.
+            let _one = self.handing.lock().unwrap();
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+            self.markers.lock().unwrap().clear();
+            let _ = std::fs::remove_dir_all(&buf);
+            *self.last_emitted.lock().unwrap() = None;
+        }
 
         // Monitor: the game's (detection), else the primary one in auto mode, else the chosen one.
         let monitor = if cfg.monitor_auto {
@@ -1140,8 +1172,8 @@ impl Recorder {
                             "-ac", &channels.to_string(), "-ch_layout", layout, "-i", "pipe:0"]));
         }
         // Audio tracks: 1 = mix (what players play); with separate tracks also game, microphone
-        // and (8 channels) voice chat, each a stereo pair of the input. The stream gets a mix of its own.
-        let names = ["Mix", "Game", "Mic", "Voice"];
+        // and (8 channels) the other apps, each a stereo pair of the input. The stream gets a mix of its own.
+        let names = ["Mix", "Game", "Mic", "Apps"];
         let tracks = (channels / 2) as usize;
         let split = use_audio && tracks > 1;
         let mut audio_maps: Vec<String> = Vec::new();
@@ -1244,7 +1276,8 @@ impl Recorder {
         }
         if ram {
             let (keep, max) = Self::ring_size(&cfg, bitrate);
-            *self.mem.lock().unwrap() = Some(MemState { ring: Ring::new(keep, max), header: Vec::new(), current: None });
+            let epoch = self.epoch.load(Ordering::SeqCst);
+            *self.mem.lock().unwrap() = Some(MemState { ring: Ring::new(keep, max), header: Vec::new(), current: None, epoch });
             if let Some(out) = child.stdout.take() {
                 let mem = self.mem.clone();
                 let me = self.clone();
@@ -1509,6 +1542,9 @@ impl Recorder {
 
     fn cleanup(inner: &mut Inner) {
         // Kill ffmpeg first: a blocked audio write then fails and the mixer can exit.
+        if let Some(m) = inner.mixer.as_ref() {
+            m.halt(); // (ffmpeg is ended on purpose: its closed input is no error)
+        }
         if let Some(mut c) = inner.child.take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -1556,12 +1592,17 @@ impl Recorder {
         }
     }
 
-    /// Keep the performance data of the chunks `nums` for the clip `key`.
-    fn save_perf(&self, key: &str, nums: &[u64]) {
-        let (Some(first), Some(last)) = (nums.first(), nums.last()) else { return };
+    /// When chunk `first` began and the one after `last` (now if that one is not there yet).
+    fn span(&self, first: u64, last: u64) -> Option<(SystemTime, SystemTime)> {
         let index = self.chunk_index();
-        let Some(start) = index.iter().find(|c| c.0 == *first).map(|c| c.1) else { return };
+        let start = index.iter().find(|c| c.0 == first)?.1;
         let end = index.iter().find(|c| c.0 == last + 1).map(|c| c.1).unwrap_or_else(SystemTime::now);
+        Some((start, end))
+    }
+
+    /// Keep the performance data of the time `span` (see `span`) for the clip `key`.
+    fn save_perf(&self, key: &str, span: Option<(SystemTime, SystemTime)>) {
+        let Some((start, end)) = span else { return };
         let samples = match self.perf.lock().unwrap().as_ref() {
             Some((_, _, p)) => p.since(start),
             None => return,
@@ -1617,10 +1658,23 @@ impl Recorder {
         }
     }
 
+    /// Where the buffer is now: (`epoch`, number of the chunk being written).
+    fn mark(&self) -> Option<(u64, u64)> {
+        if self.in_ram() {
+            let m = self.mem.lock().unwrap();
+            let st = m.as_ref()?;
+            Some((st.epoch, st.current.map(|c| c.0).or_else(|| st.ring.chunks.back().map(|c| c.num))?))
+        } else {
+            let _one = self.handing.lock().unwrap(); // (a start empties the buffer under it)
+            Some((self.epoch.load(Ordering::SeqCst), Self::segments().last()?.0))
+        }
+    }
+
     fn cleanup_loop(self: Arc<Self>, gen: u64) {
         loop {
             std::thread::sleep(Duration::from_millis(500));
-            if self.stopping.load(Ordering::SeqCst) || gen != self.gen.load(Ordering::SeqCst) {
+            // (Over with the recording: the start of the next one would empty the buffer under its hands.)
+            if self.stopping.load(Ordering::SeqCst) || !self.running() || gen != self.gen.load(Ordering::SeqCst) {
                 return;
             }
             if self.in_ram() {
@@ -1705,81 +1759,140 @@ impl Recorder {
     }
 
     // ---------------------------------------------------------------- clip
-    /// Join chunks `nums` into an MP4 at `out` (stream copy, no re-encode).
-    fn write_chunks(&self, ffmpeg: &Path, nums: &[u64], out: &Path) -> Result<(), String> {
-        // The chunk data first (memory: cheap shared copies; disk: the files are read while writing).
-        let src = if self.in_ram() {
+    /// The newest `count` chunks up to `last` of the buffer as it was at `mark`, taken out of it at once:
+    /// what happens to the buffer afterwards (a restart empties it) no longer touches them. Memory: shared
+    /// copies (the chunk still being written is not there yet). Disk: the files are opened, and an open
+    /// file stays readable when it is deleted. Returns the numbers of the chunks and their data.
+    fn take(&self, (epoch, last): (u64, u64), count: usize) -> Result<(Vec<u64>, Src), String> {
+        // The recording started again since `mark`: its chunks are gone, and new ones have the same numbers.
+        let restarted = || tf("save_failed", &[("e", t("status_restarting"))]);
+        if self.in_ram() {
             let m = self.mem.lock().unwrap();
             let st = m.as_ref().ok_or_else(|| t("buffer_empty").to_string())?;
-            let data: Vec<Arc<Vec<u8>>> = st.ring.chunks.iter().filter(|c| nums.contains(&c.num)).map(|c| c.data.clone()).collect();
-            Src::Mem(st.header.clone(), data)
-        } else {
-            let segs = Self::segments();
-            Src::Files(segs.into_iter().filter(|(n, _)| nums.contains(n)).map(|(_, p)| p).collect())
-        };
-        let cfg = self.cfg();
-        let index = av1::index_size(nums.len() as f64 * SEGMENT_S as f64, cfg.fps);
-        av1::finish(out, |tmp| {
-            if av1::is_av1(&src) {
-                return av1::write(ffmpeg, &src, None, tmp, index);
+            if st.epoch != epoch {
+                return Err(restarted());
             }
-            Self::join(ffmpeg, &src, tmp, index)
+            let all: Vec<&buffer::Chunk> = st.ring.chunks.iter().filter(|c| c.num <= last).collect();
+            let chosen = &all[all.len().saturating_sub(count)..];
+            if chosen.is_empty() {
+                return Err(t("buffer_empty").into());
+            }
+            let data = chosen.iter().map(|c| c.data.clone()).collect();
+            return Ok((chosen.iter().map(|c| c.num).collect(), Src::Mem(st.header.clone(), data)));
+        }
+        let _one = self.handing.lock().unwrap();
+        if self.epoch.load(Ordering::SeqCst) != epoch {
+            return Err(restarted());
+        }
+        let all: Vec<(u64, PathBuf)> = Self::segments().into_iter().filter(|(n, _)| *n <= last).collect();
+        let (mut nums, mut files) = (Vec::new(), Vec::new());
+        for (n, path) in &all[all.len().saturating_sub(count)..] {
+            // (One the cleanup has just removed is missing from the clip, not the clip.)
+            if let Ok(f) = std::fs::File::open(path) {
+                nums.push(*n);
+                files.push(f);
+            }
+        }
+        if files.is_empty() {
+            return Err(t("buffer_empty").into());
+        }
+        Ok((nums, Src::Open(files)))
+    }
+
+    /// The last `seconds` before `mark` (now if None), taken out of the buffer (see `take`).
+    fn take_last(&self, seconds: u32, mark: Option<(u64, u64)>) -> Result<Taken, String> {
+        let (epoch, current) = mark.or_else(|| self.mark()).ok_or_else(|| t("buffer_empty").to_string())?;
+        // Wait until the chunk that contains that moment is closed, so the moment the hotkey was pressed
+        // is in the clip. (Not if the recording started again: then it is gone.)
+        let count = (seconds as f64 / SEGMENT_S as f64).ceil() as usize;
+        // Held already now: if the recording starts again while we wait, the clip still has what was there.
+        let early = self.take((epoch, current), count).ok();
+        let deadline = Instant::now() + Duration::from_millis(SEGMENT_S as u64 * 1000 + 2500);
+        let closed = || self.mark().is_some_and(|(e, n)| e != epoch || n > current);
+        while self.running() && Instant::now() < deadline && !closed() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !self.running() {
+            drop(self.inner.lock().unwrap()); // stopped meanwhile: its last chunk is there as soon as that is done
+        }
+        // If ffmpeg stopped meanwhile, the last chunk may be cut short; still usable.
+        let (nums, src) = match self.take((epoch, current), count) {
+            Ok(got) => got,
+            Err(e) => {
+                // Started again meanwhile: markers and chunk times are those of the new recording now.
+                let (nums, src) = early.ok_or(e)?;
+                return Ok(Taken { markers: Vec::new(), span: None, nums, src });
+            }
+        };
+        drop(early);
+        let (first, last) = (nums[0], nums[nums.len() - 1]);
+        // (Now: a restart clears the markers, and the next recording has chunks with the same numbers.)
+        let markers = marker_times(&self.markers.lock().unwrap(), first, last);
+        Ok(Taken { markers, span: self.span(first, last), nums, src })
+    }
+
+    /// The chunks `taken` as an MP4 at `out` (stream copy, no re-encode).
+    fn write_chunks(&self, ffmpeg: &Path, taken: &Taken, out: &Path) -> Result<(), String> {
+        // (The cleanup of the disk buffer leaves them alone meanwhile.)
+        self.protected.lock().unwrap().extend(taken.nums.iter().copied());
+        let index = av1::index_size(taken.nums.len() as f64 * SEGMENT_S as f64, self.cfg().fps);
+        let r = av1::finish(out, |tmp| {
+            if av1::is_av1(&taken.src) {
+                return av1::write(ffmpeg, &taken.src, None, tmp, index);
+            }
+            Self::join(ffmpeg, &taken.src, tmp, index)
         })
-        .map_err(|e| tf("save_failed", &[("e", &e)]))
+        .map_err(|e| tf("save_failed", &[("e", &e)]));
+        let mut p = self.protected.lock().unwrap();
+        for n in &taken.nums {
+            p.remove(n);
+        }
+        r
     }
 
     /// The stream as MP4. `index`: space to keep free for the index of the file at its front.
     fn join(ffmpeg: &Path, src: &Src, out: &Path, index: u64) -> Result<(), String> {
+        let hevc = av1::picture_type(src) == Some(av1::HEVC_TYPE);
         let mut last_err = String::new();
         // Second try without audio: if the audio feed died, the audio track has no packets and
         // the MP4 muxer refuses it. And the index may need more space than thought.
         for (maps, index) in [(&["-map", "0:v", "-map", "0:a?"][..], Some(index)), (&["-map", "0:v", "-map", "0:a?"], None), (&["-map", "0:v"], None)] {
             let mut cmd = hidden_command(ffmpeg);
             cmd.args(["-hide_banner", "-loglevel", "error", "-y"]).args(buffer::TS_INPUT).args(["-i", "pipe:0"]).args(maps)
-                .args(["-c", "copy"]).args(av1::index_args(index)).arg(out);
-            let (ok, said) = av1::run_with(&mut cmd, |mut stdin| src.copy_to(&mut stdin))?;
+                .args(["-c", "copy"]);
+            if hevc {
+                cmd.args(["-tag:v", "hvc1"]); // (ffmpeg's own tag is hev1, which Apple's players do not play)
+            }
+            cmd.args(av1::index_args(index)).arg(out);
+            // The chunks could not be read (and not: ffmpeg stopped reading them): another try would not help.
+            let mut unread = None;
+            let (ok, said) = av1::run_with(&mut cmd, |mut stdin| {
+                src.copy_to(&mut stdin).inspect_err(|e| {
+                    if e.kind() != std::io::ErrorKind::BrokenPipe {
+                        unread = Some(e.to_string());
+                    }
+                })
+            })?;
             if ok && out.exists() {
                 return Ok(());
             }
             log::warn!("joining chunks failed ({maps:?}, index {index:?}): {said}");
             last_err = said;
             let _ = std::fs::remove_file(out);
+            if let Some(e) = unread {
+                return Err(e);
+            }
         }
         Err(last_err)
     }
 
     /// The last `seconds` before this call into `out`. Returns the chunk numbers used.
-    /// `current`: the chunk that was being written then (if it took a moment to get here).
-    fn save_range(&self, seconds: u32, out: &Path, current: Option<u64>) -> Result<Vec<u64>, String> {
+    fn save_range(&self, seconds: u32, out: &Path) -> Result<Vec<u64>, String> {
         let _saving = Busy::new(&self.saving);
         let ffmpeg = self.ensure_ffmpeg()?;
-        let current = current.or_else(|| self.newest_chunk()).ok_or_else(|| t("buffer_empty").to_string())?;
-        // Wait until the chunk that contains "now" is closed, so the moment the hotkey was
-        // pressed is in the clip.
-        let deadline = Instant::now() + Duration::from_millis(SEGMENT_S as u64 * 1000 + 2500);
-        while self.running()
-            && Instant::now() < deadline
-            && self.newest_chunk().unwrap_or(0) <= current
-        {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if !self.running() {
-            drop(self.inner.lock().unwrap()); // stopped meanwhile: its last chunk is there as soon as that is done
-        }
-        let count = (seconds as f64 / SEGMENT_S as f64).ceil() as usize;
-        // If ffmpeg stopped meanwhile, the last chunk may be cut short; still usable.
-        let all: Vec<u64> = self.chunk_index().into_iter().map(|s| s.0).filter(|n| *n <= current).collect();
-        let chosen = all[all.len().saturating_sub(count)..].to_vec();
-        if chosen.is_empty() {
-            return Err(t("buffer_empty").into());
-        }
-        self.protected.lock().unwrap().extend(chosen.iter().copied());
-        let r = self.write_chunks(&ffmpeg, &chosen, out);
-        let mut p = self.protected.lock().unwrap();
-        for n in &chosen {
-            p.remove(n);
-        }
-        r.map(|_| chosen)
+        let taken = self.take_last(seconds, None)?;
+        self.write_chunks(&ffmpeg, &taken, out)?;
+        Ok(taken.nums)
     }
 
     /// Save the last `clip_seconds` (or `seconds`) before this call as MP4. Blocks ~0-2 s.
@@ -1789,20 +1902,20 @@ impl Recorder {
         let cfg = self.cfg();
         let name = self.clip_name();
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+        let mark = self.mark();
+        let ffmpeg = self.ensure_ffmpeg()?;
         // Before the folder is looked at: its drive may have to wake up first.
-        let current = self.newest_chunk();
+        let taken = self.take_last(seconds.unwrap_or(cfg.clip_seconds), mark)?;
         let out_dir = self.clip_folder(&cfg)?;
         let base = match label { Some(l) => format!("{name}_{stamp}_{l}"), None => format!("{name}_{stamp}") };
         let name = Reserved::new(&self.reserved, &out_dir, &base, "mp4");
         let out = name.0.clone();
-        let nums = self.save_range(seconds.unwrap_or(cfg.clip_seconds), &out, current)?;
-        log::info!("clip saved: {} ({} chunks)", out.display(), nums.len());
-        self.save_perf(&crate::library::key(&out_dir, &out), &nums);
-        if let (Some(first), Some(last)) = (nums.first(), nums.last()) {
-            let times = marker_times(&self.markers.lock().unwrap(), *first, *last);
-            if !times.is_empty() {
-                crate::library::set_markers(&crate::library::key(&out_dir, &out), times);
-            }
+        self.write_chunks(&ffmpeg, &taken, &out)?;
+        log::info!("clip saved: {} ({} chunks)", out.display(), taken.nums.len());
+        let key = crate::library::key(&out_dir, &out);
+        self.save_perf(&key, taken.span);
+        if !taken.markers.is_empty() {
+            crate::library::set_markers(&key, taken.markers);
         }
         Ok(out)
     }
@@ -1833,7 +1946,7 @@ impl Recorder {
             }
         }
         let out = dir.join(format!("replay-{stamp}.mp4"));
-        self.save_range(seconds, &out, None)?;
+        self.save_range(seconds, &out)?;
         Ok(out)
     }
 
@@ -1849,11 +1962,20 @@ impl Recorder {
         if !self.running() {
             return Err(t("no_clip").into());
         }
+        // (`handing` first, as hand_over takes them: none of its hand-overs comes between the session and
+        // `last_emitted`, so no segment goes in twice.)
+        let _one = self.handing.lock().unwrap();
         let mut s = self.session.lock().unwrap();
         if s.is_some() {
             return Ok(());
         }
         let from = self.chunk_index().last().map(|c| c.0).unwrap_or(0);
+        if !self.in_ram() {
+            // Disk buffer: segments before the current one are not part of the session.
+            if let Some(prev) = from.checked_sub(1) {
+                *self.last_emitted.lock().unwrap() = Some(prev);
+            }
+        }
         *s = Some(Session {
             name: crate::util::safe_filename(&self.clip_name()),
             stamp: chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string(),
@@ -1864,12 +1986,6 @@ impl Recorder {
             bytes: 0,
         });
         drop(s);
-        if !self.in_ram() {
-            // Disk buffer: segments before the current one are not part of the session.
-            if let Some(prev) = from.checked_sub(1) {
-                *self.last_emitted.lock().unwrap() = Some(prev);
-            }
-        }
         log::info!("session started at chunk {from}");
         Ok(())
     }
@@ -1892,9 +2008,7 @@ impl Recorder {
             return;
         }
         if sess.current.is_none() {
-            let dir = PathBuf::from(&self.cfg().output_dir);
-            let _ = std::fs::create_dir_all(&dir);
-            let ts = dir.join(format!(".{}_{}{SESSION}{}.ts", sess.name, sess.stamp, sess.part));
+            let ts = PathBuf::from(&self.cfg().output_dir).join(format!(".{}_{}{SESSION}{}.ts", sess.name, sess.stamp, sess.part));
             // Markers set before the first chunk arrived.
             let mut early = Vec::new();
             self.markers.lock().unwrap().retain(|(k, t)| {
@@ -1953,11 +2067,19 @@ impl Recorder {
         let me = self.clone();
         std::thread::spawn(move || {
             let (ts, markers, err) = p.close();
-            let mut ev = me.finish_session(&ts, &format!("{name}_{stamp}"), no, secs, markers);
-            if let Some(e) = err {
-                log::error!("session write: {e}");
-                ev = RecEvent::SessionFailed(e.to_string());
-            }
+            let ev = match err {
+                // (The file could not even be made: nothing to finish.)
+                Some(e) if !ts.exists() => {
+                    log::error!("session write: {e}");
+                    RecEvent::SessionFailed(e.to_string())
+                }
+                Some(e) => {
+                    let _ = me.finish_session(&ts, &format!("{name}_{stamp}"), no, secs, markers);
+                    log::error!("session write: {e}");
+                    RecEvent::SessionFailed(e.to_string())
+                }
+                None => me.finish_session(&ts, &format!("{name}_{stamp}"), no, secs, markers),
+            };
             FINISHING.fetch_sub(1, Ordering::SeqCst);
             me.event(ev);
         });
@@ -1976,11 +2098,16 @@ impl Recorder {
                 if av1::is_av1(&src) {
                     return av1::write(&ffmpeg, &src, Some(&dir), tmp, index);
                 }
+                let hevc = av1::picture_type(&src) == Some(av1::HEVC_TYPE);
                 let mut last_err = String::new();
                 for index in [Some(index), None] {
                     let mut cmd = background_command(&ffmpeg);
                     cmd.args(["-hide_banner", "-loglevel", "error", "-y"]).args(buffer::TS_INPUT).arg("-i").arg(ts)
-                        .args(["-map", "0:v", "-map", "0:a?", "-c", "copy"]).args(av1::index_args(index)).arg(tmp);
+                        .args(["-map", "0:v", "-map", "0:a?", "-c", "copy"]);
+                    if hevc {
+                        cmd.args(["-tag:v", "hvc1"]); // (see join)
+                    }
+                    cmd.args(av1::index_args(index)).arg(tmp);
                     match crate::util::run(&mut cmd) {
                         Ok(o) if o.status.success() && tmp.exists() => return Ok(()),
                         Ok(o) => last_err = String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or_default().to_string(),
@@ -2126,17 +2253,16 @@ impl Recorder {
         }
         sources.push(format!("ddagrab=output_idx={monitor}:framerate=10:draw_mouse=0"));
         for src in sources {
-            let ok = hidden_command(&ffmpeg)
-                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", &src,
-                       "-vf", "hwdownload,format=bgra", "-frames:v", "1"])
-                .arg(&out)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if ok && out.exists() {
+            let mut cmd = hidden_command(&ffmpeg);
+            cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", &src,
+                      "-vf", "hwdownload,format=bgra", "-frames:v", "1"])
+                .arg(&out);
+            // (A minimized window brings no picture: then the monitor.)
+            if run_for(&mut cmd, Duration::from_secs(6)) && out.exists() {
                 log::info!("screenshot saved: {}", out.display());
                 return Ok(out);
             }
+            let _ = std::fs::remove_file(&out); // (what an ffmpeg that was ended may have left)
         }
         Err(t("screenshot_failed").into())
     }
@@ -2145,15 +2271,32 @@ impl Recorder {
     /// Single screenshot of a monitor (to check the monitor index).
     pub fn grab_preview(&self, monitor: u32, out_png: &Path) -> Result<(), String> {
         let ffmpeg = self.ensure_ffmpeg()?;
-        let ok = hidden_command(ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
-                   &format!("ddagrab=output_idx={monitor}:framerate=5"),
-                   "-vf", "hwdownload,format=bgra,scale=640:-2", "-frames:v", "1"])
-            .arg(out_png)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if ok { Ok(()) } else { Err(tf("monitor_missing", &[("n", &monitor.to_string())])) }
+        let mut cmd = hidden_command(ffmpeg);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                  &format!("ddagrab=output_idx={monitor}:framerate=5"),
+                  "-vf", "hwdownload,format=bgra,scale=640:-2", "-frames:v", "1"])
+            .arg(out_png);
+        if run_for(&mut cmd, Duration::from_secs(10)) { Ok(()) } else { Err(tf("monitor_missing", &[("n", &monitor.to_string())])) }
+    }
+}
+
+/// Run `cmd` (what it says is not needed), but not longer than `max`: a capture that never brings a
+/// picture would wait for ever. It ends together with ClipTool. True if it worked.
+fn run_for(cmd: &mut std::process::Command, max: Duration) -> bool {
+    let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
+    kill_with_app(&child);
+    let until = Instant::now() + max;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                log::warn!("ffmpeg took too long, ended");
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
     }
 }
 
@@ -2510,8 +2653,67 @@ mod marker_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Chunks taken out of the buffer become a whole clip, although the recording starts again meanwhile and
+    /// empties the buffer. A clip of a moment before the restart fails clearly instead of taking chunks of the
+    /// new recording, which have the same numbers.
+    #[test]
+    fn clip_survives_a_restart() {
+        let Ok(ff) = find_ffmpeg("") else { return };
+        let _one = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("cliptool-restart-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let env = Env::set(&root);
+        // (Disk first: what a stopped recording leaves is removed a moment later, the disk buffer with it.)
+        for mode in ["disk", "ram"] {
+            let cfg = Config {
+                codec: "h264".into(), output_dir: root.join("clips").to_string_lossy().into_owned(), buffer_mode: mode.into(),
+                fps: 30, buffer_seconds: 30, mic: true, game_audio: true, ffmpeg_path: ff.to_string_lossy().into_owned(),
+                ..Config::default()
+            };
+            let rec = Recorder::new(Arc::new(Mutex::new(cfg)), Arc::new(|_: &str, _: &str| {}));
+            rec.start();
+            assert!(rec.running(), "{mode}: {}", Recorder::last_ffmpeg_error());
+            std::thread::sleep(Duration::from_secs(7));
+            let taken = rec.take_last(6, rec.mark()).unwrap();
+            assert_eq!(taken.nums.len(), 3, "{mode}: {:?}", taken.nums);
+            let before = rec.mark().unwrap();
+            let last_file = Recorder::segments().last().map(|s| s.1.clone());
+            rec.restart();
+            assert!(rec.running() && rec.mark().is_none_or(|m| m.0 != before.0), "{mode}: a new recording");
+            if mode == "disk" {
+                assert!(last_file.is_some_and(|f| !f.exists()), "the old files are gone");
+            }
+            let out = root.join(format!("{mode}.mp4"));
+            rec.write_chunks(&ff, &taken, &out).unwrap();
+            let p = crate::exports::probe(&ff, &out).unwrap();
+            assert!(p.duration >= 5.0 && p.duration <= 7.0, "{mode}: {} s", p.duration);
+            // The new recording has chunks with the numbers of the old one by now.
+            std::thread::sleep(Duration::from_secs(3));
+            let e = rec.take_last(4, Some(before)).err().unwrap_or_default();
+            assert!(e.contains(t("status_restarting")), "{mode}: {e}");
+            assert!(rec.save_clip(Some(4), None).is_ok(), "{mode}: the new recording saves clips");
+            // A restart while the clip waits for the chunk of the moment: the clip has what was there before.
+            std::thread::sleep(Duration::from_secs(3));
+            let mark = rec.mark();
+            let other = rec.clone();
+            let restart = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                other.restart();
+            });
+            let taken = rec.take_last(4, mark);
+            restart.join().unwrap();
+            let taken = taken.unwrap_or_else(|e| panic!("{mode}: {e}"));
+            let out = root.join(format!("{mode}-during.mp4"));
+            rec.write_chunks(&ff, &taken, &out).unwrap();
+            assert!(crate::exports::probe(&ff, &out).unwrap().duration >= 1.5, "{mode}");
+            rec.stop();
+        }
+        drop(env);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The whole recorder on the test source: memory buffer, clip, marker, session, replay; then
-    /// the disk buffer the same way; all of it in H.264 and in AV1. No screen is captured.
+    /// the disk buffer the same way; all of it in H.264 and in AV1, and HEVC. No screen is captured.
     /// Skipped without ffmpeg.
     #[test]
     fn records_from_test_source() {
@@ -2521,7 +2723,7 @@ mod marker_tests {
         let _ = std::fs::remove_dir_all(&root);
         let env = Env::set(&root);
         let clips = root.join("clips");
-        for (mode, codec) in [("ram", "h264"), ("disk", "h264"), ("ram", "av1"), ("disk", "av1")] {
+        for (mode, codec) in [("ram", "h264"), ("disk", "h264"), ("ram", "av1"), ("disk", "av1"), ("disk", "hevc")] {
             let cfg = Config {
                 codec: codec.into(), output_dir: clips.to_string_lossy().into_owned(), buffer_mode: mode.into(), fps: 30, clip_seconds: 4,
                 buffer_seconds: 30, mic: true, game_audio: true, separate_tracks: true, ffmpeg_path: ff.to_string_lossy().into_owned(),
@@ -2551,6 +2753,9 @@ mod marker_tests {
             let p = crate::exports::probe(&ff, &clip).unwrap();
             let info = hidden_command(&ff).arg("-hide_banner").arg("-i").arg(&clip).output().unwrap();
             assert!(String::from_utf8_lossy(&info.stderr).contains(&format!("Video: {codec}")), "{mode}: the clip is {codec}");
+            // HEVC with the tag Apple's players want, in clips and sessions.
+            let tag = |f: &Path| String::from_utf8_lossy(&hidden_command(&ff).arg("-hide_banner").arg("-i").arg(f).output().unwrap().stderr).contains("hvc1");
+            assert_eq!(tag(&clip), codec == "hevc", "{mode} {codec}: tag of the clip");
             let tracks = crate::audio::channels(&rec.cfg()) / 2;
             assert!(p.duration >= 3.5 && p.duration <= 6.5 && p.audio_tracks == tracks, "{mode} clip: {} s, {} tracks", p.duration, p.audio_tracks);
             let marks = crate::library::markers(&crate::library::key(&clips, &clip));
@@ -2560,6 +2765,7 @@ mod marker_tests {
             assert_eq!(sessions.len(), 1, "{mode} session");
             let d = crate::media::probe_duration(&ff, &sessions[0]).unwrap();
             assert!(d >= 7.0 && d <= 16.0, "{mode} session {d} s");
+            assert_eq!(tag(&sessions[0]), codec == "hevc", "{mode} {codec}: tag of the session");
             assert!(!crate::library::markers(&crate::library::key(&clips, &sessions[0])).is_empty(), "{mode} session marker");
             if mode == "ram" {
                 assert!(!config::buffer_dir().exists() || Recorder::segments().is_empty(), "nothing on the disk");

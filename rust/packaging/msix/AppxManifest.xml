@@ -51,7 +51,7 @@
     <!-- Recording a game's window without Windows' yellow border around it: Windows asks the user and lists
          the app under Settings > Privacy & security > Screenshot borders by this (see border.rs). -->
     <uap11:Capability Name="graphicsCaptureWithoutBorder" />
-    <!-- Microphone track and voice command: Windows asks for and lists a packaged app's microphone
+    <!-- Microphone track: Windows asks for and lists a packaged app's microphone
          access by this. Device capabilities must come last. -->
     <DeviceCapability Name="microphone" />
   </Capabilities>

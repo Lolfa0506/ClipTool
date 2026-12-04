@@ -385,6 +385,11 @@ fn pieces(s: &Segment, times: &[f64], size: usize, open: bool) -> (Vec<Piece>, f
     (out, times[a + n - 1] - times[a])
 }
 
+/// The memory that all pictures of `s` take at once.
+fn whole_bytes(p: &Probe, s: &Segment) -> f64 {
+    (s.end - s.start) * p.fps.parse::<f64>().unwrap_or(60.0) * p.width as f64 * p.height as f64 * 1.5
+}
+
 /// How many pictures of a video a piece has at most.
 fn piece_size(p: &Probe) -> usize {
     let room = MAX_PIECE_BYTES / (p.width as f64 * p.height as f64 * 1.5).max(1.0);
@@ -400,9 +405,11 @@ fn backwards(ffmpeg: &Path, src: &Path, p: &Probe, segs: &[Segment], work: &Path
             return Ok(None);
         }
         match turn_round(ffmpeg, src, p, s, i, i + 1 == segs.len(), work) {
+            // (An ffmpeg without x264, a full drive.) Then all of it in memory, but only if that is not much:
+            // 10 s of 1440p with 240 pictures per second would be some 13 GB.
             Err(e) if e != STOPPED => {
-                log::warn!("edit: backwards in memory ({e})"); // (an ffmpeg without x264, a full drive)
-                Ok(None)
+                log::warn!("edit: backwards in pieces failed ({e})");
+                if whole_bytes(p, s) <= MAX_PIECE_BYTES { Ok(None) } else { Err(tf("fx_reverse_failed", &[("e", &e)])) }
             }
             r => r,
         }
@@ -631,8 +638,10 @@ fn render_as(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, effec
     let segs = segments(&effects, p.duration);
     let dir = Work::new("Edit")?;
     let work = dir.0.as_path();
-    let back = if in_pieces { backwards(ffmpeg, src, &p, &segs, work)? } else { Vec::new() };
+    // (Turning round what plays backwards may take minutes: the name of the result is taken before, so another
+    // edit of the same clip meanwhile gets another one.)
     finish(dst, |dst| {
+        let back = if in_pieces { backwards(ffmpeg, src, &p, &segs, work)? } else { Vec::new() };
         let font = copy_font(work);
         if let Some(m) = mark {
             m.prepare(work)?;
@@ -907,7 +916,8 @@ mod tests {
         assert!(pieces(&seg(1.0, 5.0), &[], 50, false).0.is_empty());
         assert!(pieces(&seg(1.0, 5.0), &times[..20], 50, false).0.is_empty());
         // Half a second, less of large pictures.
-        let video = |width, height, fps: &str| Probe { duration: 9.0, width, height, audio: true, audio_tracks: 1, fps: fps.into(), sample_rate: 48000 };
+        let video = |width, height, fps: &str| Probe { duration: 9.0, width, height, audio: true, audio_tracks: 1, fps: fps.into(), sample_rate: 48000,
+                                                       codec: "h264".into() };
         assert_eq!(piece_size(&video(1920, 1080, "60")), 30);
         assert_eq!(piece_size(&video(2560, 1440, "144")), 46);
         assert_eq!(piece_size(&video(3840, 2160, "60")), 20);
@@ -959,6 +969,27 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When turning round in pieces fails (here: there is no folder for them), what plays backwards is turned round in
+    /// memory as a whole only if that takes little of it; else the edit fails and says why. Skipped without ffmpeg.
+    #[test]
+    fn backwards_in_memory_only_when_small() {
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        let dir = Work::new("back-fail-test").unwrap();
+        let src = dir.0.join("src.mp4");
+        clip(&ff, &src, "30", "6", &[]);
+        let segs = segments(&[Effect::Reverse { start: 1.0, end: 5.0 }], 6.0);
+        let gone = dir.0.join("missing");
+        // 4 s of 320 x 180: some 10 MB.
+        let p = probe(&ff, &src).unwrap();
+        assert!(whole_bytes(&p, &segs[1]) < 20e6);
+        assert_eq!(backwards(&ff, &src, &p, &segs, &gone), Ok(vec![None, None, None]));
+        // The same in 4K: 1.5 GB.
+        let big = Probe { width: 3840, height: 2160, ..p };
+        assert!(backwards(&ff, &src, &big, &segs, &gone).is_err());
+        static STOP: AtomicBool = AtomicBool::new(true);
+        assert_eq!(stoppable(&STOP, || backwards(&ff, &src, &big, &segs, &gone)), Err(STOPPED.to_string()));
     }
 
     #[test]

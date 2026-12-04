@@ -60,12 +60,18 @@ impl Beats {
 
 /// Decode `audio` (mp3/m4a/aac/wav/ogg/opus/flac) with ffmpeg to mono f32 (e.g. 22050 Hz) and analyse it.
 pub fn analyze(ffmpeg: &Path, audio: &Path) -> Result<Beats, String> {
-    let out = output(
-        background_command(ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error"])
-            .args(crate::util::input(audio))
-            .args(["-map", "0:a:0", "-vn", "-ac", "1", "-ar", &RATE.to_string(), "-f", "f32le", "-"]),
-    )?;
+    analyze_first(ffmpeg, audio, f64::INFINITY)
+}
+
+/// `analyze` on the first `secs` seconds of `audio` only: all of a long file would be in memory at once
+/// (some 300 MB an hour, twice while it is read).
+pub fn analyze_first(ffmpeg: &Path, audio: &Path, secs: f64) -> Result<Beats, String> {
+    let mut cmd = background_command(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error"]).args(crate::util::input(audio));
+    if secs.is_finite() {
+        cmd.args(["-t", &format!("{:.3}", secs.max(MIN_SECS))]);
+    }
+    let out = output(cmd.args(["-map", "0:a:0", "-vn", "-ac", "1", "-ar", &RATE.to_string(), "-f", "f32le", "-"]))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         log::warn!("beats: ffmpeg failed on {}: {}", audio.display(), err.trim());
@@ -715,6 +721,7 @@ mod tests {
             .success();
         assert!(ok);
         let b = analyze(&ff, &src);
+        let first = analyze_first(&ff, &src, 8.0);
         let _ = std::fs::remove_dir_all(&dir);
         let b = b.unwrap();
         let truth: Vec<f64> = (0..40).map(|i| i as f64 * 0.5).collect();
@@ -724,6 +731,11 @@ mod tests {
         assert!((b.bpm / 120.0 - 1.0).abs() < 0.01, "{}", b.bpm);
         assert!(max <= 0.025 && hit == 1.0, "{max} {hit}");
         check_downbeats(&b);
+        // Only the start decoded: the same beats there, none later.
+        let first = first.unwrap();
+        assert!(first.beats.iter().all(|t| *t < 8.0) && b.beats.iter().any(|t| *t > 15.0), "{:?}", first.beats);
+        let (max, _, hit) = compare(&first.beats, &truth, 0.025, 0.5, 7.0);
+        assert!((first.bpm / 120.0 - 1.0).abs() < 0.01 && max <= 0.025 && hit == 1.0, "{} {max} {hit}", first.bpm);
     }
 
     /// Speed on 5 minutes of music (run with --ignored).

@@ -226,6 +226,11 @@ impl ProcessCapture {
         }
     }
 
+    /// False once the capture stopped by itself (an error: the audio service restarted, say).
+    pub fn alive(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
     /// Stop capturing and join the thread. Also happens on Drop.
     pub fn stop(mut self) {
         self.shutdown();
@@ -292,41 +297,59 @@ fn wave_format(format: SampleFormat) -> WAVEFORMATEX {
     }
 }
 
-fn activate_client(pid: u32) -> Result<IAudioClient, String> {
-    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
-        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
-            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                TargetProcessId: pid,
-                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-            },
-        },
-    };
-    let prop = BlobPropVariant {
-        vt: VT_BLOB,
-        reserved1: 0,
-        reserved2: 0,
-        reserved3: 0,
-        cb_size: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-        blob_data: &mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS as *mut u8,
-    };
+/// What ActivateAudioInterfaceAsync reads. On the heap: should Windows still read it after the wait timed out,
+/// it is still there.
+struct Activation {
+    params: AUDIOCLIENT_ACTIVATION_PARAMS,
+    prop: BlobPropVariant,
+}
 
+fn activate_client(pid: u32) -> Result<IAudioClient, String> {
     let done = Arc::new(Event::new()?);
     let handler = ActivateHandler::create(done.clone(), None);
-    let op = unsafe {
+    let act = Box::into_raw(Box::new(Activation {
+        params: AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: pid,
+                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                },
+            },
+        },
+        prop: BlobPropVariant {
+            vt: VT_BLOB,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            cb_size: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+            blob_data: std::ptr::null_mut(),
+        },
+    }));
+    let started = unsafe {
+        (*act).prop.blob_data = std::ptr::addr_of_mut!((*act).params) as *mut u8;
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(&prop as *const BlobPropVariant as *const PROPVARIANT),
+            Some(std::ptr::addr_of!((*act).prop) as *const PROPVARIANT),
             &handler,
         )
-    }
-    .map_err(|e| format!("ActivateAudioInterfaceAsync failed: {e}"))?;
+    };
+    let op = match started {
+        Ok(op) => op,
+        Err(e) => {
+            drop(unsafe { Box::from_raw(act) });
+            return Err(format!("ActivateAudioInterfaceAsync failed: {e}"));
+        }
+    };
 
     let waited = unsafe { WaitForSingleObject(done.0, ACTIVATE_TIMEOUT_MS) };
     if waited != WAIT_OBJECT_0 {
+        // Windows may still be at it and read the parameters: they stay (a few bytes, and only then).
         return Err("audio interface activation timed out".into());
     }
+    // Done: Windows reads them no more.
+    drop(unsafe { Box::from_raw(act) });
 
     let mut hr = HRESULT(0);
     let mut unknown: Option<IUnknown> = None;
@@ -489,6 +512,24 @@ mod tests {
             hr.is_ok() || [E_NOTFOUND, AUDCLNT_E_DEVICE_INVALIDATED, E_ACCESSDENIED].contains(&hr.0),
             "{hr:?}"
         );
+    }
+
+    /// A capture whose thread ended (an error stopped it) is not alive any more; one that runs is.
+    #[test]
+    fn a_capture_knows_whether_it_runs() {
+        let ended = ProcessCapture { stop: Arc::default(), thread: Some(std::thread::spawn(|| {})) };
+        let t = Instant::now();
+        while ended.alive() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!ended.alive());
+        assert!(!ProcessCapture { stop: Arc::default(), thread: None }.alive());
+        if supported() {
+            let _turn = crate::util::audio_test_turn();
+            let cap = ProcessCapture::start(std::process::id(), Box::new(|_: &[[f32; 2]]| {})).expect("start capture");
+            assert!(cap.alive());
+            cap.stop();
+        }
     }
 
     /// Kills the child process when dropped.

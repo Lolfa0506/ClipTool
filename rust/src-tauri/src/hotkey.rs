@@ -135,7 +135,8 @@ struct HookState {
     thread_id: u32,
 }
 
-// (A second start of the hook while the first one is on its way would leave one behind.)
+// The hook's start and end, and the entries that come and go with them, one at a time. (A second start of the hook
+// while the first one is on its way would leave one behind.)
 static HOOK_START: Mutex<()> = Mutex::new(());
 static HOOK: OnceLock<Mutex<HookState>> = OnceLock::new();
 
@@ -200,9 +201,8 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
 }
 
-/// Start the hook thread if it is not running. Returns false if the hook could not be set.
+/// Start the hook thread if it is not running. Returns false if the hook could not be set. (With `HOOK_START` held.)
 fn ensure_hook_thread() -> bool {
-    let _turn = HOOK_START.lock().unwrap_or_else(|e| e.into_inner());
     if hook_state().lock().unwrap().thread_id != 0 {
         return true;
     }
@@ -226,6 +226,8 @@ fn ensure_hook_thread() -> bool {
 }
 
 fn add_hook_entry(mods: u32, key: Key, callback: Callback) -> Option<u64> {
+    // (Not between the start or the end of the hook and this: an entry for a hook that is just ending would be dead.)
+    let _turn = HOOK_START.lock().unwrap_or_else(|e| e.into_inner());
     if !ensure_hook_thread() {
         return None;
     }
@@ -237,6 +239,7 @@ fn add_hook_entry(mods: u32, key: Key, callback: Callback) -> Option<u64> {
 }
 
 fn remove_hook_entry(id: u64) {
+    let _turn = HOOK_START.lock().unwrap_or_else(|e| e.into_inner());
     let mut st = hook_state().lock().unwrap();
     st.entries.retain(|e| e.id != id);
     if st.entries.is_empty() && st.thread_id != 0 {
@@ -245,6 +248,16 @@ fn remove_hook_entry(id: u64) {
         }
         st.thread_id = 0;
     }
+}
+
+/// F12 alone: Windows keeps it for its debugger, RegisterHotKey never gets it.
+fn reserved(mods: HOT_KEY_MODIFIERS, vk: u32) -> bool {
+    mods.0 == 0 && vk == 0x7B
+}
+
+/// Why `hotkey` cannot be had: F12 alone belongs to Windows, any other key to another program.
+fn taken_text(hotkey: &str, mods: HOT_KEY_MODIFIERS, vk: u32) -> String {
+    tf(if reserved(mods, vk) { "hotkey_reserved" } else { "hotkey_taken" }, &[("hk", hotkey)])
 }
 
 // ---------------------------------------------------------------- listener
@@ -270,21 +283,21 @@ impl HotkeyListener {
 
         if let Some((scan, extended)) = numpad_key(&key) {
             let Some(id) = add_hook_entry(mods.0, Key::Place(scan, extended), callback) else {
-                return Err(tf("hotkey_taken", &[("hk", hotkey)]));
+                return Err(taken_text(hotkey, mods, vk));
             };
             log::info!("hotkey registered (numpad): {hotkey}");
             return Ok(Self { kind: Kind::Hook { id } });
         }
 
         let (tx, rx) = mpsc::channel::<Result<u32, String>>();
-        let name = hotkey.to_string();
+        let taken = taken_text(hotkey, mods, vk);
         let shared = callback.clone();
         let handle = std::thread::Builder::new()
             .name("hotkey".into())
             .spawn(move || unsafe {
                 let tid = GetCurrentThreadId();
                 if RegisterHotKey(None, 1, mods | MOD_NOREPEAT, vk).is_err() {
-                    let _ = tx.send(Err(tf("hotkey_taken", &[("hk", &name)])));
+                    let _ = tx.send(Err(taken));
                     return;
                 }
                 let _ = tx.send(Ok(tid));
@@ -308,7 +321,8 @@ impl HotkeyListener {
                 let _ = handle.join();
                 match add_hook_entry(mods.0, Key::Shared(vk), shared) {
                     Some(id) => {
-                        log::info!("hotkey shared with another program: {hotkey}");
+                        let with = if reserved(mods, vk) { "Windows (its debugger key)" } else { "another program" };
+                        log::info!("hotkey shared with {with}: {hotkey}");
                         Ok(Self { kind: Kind::Hook { id } })
                     }
                     None => Err(e),
@@ -332,5 +346,26 @@ impl Drop for HotkeyListener {
             }
             Kind::Hook { id } => remove_hook_entry(*id),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f12_alone_belongs_to_windows() {
+        let text = |hk: &str| {
+            let (mods, vk) = parse(hk).unwrap();
+            taken_text(hk, mods, vk)
+        };
+        assert_eq!(text("f12"), tf("hotkey_reserved", &[("hk", "f12")]));
+        assert_eq!(text("F12"), tf("hotkey_reserved", &[("hk", "F12")]));
+        // With a modifier key it is a key like any other.
+        for hk in ["alt+f12", "ctrl+f12", "f11", "num1"] {
+            assert_eq!(text(hk), tf("hotkey_taken", &[("hk", hk)]), "{hk}");
+        }
+        // The page finds the key in the text (in quotes, as it is in the settings).
+        assert!(text("f12").contains("f12") && t("hotkey_reserved") != "hotkey_reserved");
     }
 }

@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORI
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId};
 use windows::core::PWSTR;
 
 use crate::util::safe_filename;
@@ -128,6 +128,23 @@ fn fills_monitor(hwnd: HWND) -> bool {
     }
 }
 
+/// Title of a window (of another program: Windows answers without asking it).
+fn window_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) }.clamp(0, buf.len() as i32) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// Java runs Minecraft, but also everyday programs (Ghidra, JDownloader, ...): Minecraft has its name in the
+/// window's title (also in mod clients: "Badlion Minecraft Client", Lunar Client), or fills the screen, or its
+/// Java comes with a launcher (modpacks give the window titles of their own). `path_lower`: of javaw.exe.
+fn is_minecraft(title: &str, path_lower: &str, fullscreen: bool) -> bool {
+    const LAUNCHERS: [&str; 12] = ["minecraft", "4297127d64ec6", ".lunarclient", "curseforge", "tlauncher", "prismlauncher", "multimc",
+                                   "modrinth", "atlauncher", "gdlauncher", "feather", "labymod"];
+    let t = title.to_lowercase();
+    fullscreen || t.contains("minecraft") || t.contains("lunar client") || LAUNCHERS.iter().any(|l| path_lower.contains(l))
+}
+
 fn launcher_name(path_lower: &str, path: &str) -> Option<String> {
     for marker in LAUNCHER_DIRS {
         // (Lower case of ASCII letters only: the places in both texts are the same.)
@@ -163,7 +180,8 @@ pub fn foreground_game() -> Option<Game> {
     if NOT_GAMES.contains(&stem.as_str()) {
         return None;
     }
-    let name = if let Some((_, n)) = KNOWN.iter().find(|(k, _)| *k == stem) {
+    let known = KNOWN.iter().find(|(k, _)| *k == stem).filter(|_| stem != "javaw" || is_minecraft(&window_title(hwnd), &lower, fills_monitor(hwnd)));
+    let name = if let Some((_, n)) = known {
         n.to_string()
     } else if let Some(n) = launcher_name(&lower, &path) {
         n
@@ -177,4 +195,25 @@ pub fn foreground_game() -> Option<Game> {
     };
     let name = safe_filename(&name);
     (!name.is_empty()).then(|| Game { name, pid, hwnd: hwnd.0 as isize })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn java_is_minecraft_only_with_its_title_or_fullscreen() {
+        let jdk = r"c:\program files\java\jdk-21\bin\javaw.exe";
+        assert!(is_minecraft("Minecraft 1.21.4", jdk, false) && is_minecraft("Minecraft* 1.20.1 - Multiplayer (3rd-party Server)", jdk, false));
+        assert!(is_minecraft("Badlion Minecraft Client v4 (1.8.9)", jdk, false) && is_minecraft("Lunar Client (1.8.9-abc/master)", jdk, false));
+        assert!(is_minecraft("Any title", jdk, true));
+        // Modpacks with titles of their own: the Java of the launcher.
+        assert!(is_minecraft("All the Mods 9", r"c:\users\x\appdata\roaming\.minecraft\runtime\java-runtime-gamma\bin\javaw.exe", false));
+        assert!(is_minecraft("RLCraft", r"c:\users\x\curseforge\minecraft\install\runtime\bin\javaw.exe", false));
+        assert!(is_minecraft("Pack", r"c:\users\x\appdata\roaming\prismlauncher\java\bin\javaw.exe", false));
+        // Other Java programs in a window.
+        let jd = r"c:\users\x\appdata\local\jdownloader 2.0\jre\bin\javaw.exe";
+        assert!(!is_minecraft("CodeBrowser: project", jdk, false) && !is_minecraft("JDownloader 2", jd, false) && !is_minecraft("", jdk, false));
+        assert_eq!(KNOWN.iter().find(|(k, _)| *k == "javaw").map(|(_, n)| *n), Some("Minecraft"));
+    }
 }

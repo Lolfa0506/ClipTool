@@ -30,16 +30,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
 };
 
-pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// A child without a console. ffmpeg gets its input and output through pipes: a console would only be one more
+/// process (conhost.exe, with memory of its own) next to each ffmpeg, and take time to start. (A console program
+/// started by such a child would open a window of its own: ffmpeg starts none.)
+const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// `Command` that never opens a console window.
+/// `Command` that never opens a console window (it gets no console at all).
 pub fn hidden_command(program: impl AsRef<OsStr>) -> Command {
     let mut c = Command::new(program);
-    c.creation_flags(CREATE_NO_WINDOW);
+    c.creation_flags(DETACHED_PROCESS);
     c
 }
 
@@ -53,14 +56,14 @@ const IDLE_PRIORITY: u32 = 0x0000_0040;
 /// and the recording come first. While a game runs it only gets the time nobody else wants.
 pub fn background_command(program: impl AsRef<OsStr>) -> Command {
     let mut c = Command::new(program);
-    c.creation_flags(CREATE_NO_WINDOW | if GAME_RUNS.load(Ordering::SeqCst) { IDLE_PRIORITY } else { BELOW_NORMAL_PRIORITY });
+    c.creation_flags(DETACHED_PROCESS | if GAME_RUNS.load(Ordering::SeqCst) { IDLE_PRIORITY } else { BELOW_NORMAL_PRIORITY });
     c
 }
 
 /// Work that belongs to the recording (reading the kill feed): behind the game, but it must get its turn.
 pub fn low_command(program: impl AsRef<OsStr>) -> Command {
     let mut c = Command::new(program);
-    c.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY);
+    c.creation_flags(DETACHED_PROCESS | BELOW_NORMAL_PRIORITY);
     c
 }
 
@@ -137,7 +140,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         drop(f);
         // Only something that can be read again (a broken file must not push out the good copy).
         let json = path.extension().is_some_and(|x| x == "json");
-        let good = |b: Vec<u8>| if json { serde_json::from_slice::<serde::de::IgnoredAny>(&b).is_ok() } else { !b.is_empty() };
+        let good = |b: Vec<u8>| if json { serde_json::from_slice::<serde::de::IgnoredAny>(without_bom(&b)).is_ok() } else { !b.is_empty() };
         if std::fs::read(path).is_ok_and(good) {
             let _ = std::fs::copy(path, beside(path, ".bak"));
         }
@@ -160,6 +163,11 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     done
 }
 
+/// A file changed by hand may begin with a byte order mark (Notepad of older Windows, PowerShell 5): JSON knows none.
+fn without_bom(b: &[u8]) -> &[u8] {
+    b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b)
+}
+
 /// What a settings file was good for.
 pub enum Loaded<T> {
     /// Its content (or that of its ".bak", if it could not be read).
@@ -176,7 +184,7 @@ pub fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Loaded<T> {
         let mut tries = 0;
         loop {
             match std::fs::read_to_string(p) {
-                Ok(s) => return serde_json::from_str(&s).map_err(|_| None),
+                Ok(s) => return serde_json::from_slice(without_bom(s.as_bytes())).map_err(|_| None),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Some(e.kind())),
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err(None),
                 // Open elsewhere for a moment.
@@ -758,6 +766,19 @@ mod file_tests {
         let mut names: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         assert_eq!(names, ["x.json", "x.json.bad", "x.json.bak"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_settings_file_saved_with_a_bom() {
+        let d = dir("bom");
+        let p = d.join("x.json");
+        std::fs::write(&p, b"\xEF\xBB\xBF[7]").unwrap();
+        assert!(matches!(load_json::<Vec<u32>>(&p), Loaded::Good(v) if v == [7]));
+        // It counts as good: it is the copy from before.
+        write_atomic(&p, b"[8]").unwrap();
+        assert_eq!(std::fs::read(d.join("x.json.bak")).unwrap(), b"\xEF\xBB\xBF[7]");
+        assert!(matches!(load_json::<Vec<u32>>(&p), Loaded::Good(v) if v == [8]));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

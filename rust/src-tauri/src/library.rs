@@ -182,6 +182,12 @@ pub fn files(root: &Path) -> Vec<(PathBuf, u64, i64)> {
     out
 }
 
+/// Older than `days` days at `now` (unix times; 0 days: never). A file whose time is not known (0: it could not be
+/// read, or lies before 1970) never is.
+fn too_old(mtime: i64, now: i64, days: u32) -> bool {
+    days > 0 && mtime > 0 && now - mtime > days as i64 * 86_400
+}
+
 /// Move old clips to the recycle bin: older than `cleanup_days`, then the oldest until the
 /// folder is below `cleanup_max_gb`. Favorites are never touched. Returns (count, bytes).
 pub fn cleanup(cfg: &Config) -> (usize, u64) {
@@ -197,7 +203,7 @@ pub fn cleanup(cfg: &Config) -> (usize, u64) {
         return (0, 0);
     };
     let mut all = files(&root);
-    all.sort_by_key(|f| f.2); // oldest first
+    all.sort_by_key(|f| if f.2 > 0 { f.2 } else { i64::MAX }); // oldest first (one of unknown age last)
     let now = chrono::Local::now().timestamp();
     let mut total: u64 = all.iter().map(|f| f.1).sum();
     let limit = cfg.cleanup_max_gb as u64 * 1_000_000_000;
@@ -208,9 +214,9 @@ pub fn cleanup(cfg: &Config) -> (usize, u64) {
         if is_favorite(&k) {
             continue;
         }
-        let too_old = cfg.cleanup_days > 0 && now - mtime > cfg.cleanup_days as i64 * 86_400;
+        let old = too_old(mtime, now, cfg.cleanup_days);
         let too_big = limit > 0 && total > limit;
-        if !(too_old || too_big) {
+        if !(old || too_big) {
             continue;
         }
         // What does not fit into the recycle bin, Windows would delete for good. Whether it can go or not: the
@@ -227,4 +233,19 @@ pub fn cleanup(cfg: &Config) -> (usize, u64) {
         log::info!("cleanup: {count} files, {freed} bytes to the recycle bin");
     }
     (count, freed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_counts_as_old() {
+        let (now, day) = (1_800_000_000, 86_400);
+        assert!(too_old(now - 31 * day, now, 30));
+        assert!(!too_old(now - 29 * day, now, 30));
+        assert!(!too_old(now - 999 * day, now, 0), "0 days: no cleanup by age");
+        // A time that could not be read is not "1970".
+        assert!(!too_old(0, now, 30));
+    }
 }

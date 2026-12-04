@@ -324,13 +324,18 @@ fn encode(ffmpeg: &Path, enc: &str, quality: u32, src: &Path, tmp: &Path, card: 
 static FAILED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 pub static BUSY: AtomicBool = AtomicBool::new(false);
 
-/// Progress for the settings page: (done, total, bytes saved).
-pub type ProgressFn = dyn Fn(usize, usize, u64) + Send + Sync;
+/// Progress for the settings page: (done, total, bytes saved, clips really converted). `done` counts the
+/// skipped and failed ones as well. (It may borrow.)
+pub type CountedProgressFn<'a> = dyn Fn(usize, usize, u64, usize) + Send + Sync + 'a;
+/// Error of `try_run` while a run is going on already. The settings page knows it: it says so instead of
+/// "nothing to do" (and the progress of that run shows there anyway).
+pub const RUNNING: &str = "archive-running";
 
-/// Convert all due clips one after another. Returns (converted, bytes saved).
-pub fn run(ffmpeg: &Path, quality: u32, list: Vec<PathBuf>, stop: &AtomicBool, progress: &ProgressFn) -> (usize, u64) {
+/// Convert all due clips one after another. Returns (converted, bytes saved), or `Err(RUNNING)` while a run
+/// is going on already.
+pub fn try_run(ffmpeg: &Path, quality: u32, list: Vec<PathBuf>, stop: &AtomicBool, progress: &CountedProgressFn<'_>) -> Result<(usize, u64), String> {
     if BUSY.swap(true, Ordering::SeqCst) {
-        return (0, 0);
+        return Err(RUNNING.into());
     }
     let list: Vec<PathBuf> = list.into_iter().filter(|p| !FAILED.lock().unwrap().contains(p)).collect();
     let enc = if list.is_empty() { String::new() } else { pick_encoder(ffmpeg) };
@@ -339,7 +344,7 @@ pub fn run(ffmpeg: &Path, quality: u32, list: Vec<PathBuf>, stop: &AtomicBool, p
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        progress(i, list.len(), saved);
+        progress(i, list.len(), saved, n);
         match convert(ffmpeg, &enc, quality, p, stop) {
             Ok(Done::Saved(b)) => {
                 remember(p);
@@ -355,9 +360,9 @@ pub fn run(ffmpeg: &Path, quality: u32, list: Vec<PathBuf>, stop: &AtomicBool, p
             }
         }
     }
-    progress(list.len(), list.len(), saved);
+    progress(list.len(), list.len(), saved, n);
     BUSY.store(false, Ordering::SeqCst);
-    (n, saved)
+    Ok((n, saved))
 }
 
 #[cfg(test)]
@@ -470,6 +475,28 @@ mod tests {
         assert!(!std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with('.')), "no leftovers");
         // Second time: nothing to do.
         assert_eq!(convert(&ff, &enc, 20, &clip, &stop).unwrap(), Done::Skipped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A run while one is going on does nothing and says so; the progress counts only the clips really
+    /// converted. Skipped without ffmpeg.
+    #[test]
+    fn says_what_it_did() {
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        let calls = Mutex::new(Vec::new());
+        let note = |done: usize, total: usize, saved: u64, converted: usize| calls.lock().unwrap().push((done, total, saved, converted));
+        let go = AtomicBool::new(false);
+        BUSY.store(true, Ordering::SeqCst);
+        assert_eq!(try_run(&ff, 23, vec![PathBuf::from("x.mp4")], &go, &note), Err(RUNNING.to_string()));
+        assert!(calls.lock().unwrap().is_empty());
+        BUSY.store(false, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("cliptool-archive-count-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("Game_2026-11-01_20-00-00.mp4");
+        std::fs::write(&bad, b"not a video at all").unwrap();
+        assert_eq!(try_run(&ff, 23, vec![bad], &go, &note), Ok((0, 0)));
+        assert_eq!(*calls.lock().unwrap(), [(0, 1, 0, 0), (1, 1, 0, 0)], "looked at one, converted none");
+        assert!(!BUSY.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

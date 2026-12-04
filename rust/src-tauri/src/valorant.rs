@@ -627,6 +627,23 @@ impl Round {
 /// rush). Clutches only there: deathmatch modes have respawns.
 static ROUND: AtomicU64 = AtomicU64::new(0);
 static BOMB_MODE: AtomicBool = AtomicBool::new(false);
+/// When the game logged the end of the last round.
+static ROUND_END: Mutex<Option<Instant>> = Mutex::new(None);
+/// A kill read this soon after the game logged the end of the round happened before it.
+const LATE: Duration = Duration::from_secs(5);
+
+/// Time between the end of a round and deciding the clip: the last kill of the round is read from the feed a
+/// moment after the game logs the round's end (and, in rounds of 5 against 5, it may be a clutch).
+fn round_grace() -> Duration {
+    GRACE + if BOMB_MODE.load(Ordering::SeqCst) { Duration::from_secs(1) } else { Duration::ZERO }
+}
+
+/// A kill read at `now`, after the round's end (`ended`) or the player's death (`died`): it happened before
+/// them, there is nothing more to wait for. (The round's only kill, read after the end was logged, found no
+/// group to end then, and waited a minute into the next round.)
+fn late_kill(now: Instant, ended: Option<Instant>, died: Option<Instant>) -> bool {
+    ended.is_some_and(|t| now.saturating_duration_since(t) <= LATE) || died.is_some_and(|d| now.saturating_duration_since(d) <= GRACE)
+}
 
 /// Game mode from a log line ("/Game/GameModes/Bomb/BombGameMode..." -> "Bomb").
 fn mode_of(line: &str) -> Option<&str> {
@@ -641,6 +658,28 @@ fn ocr_engine() -> windows::core::Result<OcrEngine> {
     Language::CreateLanguage(&HSTRING::from("en-US"))
         .and_then(|l| OcrEngine::TryCreateFromLanguage(&l))
         .or_else(|_| OcrEngine::TryCreateFromUserProfileLanguages())
+}
+
+/// Longest side of a picture Windows' text recognition reads. (Unknown: no limit, as before. Never below
+/// what a 1440p window needs: that reads well as it is.)
+fn ocr_max() -> u32 {
+    OcrEngine::MaxImageDimension().map_or(u32::MAX, |m| m.max(2048))
+}
+
+/// The kill feed in a window of `w` x `h`: what to cut off (left, top, right, bottom), and the size of the
+/// picture for the text recognition, at most `max` on each side.
+fn feed_area(w: u32, h: u32, max: u32) -> ((u32, u32, u32, u32), (u32, u32)) {
+    let (l, t) = ((w as f64 * AREA.0) as u32, (h as f64 * AREA.1) as u32);
+    let (r, b) = ((w as f64 * (1.0 - AREA.2)) as u32, (h as f64 * (1.0 - AREA.3)) as u32);
+    let (rw, rh) = (w - l - r, h - t - b);
+    // Small text reads better a bit enlarged; in a very wide window (ultrawide) only as far as the recognition
+    // takes it (a bigger picture it does not read at all).
+    let mut scale = if h <= 1440 { 2.0 } else { 1.0 };
+    let side = rw.max(rh).max(1) as f64;
+    if side * scale > max as f64 {
+        scale = max as f64 / side;
+    }
+    ((l, t, r, b), (((rw as f64 * scale) as u32).min(max) & !1, ((rh as f64 * scale) as u32).min(max) & !1))
 }
 
 fn recognize(engine: &OcrEngine, bgra: &[u8], width: u32, height: u32) -> windows::core::Result<Vec<Word>> {
@@ -722,12 +761,10 @@ fn round_watch(active: ActiveFn, window: WindowFn) {
             // The last round of a match is logged as the end of the match, not of the round.
             if line.contains("OnRoundEnded") || line.contains("Match Ended:") {
                 ROUND.fetch_add(1, Ordering::SeqCst);
+                *ROUND_END.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 if active() {
                     log::info!("valorant: round ended");
-                    // A little later: the last kill of the round is read from the feed a moment
-                    // after the game logs the round end (and, in rounds of 5 against 5, it may be a clutch).
-                    let more = if BOMB_MODE.load(Ordering::SeqCst) { Duration::from_secs(1) } else { Duration::ZERO };
-                    events::finish_in(Game::Valorant, GRACE + more);
+                    events::finish_in(Game::Valorant, round_grace());
                 }
             }
             raw.clear();
@@ -737,19 +774,15 @@ fn round_watch(active: ActiveFn, window: WindowFn) {
 
 // ----------------------------------------------------------------- capture
 /// Read the kill feed of VALORANT's window until it closes or auto clips stop.
-fn session(hwnd: isize, ffmpeg: PathBuf, me: &NameFn, window: &WindowFn, active: &ActiveFn) -> Result<(), String> {
+/// `feed`: kept over the sessions (a row still on screen when the reading starts again is no new kill).
+fn session(hwnd: isize, ffmpeg: PathBuf, me: &NameFn, window: &WindowFn, active: &ActiveFn, feed: &mut Feed) -> Result<(), String> {
     let (w, h) = crate::display::window_size(hwnd).ok_or("no window")?;
-    let (l, t) = ((w as f64 * AREA.0) as u32, (h as f64 * AREA.1) as u32);
-    let (r, b) = ((w as f64 * (1.0 - AREA.2)) as u32, (h as f64 * (1.0 - AREA.3)) as u32);
-    let (rw, rh) = (w - l - r, h - t - b);
-    // Small text reads better a bit enlarged.
-    let scale = if h <= 1440 { 2.0 } else { 1.0 };
-    let (ow, oh) = (((rw as f64 * scale) as u32) & !1, ((rh as f64 * scale) as u32) & !1);
-    let src = format!("gfxcapture=hwnd={hwnd}:max_framerate=4:capture_cursor=0:crop_left={l}:crop_top={t}:crop_right={r}:crop_bottom={b}");
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
     let engine = ocr_engine().map_err(|e| format!("OCR: {e}"))?;
+    let ((l, t, r, b), (ow, oh)) = feed_area(w, h, ocr_max());
+    let src = format!("gfxcapture=hwnd={hwnd}:max_framerate=4:capture_cursor=0:crop_left={l}:crop_top={t}:crop_right={r}:crop_bottom={b}");
     // (Four small pictures a second: one thread is plenty, and the game comes first.)
     let mut child = low_command(&ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-filter_threads", "1", "-filter_complex_threads", "1", "-threads", "1", "-f", "lavfi", "-i", &src, "-vf",
@@ -766,9 +799,10 @@ fn session(hwnd: isize, ffmpeg: PathBuf, me: &NameFn, window: &WindowFn, active:
     // While the game shows nothing (minimized, or it blocks the capture), no picture comes: somebody else
     // has to notice that it is over, or that the window has another size.
     let child = Arc::new(Mutex::new(child));
-    let over = Arc::new(AtomicBool::new(false));
+    // `stopped`: the guard ended it.
+    let (over, stopped) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     let guard = std::thread::spawn({
-        let (child, over, window, active) = (child.clone(), over.clone(), window.clone(), active.clone());
+        let (child, over, stopped, window, active) = (child.clone(), over.clone(), stopped.clone(), window.clone(), active.clone());
         move || {
             let mut other = 0;
             while !over.load(Ordering::SeqCst) {
@@ -777,6 +811,7 @@ fn session(hwnd: isize, ffmpeg: PathBuf, me: &NameFn, window: &WindowFn, active:
                 let resized = !minimized(hwnd) && in_front(hwnd) && window_size(hwnd).is_some_and(|s| resized(s, (w, h)));
                 other = if resized { other + 1 } else { 0 };
                 if other >= 3 || !active() || window() != Some(hwnd) {
+                    stopped.store(true, Ordering::SeqCst);
                     let _ = child.lock().unwrap().kill();
                     return;
                 }
@@ -785,13 +820,16 @@ fn session(hwnd: isize, ffmpeg: PathBuf, me: &NameFn, window: &WindowFn, active:
     });
     log::info!("valorant: reading kill feed ({ow}x{oh})");
     let mut frame = vec![0u8; (ow * oh * 4) as usize];
-    let mut feed = Feed::default();
     let mut round = Round::default();
     let (mut round_no, mut round_change) = (ROUND.load(Ordering::SeqCst), None::<Instant>);
+    let mut pictures = false;
     let result = loop {
         if out.read_exact(&mut frame).is_err() {
-            break Ok(());
+            // Over before the first picture, and not because it was ended here: the capture does not work (not
+            // tried again every 2 s, without a word).
+            break if !pictures && !stopped.load(Ordering::SeqCst) { Err("the capture ended without a picture".to_string()) } else { Ok(()) };
         }
+        pictures = true;
         if !active() || window() != Some(hwnd) {
             break Ok(());
         }
@@ -807,7 +845,14 @@ fn session(hwnd: isize, ffmpeg: PathBuf, me: &NameFn, window: &WindowFn, active:
             match seen {
                 // Kills of a round belong together: the group ends with the round or the death,
                 // the long wait only covers a missed round end.
-                Seen::Kill => events::kill(Game::Valorant, None, false, Duration::from_secs(60)),
+                Seen::Kill => {
+                    events::kill(Game::Valorant, None, false, Duration::from_secs(60));
+                    if late_kill(now, *ROUND_END.lock().unwrap_or_else(|e| e.into_inner()), feed.death) {
+                        // (Decided a moment after it, also if the round's end planned that sooner: a clutch it
+                        // makes is seen only then.)
+                        events::decide_in(Game::Valorant, round_grace());
+                    }
+                }
                 Seen::Death => {
                     log::info!("valorant: death");
                     round.player_died();
@@ -851,15 +896,32 @@ fn session(hwnd: isize, ffmpeg: PathBuf, me: &NameFn, window: &WindowFn, active:
 pub fn start(active: ActiveFn, window: WindowFn, me: NameFn, ffmpeg: PathFn) {
     let (a, w) = (active.clone(), window.clone());
     std::thread::spawn(move || round_watch(a, w));
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(2));
-        let (Some(hwnd), Some(ff)) = (window(), ffmpeg()) else { continue };
-        if !active() || me().trim().is_empty() {
-            continue;
-        }
-        if let Err(e) = session(hwnd, ff, &me, &window, &active) {
-            log::warn!("valorant kill feed: {e}");
-            std::thread::sleep(Duration::from_secs(5));
+    std::thread::spawn(move || {
+        let mut feed = Feed::default();
+        // The window whose failure was told (once per window), and the pause after failures (longer while they go on).
+        let (mut told, mut pause) = (None, Duration::ZERO);
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let (Some(hwnd), Some(ff)) = (window(), ffmpeg()) else { continue };
+            if !active() || me().trim().is_empty() {
+                continue;
+            }
+            // Minimized, or closing (the process still runs a moment): nothing to read, and nothing to tell.
+            if crate::display::minimized(hwnd) || crate::display::window_size(hwnd).is_none() {
+                continue;
+            }
+            match session(hwnd, ff, &me, &window, &active, &mut feed) {
+                Ok(()) => pause = Duration::ZERO,
+                Err(e) => {
+                    if told != Some(hwnd) {
+                        told = Some(hwnd);
+                        pause = Duration::ZERO;
+                        log::warn!("valorant kill feed: {e}");
+                    }
+                    pause = (pause * 2).clamp(Duration::from_secs(5), Duration::from_secs(60));
+                    std::thread::sleep(pause);
+                }
+            }
         }
     });
 }
@@ -1142,6 +1204,51 @@ mod tests {
         assert_eq!(rows(&words), vec![("TestPlayer".to_string(), "Bot".to_string())]);
     }
 
+    #[test]
+    fn a_kill_read_after_the_round_or_the_death_ends_the_group() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        // Nothing ended: the round goes on.
+        assert!(!late_kill(t0 + s(30), None, None));
+        // Read a moment after the end was logged, or after the player's death: it happened before them.
+        assert!(late_kill(t0 + s(3), Some(t0), None) && late_kill(t0 + s(1), None, Some(t0)));
+        // In the next round, or long after the death (revived): a kill of its own.
+        assert!(!late_kill(t0 + s(30), Some(t0), Some(t0)) && !late_kill(t0 + s(3), None, Some(t0)));
+    }
+
+    #[test]
+    fn feed_area_fits_the_text_recognition() {
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        }
+        println!("OcrEngine::MaxImageDimension() = {:?}", OcrEngine::MaxImageDimension());
+        let max = ocr_max();
+        // As it always was: crop and picture size.
+        let old = |w: u32, h: u32| {
+            let (l, t) = ((w as f64 * AREA.0) as u32, (h as f64 * AREA.1) as u32);
+            let (r, b) = ((w as f64 * (1.0 - AREA.2)) as u32, (h as f64 * (1.0 - AREA.3)) as u32);
+            let (rw, rh) = (w - l - r, h - t - b);
+            let scale = if h <= 1440 { 2.0 } else { 1.0 };
+            ((l, t, r, b), (((rw as f64 * scale) as u32) & !1, ((rh as f64 * scale) as u32) & !1))
+        };
+        // 1080p and 1440p (and whatever fits): not a pixel different.
+        assert_eq!(feed_area(1920, 1080, max), ((1152, 54, 9, 691), (1518, 670)));
+        assert_eq!(feed_area(2560, 1440, max), ((1536, 72, 12, 921), (2024, 894)));
+        for (w, h) in [(1920, 1080), (2560, 1440), (1280, 720), (1600, 900), (1680, 1050), (1920, 1200), (3840, 2160), (2560, 1600)] {
+            assert_eq!(feed_area(w, h, max), old(w, h), "{w}x{h}");
+        }
+        // Ultrawide: the same part of the window, the picture never bigger than the recognition reads.
+        for (w, h) in [(2560, 1080), (3440, 1440), (3840, 1600), (5120, 1440), (5120, 2160), (7680, 2160)] {
+            for m in [max, 2048] {
+                let (crop, (ow, oh)) = feed_area(w, h, m);
+                assert!(crop == old(w, h).0 && ow > 0 && oh > 0 && ow <= m && oh <= m && ow % 2 == 0 && oh % 2 == 0, "{w}x{h} max {m}: {ow}x{oh}");
+                println!("{w}x{h}, max {m}: {ow}x{oh} (before {:?})", old(w, h).1);
+            }
+        }
+        // Smaller, in the same shape.
+        let (_, (ow, oh)) = feed_area(3440, 1440, 2000);
+        assert!((1996..=2000).contains(&ow) && (oh as f64 - 447.0 * ow as f64 / 1359.0).abs() <= 3.0, "{ow}x{oh}");
+    }
+
     /// A recorded VALORANT clip through the same capture size, OCR and feed as in the game.
     /// Not part of the normal run (needs a clip):
     /// CLIPTOOL_VALO_CLIP=<mp4> CLIPTOOL_VALO_NAME=<riot name> cargo test --release real_clip -- --ignored --nocapture
@@ -1153,20 +1260,17 @@ mod tests {
         let ff = crate::util::find_ffmpeg("").unwrap();
         let p = crate::exports::probe(&ff, std::path::Path::new(&clip)).unwrap();
         let (w, h) = (p.width, p.height);
-        let (l, t) = ((w as f64 * AREA.0) as u32, (h as f64 * AREA.1) as u32);
-        let (r, b) = ((w as f64 * (1.0 - AREA.2)) as u32, (h as f64 * (1.0 - AREA.3)) as u32);
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        }
+        let ((l, t, r, b), (ow, oh)) = feed_area(w, h, ocr_max());
         let (rw, rh) = (w - l - r, h - t - b);
-        let scale = if h <= 1440 { 2.0 } else { 1.0 };
-        let (ow, oh) = (((rw as f64 * scale) as u32) & !1, ((rh as f64 * scale) as u32) & !1);
         let raw = crate::util::hidden_command(&ff)
             .args(["-v", "error", "-i", &clip, "-vf",
                    &format!("fps=4,crop={rw}:{rh}:{l}:{t},scale={ow}:{oh}:flags=bicubic,format=bgra"), "-f", "rawvideo", "pipe:1"])
             .output()
             .unwrap()
             .stdout;
-        unsafe {
-            let _ = RoInitialize(RO_INIT_MULTITHREADED);
-        }
         let engine = ocr_engine().unwrap();
         let size = (ow * oh * 4) as usize;
         let t0 = Instant::now();

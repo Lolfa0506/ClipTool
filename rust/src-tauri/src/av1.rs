@@ -4,7 +4,7 @@
 //! as IVF, with its own timestamps; the sound goes along as a small transport stream.
 
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -18,10 +18,12 @@ const PKT: usize = 188;
 const CLOCK: f64 = 90_000.0;
 const WRAP: i64 = 1 << 33;
 
-/// A transport stream in pieces: PAT and PMT, then chunks in memory; or files.
+/// A transport stream in pieces: PAT and PMT, then chunks in memory; or files; or files opened before
+/// (what happens to their names then does not matter: an open file stays readable when it is deleted).
 pub enum Src {
     Mem(Vec<u8>, Vec<Arc<Vec<u8>>>),
     Files(Vec<PathBuf>),
+    Open(Vec<File>),
 }
 
 impl Src {
@@ -38,20 +40,35 @@ impl Src {
             Src::Files(paths) => {
                 let mut buf = vec![0u8; PKT * 4096];
                 for p in paths {
-                    let mut file = File::open(p)?;
-                    loop {
-                        let n = file.read(&mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        if !f(&buf[..n])? {
-                            return Ok(());
-                        }
+                    if !Self::read_file(File::open(p)?, &mut buf, &mut f)? {
+                        return Ok(());
+                    }
+                }
+            }
+            Src::Open(files) => {
+                let mut buf = vec![0u8; PKT * 4096];
+                for mut file in files {
+                    file.seek(SeekFrom::Start(0))?; // (it may have been read before)
+                    if !Self::read_file(file, &mut buf, &mut f)? {
+                        return Ok(());
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// One file into `f`. False if `f` wants no more.
+    fn read_file(mut file: impl Read, buf: &mut [u8], f: &mut impl FnMut(&[u8]) -> io::Result<bool>) -> io::Result<bool> {
+        loop {
+            let n = file.read(buf)?;
+            if n == 0 {
+                return Ok(true);
+            }
+            if !f(&buf[..n])? {
+                return Ok(false);
+            }
+        }
     }
 
     /// All of it into `out`.
@@ -134,9 +151,18 @@ fn video_type(p: &[u8]) -> Option<u8> {
     None
 }
 
-/// The picture of this stream is AV1: ffmpeg labels it "private data", which no other codec of
-/// the recorder is.
+/// Stream type of AV1 pictures: ffmpeg labels them "private data", which no other codec of the recorder is.
+pub const AV1_TYPE: u8 = 0x06;
+/// Stream type of HEVC pictures.
+pub const HEVC_TYPE: u8 = 0x24;
+
+/// The picture of this stream is AV1.
 pub fn is_av1(src: &Src) -> bool {
+    picture_type(src) == Some(AV1_TYPE)
+}
+
+/// Stream type of the picture of this stream (`AV1_TYPE`, `HEVC_TYPE`, 0x1b for H.264), from its first PMT.
+pub fn picture_type(src: &Src) -> Option<u8> {
     let (mut pmt, mut found, mut n) = (None, None, 0);
     let _ = src.packets(|p| {
         n += 1;
@@ -147,7 +173,7 @@ pub fn is_av1(src: &Src) -> bool {
         }
         Ok(found.is_none() && n < 500_000)
     });
-    found == Some(0x06)
+    found
 }
 
 /// `b` after `a`, in ticks; the clock wraps around.
@@ -556,6 +582,28 @@ mod tests {
         assert!(!complete(&[0x12, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]));
     }
 
+    /// Files opened before are read in full, and again, after they were deleted (a restart empties the
+    /// buffer while a clip is being saved).
+    #[test]
+    fn opened_files_outlive_their_names() {
+        let dir = std::env::temp_dir().join(format!("cliptool-av1-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data: Vec<Vec<u8>> = (0..3u8).map(|i| vec![0x47 + i; 3 * PKT * 4096 + 5]).collect();
+        let files: Vec<File> = data.iter().enumerate().map(|(i, d)| {
+            let p = dir.join(format!("seg_{i}.ts"));
+            std::fs::write(&p, d).unwrap();
+            File::open(&p).unwrap()
+        }).collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!dir.exists());
+        let src = Src::Open(files);
+        for _ in 0..2 {
+            let mut all = Vec::new();
+            src.copy_to(&mut all).unwrap();
+            assert!(all == data.concat());
+        }
+    }
+
     /// AV1 as the recorder writes it becomes an MP4 with every frame and all tracks, at the same
     /// times as H.264 does the usual way: from memory, from files, with sound that begins later
     /// or earlier, without sound, over the wrap of the clock.
@@ -568,6 +616,7 @@ mod tests {
         let ((ah, ac), (hh, hc)) = (chunks(&av1), chunks(&h264));
         assert_eq!((ac.len(), hc.len()), (6, 6), "keyframes at 0, 2, 4, 6, 8, 10 s");
         assert!(is_av1(&Src::Mem(ah.clone(), ac.clone())) && !is_av1(&Src::Mem(hh.clone(), hc.clone())));
+        assert_eq!(picture_type(&Src::Mem(hh.clone(), hc.clone())), Some(0x1b));
         let out = dir.join("out.mp4");
         // What the sound of a chunk is worth without its first packets: `drop` packets that are not video go.
         let late = |c: &[Arc<Vec<u8>>], drop: usize| -> Vec<Arc<Vec<u8>>> {

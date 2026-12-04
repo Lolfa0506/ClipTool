@@ -1,8 +1,8 @@
-//! Sound of the recording: game, voice chat and microphone, mixed to one 48 kHz stream.
+//! Sound of the recording: game, other apps (voice chat …) and microphone, mixed to one 48 kHz stream.
 //!
 //! Game sound comes either from the whole output device (WASAPI loopback: everything you hear)
-//! or, with audio_source "apps", only from the game's processes and the voice chat apps
-//! (process loopback, proc_audio.rs): music and browser stay out of the clip. The microphone
+//! or, with audio_source "apps", only from the game's processes and the apps of the settings
+//! (process loopback, proc_audio.rs, `Config::sound_apps`): the other ones stay out of the clip. The microphone
 //! can go through noise suppression (RNNoise, nnnoiseless).
 //!
 //! The mixer is driven by the wall clock: it always emits exactly 48000 frames per second, so
@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat};
+use windows::Win32::Media::Audio::IMMDeviceEnumerator;
 
 use crate::config::Config;
 use crate::proc_audio::ProcessCapture;
@@ -37,11 +38,17 @@ const AHEAD: usize = (RATE as usize) / 10;
 const SHORT: usize = (RATE as usize) / 200;
 /// A longer gap (the PC was asleep) is not mixed, only counted.
 const MAX_STEP: usize = RATE as usize / 2;
-/// How often it is checked whether a device is gone or back, and which voice chat apps run.
+/// How often it is checked whether a device is gone or back, and which apps of the settings run.
 const CHECK: Duration = Duration::from_secs(2);
 /// A device that cannot be opened is not tried again all the time.
 const RETRY: Duration = Duration::from_secs(20);
 const CHECK_APPS: Duration = Duration::from_secs(10);
+/// What a source may keep waiting for good, and over how many frames the least that waited is measured
+/// (see Level).
+const LEVEL: usize = (RATE as usize) * 25 / 1000;
+const WINDOW: usize = (RATE as usize) * 3;
+/// Weight of the centre and rear speakers in a stereo downmix (-3 dB).
+const SIDE: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 enum Piece {
     Sound(Instant, Vec<u8>),
@@ -225,19 +232,79 @@ struct Source {
     /// Name of the device, and whether it failed (unplugged, say).
     device: String,
     broken: Arc<AtomicBool>,
-    /// Process of a voice chat app.
+    /// Windows' default device, and how many devices there were, when it was opened (see `right_device`).
+    default_id: Option<String>,
+    devices: Option<u32>,
+    /// Process of the game or of an app of the settings.
     pid: u32,
+    /// When it was opened.
+    since: Instant,
+    level: Level,
     _stream: Option<cpal::Stream>,
     _capture: Option<ProcessCapture>,
     _test: Option<Arc<AtomicBool>>,
 }
 
-/// Take `n` frames from the ring into `dst` (added). See AHEAD and SHORT.
-fn take(q: &mut VecDeque<[f32; 2]>, dst: &mut [[f32; 2]], volume: f32) {
+impl Source {
+    fn new(ring: Ring, volume: f32, kind: Kind) -> Self {
+        Source {
+            ring,
+            volume,
+            kind,
+            device: String::new(),
+            broken: Arc::default(),
+            default_id: None,
+            devices: None,
+            pid: 0,
+            since: Instant::now(),
+            level: Level::default(),
+            _stream: None,
+            _capture: None,
+            _test: None,
+        }
+    }
+
+    /// A process capture that stopped by itself (the audio service restarted, say) while its process still
+    /// runs: it is opened again. (Not one that was opened just now: that would only stop again.)
+    fn stopped(&self) -> bool {
+        self._capture.as_ref().is_some_and(|c| !c.alive())
+            && self.since.elapsed() >= RETRY
+            && crate::games::process_alive(self.pid)
+    }
+}
+
+/// How much of a source keeps waiting. One that is ahead for good (it came back from a hiccup with all it
+/// had, or its clock is a little fast) would be late by that much all the time: what waited even at the
+/// least over WINDOW, above LEVEL, is dropped little by little (see `take`). Bursts (the big pieces of a
+/// Bluetooth device, say) are not touched: between them little waits.
+#[derive(Default)]
+struct Level {
+    /// The least that waited after a take in this window, and the frames taken in it.
+    low: usize,
+    taken: usize,
+    /// Frames still to drop.
+    drop: usize,
+}
+
+impl Level {
+    /// `left` frames wait after `taken` were taken.
+    fn note(&mut self, left: usize, taken: usize) {
+        self.low = if self.taken == 0 { left } else { self.low.min(left) };
+        self.taken += taken;
+        if self.taken >= WINDOW {
+            self.drop = self.low.saturating_sub(LEVEL);
+            self.taken = 0;
+        }
+    }
+}
+
+/// Take `n` frames from the ring into `dst` (added). See AHEAD, Level and SHORT.
+fn take(q: &mut VecDeque<[f32; 2]>, dst: &mut [[f32; 2]], volume: f32, level: &mut Level) {
     let n = dst.len().min(q.len());
     let (mid, last) = (n / 2, q.get(n.wrapping_sub(1)).copied());
     // One frame more than there is time for, as long as it is ahead: nobody hears that.
-    let skip = q.len() > dst.len() + AHEAD && n > 2;
+    // (And what waits for good, see Level: never below LEVEL.)
+    let skip = (q.len() > dst.len() + AHEAD || (level.drop > 0 && q.len() > dst.len() + LEVEL)) && n > 2;
     for (i, m) in dst[..n].iter_mut().enumerate() {
         let mut f = q.pop_front().unwrap_or_default();
         if skip && i == mid {
@@ -247,6 +314,9 @@ fn take(q: &mut VecDeque<[f32; 2]>, dst: &mut [[f32; 2]], volume: f32) {
         m[0] += f[0] * volume;
         m[1] += f[1] * volume;
     }
+    if skip {
+        level.drop = level.drop.saturating_sub(1);
+    }
     let missing = dst.len() - n;
     if let (Some(f), true) = (last, missing > 0 && missing <= SHORT) {
         for m in &mut dst[n..] {
@@ -254,21 +324,109 @@ fn take(q: &mut VecDeque<[f32; 2]>, dst: &mut [[f32; 2]], volume: f32) {
             m[1] += f[1] * volume;
         }
     }
+    level.note(q.len(), dst.len());
 }
 
 fn push(ring: &Ring, frames: &[[f32; 2]]) {
     let mut q = ring.lock().unwrap();
-    q.extend(frames.iter().copied());
+    q.extend(frames.iter().map(|f| [finite(f[0]), finite(f[1])]));
     if q.len() > MAX_BUFFER_FRAMES {
         let drop = q.len() - TRIM_TO_FRAMES;
         q.drain(..drop);
     }
 }
 
-fn to_stereo<T: Copy>(data: &[T], channels: usize, conv: impl Fn(T) -> f32) -> Vec<[f32; 2]> {
+/// Stereo frames from a device's samples (`surround`: its loopback, see `stereo`).
+fn to_stereo<T: Copy>(data: &[T], channels: usize, surround: bool, conv: impl Fn(T) -> f32) -> Vec<[f32; 2]> {
+    let mut f = [0f32; 8];
     data.chunks_exact(channels.max(1))
-        .map(|c| if channels == 1 { [conv(c[0]); 2] } else { [conv(c[0]), conv(c[1])] })
+        .map(|c| {
+            // (More channels than 7.1 have no layout that is known: the first two.)
+            let n = if c.len() > f.len() { 2 } else { c.len() };
+            for (x, &y) in f.iter_mut().zip(&c[..n]) {
+                *x = finite(conv(y));
+            }
+            stereo(&f[..n], surround)
+        })
         .collect()
+}
+
+/// One frame of a device as stereo. The loopback of a surround device (Windows' order: front left and right,
+/// centre, LFE, back left and right, side left and right; quad: front, back) keeps the centre and the rear,
+/// each at -3 dB, but not the LFE. Sound only in front stays as loud as it was (music or a call on a headset
+/// with 7.1 sound); where loud sound from all around adds up to more than full scale, it is bent smoothly
+/// below it (see `soft`) instead of clipping. Microphones (arrays too) give their first two channels, and so
+/// do layouts that are not clear (3, 5 or 7 channels).
+fn stereo(c: &[f32], surround: bool) -> [f32; 2] {
+    // What goes into each side besides its front channel.
+    let (left, right): (&[usize], &[usize]) = match (surround, c.len()) {
+        (true, 4) => (&[2], &[3]),
+        (true, 6) => (&[2, 4], &[2, 5]),
+        (true, 8) => (&[2, 4, 6], &[2, 5, 7]),
+        (_, 0) => return [0.0; 2],
+        (_, 1) => return [c[0]; 2],
+        _ => return [c[0], c[1]],
+    };
+    let side = |front: f32, more: &[usize]| soft(front + SIDE * more.iter().map(|&i| c[i]).sum::<f32>());
+    [side(c[0], left), side(c[1], right)]
+}
+
+/// Unchanged up to KNEE; above it bent smoothly towards full scale, never beyond it.
+fn soft(x: f32) -> f32 {
+    const KNEE: f32 = 0.9;
+    let a = x.abs();
+    if a <= KNEE {
+        x
+    } else {
+        (KNEE + (1.0 - KNEE) * ((a - KNEE) / (1.0 - KNEE)).tanh()).copysign(x)
+    }
+}
+
+/// A number that is none, or infinite (a broken driver or app): silence. ffmpeg's encoder would complain about
+/// it for the rest of the recording, and the noise suppression would not get over it.
+fn finite(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
+/// A microphone with two channels of which only one has sound (an audio interface with the microphone on its
+/// first input, say) would be heard on one side only, and with noise suppression at half the level: then that
+/// channel goes to both sides. The other one counts as without sound while it stays 40 dB below it.
+struct Pick {
+    /// Mean level of each channel, over about the last half second.
+    level: [f32; 2],
+    k: f32,
+    /// The channel that alone has sound.
+    only: Option<usize>,
+}
+
+impl Pick {
+    /// From here on it is sound, not only the noise of an input with nothing on it (about -50 dBFS).
+    const SOUND: f32 = 0.003;
+
+    fn new(rate: u32) -> Self {
+        Pick { level: [0.0; 2], k: 2.0 / rate.max(1) as f32, only: None }
+    }
+
+    fn apply(&mut self, frames: &mut [[f32; 2]]) {
+        for f in frames.iter() {
+            for (l, x) in self.level.iter_mut().zip(f) {
+                *l += (x.abs() - *l) * self.k;
+            }
+        }
+        let [a, b] = self.level;
+        self.only = match self.only {
+            // The other one has sound of its own (less than 20 dB below): both again.
+            Some(i) if self.level[1 - i] > Self::SOUND && self.level[1 - i] * 10.0 > self.level[i] => None,
+            None if a > Self::SOUND && b * 100.0 < a => Some(0),
+            None if b > Self::SOUND && a * 100.0 < b => Some(1),
+            only => only,
+        };
+        if let Some(i) = self.only {
+            for f in frames.iter_mut() {
+                f[1 - i] = f[i];
+            }
+        }
+    }
 }
 
 fn new_ring() -> Ring {
@@ -285,7 +443,11 @@ fn open_device(device: &Device, loopback: bool, volume: f32, kind: Kind, denoise
     let r = ring.clone();
     let mut rs = Resampler::new(rate);
     let mut dn = denoise.map(Denoiser::new);
-    let mut handle = move |frames: Vec<[f32; 2]>| {
+    let mut pick = (!loopback && channels > 1).then(|| Pick::new(rate));
+    let mut handle = move |mut frames: Vec<[f32; 2]>| {
+        if let Some(p) = pick.as_mut() {
+            p.apply(&mut frames);
+        }
         let mut out = Vec::with_capacity(frames.len() * 2);
         rs.process(&frames, &mut out);
         if let Some(d) = dn.as_mut() {
@@ -305,21 +467,29 @@ fn open_device(device: &Device, loopback: bool, volume: f32, kind: Kind, denoise
         }
     };
     let stream = match cfg.sample_format() {
-        SampleFormat::F32 => device.build_input_stream(&stream_cfg, move |d: &[f32], _: &_| handle(to_stereo(d, channels, |x| x)), err, None),
+        SampleFormat::F32 => device.build_input_stream(
+            &stream_cfg, move |d: &[f32], _: &_| handle(to_stereo(d, channels, loopback, |x| x)), err, None),
         SampleFormat::I16 => device.build_input_stream(
-            &stream_cfg, move |d: &[i16], _: &_| handle(to_stereo(d, channels, |x| x as f32 / 32768.0)), err, None),
+            &stream_cfg, move |d: &[i16], _: &_| handle(to_stereo(d, channels, loopback, |x| x as f32 / 32768.0)), err, None),
         SampleFormat::I32 => device.build_input_stream(
-            &stream_cfg, move |d: &[i32], _: &_| handle(to_stereo(d, channels, |x| x as f32 / 2_147_483_648.0)), err, None),
+            &stream_cfg, move |d: &[i32], _: &_| handle(to_stereo(d, channels, loopback, |x| x as f32 / 2_147_483_648.0)), err, None),
         other => return Err(format!("sample format {other:?} not supported")),
     }
     .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
-    log::info!("audio source {kind:?}: {} ({channels} ch, {rate} Hz){}", device.name().unwrap_or_default(),
-               if denoise.is_some() { ", noise suppression" } else { "" });
-    Ok(Source { ring, volume, kind, device: device.name().unwrap_or_default(), broken, pid: 0, _stream: Some(stream), _capture: None, _test: None })
+    let name = device.name().unwrap_or_default();
+    log::info!("audio source {kind:?}: {name} ({channels} ch, {rate} Hz){}", if denoise.is_some() { ", noise suppression" } else { "" });
+    Ok(Source {
+        device: name,
+        broken,
+        default_id: default_id(loopback),
+        devices: device_count(),
+        _stream: Some(stream),
+        ..Source::new(ring, volume, kind)
+    })
 }
 
-/// The sound of one process tree (game or voice chat app).
+/// The sound of one process tree (game or app of the settings).
 fn open_process(pid: u32, volume: f32, kind: Kind) -> Result<Source, String> {
     capture_process(pid, kind).map(|(ring, cap)| process_source(pid, volume, kind, ring, cap))
 }
@@ -333,7 +503,7 @@ fn capture_process(pid: u32, kind: Kind) -> Result<(Ring, ProcessCapture), Strin
 }
 
 fn process_source(pid: u32, volume: f32, kind: Kind, ring: Ring, cap: ProcessCapture) -> Source {
-    Source { ring, volume, kind, device: String::new(), broken: Arc::default(), pid, _stream: None, _capture: Some(cap), _test: None }
+    Source { pid, _capture: Some(cap), ..Source::new(ring, volume, kind) }
 }
 
 /// Test tone instead of a device (CLIPTOOL_TEST_AUDIO): game 440 Hz, voice 550 Hz, mic 660 Hz.
@@ -359,7 +529,7 @@ fn open_test(kind: Kind, volume: f32) -> Source {
             std::thread::sleep(Duration::from_millis(10));
         }
     });
-    Source { ring, volume, kind, device: String::new(), broken: Arc::default(), pid: 0, _stream: None, _capture: None, _test: Some(run) }
+    Source { _test: Some(run), ..Source::new(ring, volume, kind) }
 }
 
 fn find_device(name: &str, output: bool) -> Option<Device> {
@@ -377,23 +547,66 @@ fn find_device(name: &str, output: bool) -> Option<Device> {
     if output { host.default_output_device() } else { host.default_input_device() }
 }
 
-/// Is `name` the device that should be used now? (`wanted`: the one from the settings, "" = the
-/// default one of Windows.)
-fn right_device(name: &str, wanted: &str, output: bool) -> bool {
-    let host = cpal::default_host();
-    let fits = |n: &str| n == wanted || n.starts_with(wanted);
-    if !wanted.is_empty() {
-        if fits(name) {
-            return true;
+/// Windows' audio endpoints, asked directly: cpal only tells names, and asking for those may end the app (see
+/// `right_device`). COM as cpal sets it up on this thread, and given back again.
+fn endpoints<T>(ask: impl FnOnce(&IMMDeviceEnumerator) -> windows::core::Result<T>) -> Option<T> {
+    use windows::Win32::Media::Audio::MMDeviceEnumerator;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
+    unsafe {
+        // (A thread with the other kind of COM says RPC_E_CHANGED_MODE: usable all the same.)
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let answer = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL).and_then(|e| ask(&e));
+        if com.is_ok() {
+            CoUninitialize();
         }
-        // Not the one from the settings: is that one back? (Only names: asking each device what it can do takes long.)
-        let back = host.devices().is_ok_and(|mut ds| ds.any(|d| d.name().is_ok_and(|n| fits(&n))));
-        if back {
+        answer.ok()
+    }
+}
+
+/// Endpoint ID of Windows' default device for output or input (None: there is none).
+fn default_id(output: bool) -> Option<String> {
+    use windows::Win32::Media::Audio::{eCapture, eConsole, eRender};
+    use windows::Win32::System::Com::CoTaskMemFree;
+    endpoints(|e| unsafe {
+        let id = e.GetDefaultAudioEndpoint(if output { eRender } else { eCapture }, eConsole)?.GetId()?;
+        let text = id.to_string().ok();
+        CoTaskMemFree(Some(id.0 as *const std::ffi::c_void));
+        Ok(text)
+    })
+    .flatten()
+}
+
+/// How many devices there are (outputs and inputs that are plugged in and switched on).
+fn device_count() -> Option<u32> {
+    use windows::Win32::Media::Audio::{eAll, DEVICE_STATE_ACTIVE};
+    endpoints(|e| unsafe { e.EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE)?.GetCount() })
+}
+
+/// Is the source on the device that should be used now? (`wanted`: the one from the settings, "" = the default
+/// one of Windows.) Asked every 2 s, so without cpal's names: its `name()` ends the app when Windows cannot open
+/// a device's properties (panic = abort), and asking each device takes long. Whether the default device is
+/// another one now, its endpoint ID says; whether the one from the settings is back is asked (by name) only
+/// when devices came or went.
+fn right_device(s: &mut Source, wanted: &str, output: bool) -> bool {
+    let fits = |n: &str| n == wanted || n.starts_with(wanted);
+    if !wanted.is_empty() && fits(&s.device) {
+        return true;
+    }
+    // On the default device (none is wanted, or the wanted one was not there): still the default one?
+    if let Some(now) = default_id(output) {
+        if s.default_id.as_deref() != Some(now.as_str()) {
             return false;
         }
     }
-    let now = if output { host.default_output_device() } else { host.default_input_device() };
-    now.and_then(|d| d.name().ok()).is_none_or(|n| n == name)
+    if wanted.is_empty() {
+        return true;
+    }
+    let count = device_count();
+    if count == s.devices {
+        return true;
+    }
+    s.devices = count;
+    !cpal::default_host().devices().is_ok_and(|mut ds| ds.any(|d| d.name().is_ok_and(|n| fits(&n))))
 }
 
 /// The sound sources of a recording: opened, and opened again when a device was unplugged or another
@@ -403,7 +616,7 @@ struct Sources {
     apps: bool,
     game_pid: Option<u32>,
     list: Vec<Source>,
-    /// Voice chat apps that were opened meanwhile (opening takes a moment, the sound must not wait).
+    /// Apps of the settings (`set_sound_apps`) that were opened meanwhile (opening takes a moment, the sound must not wait).
     voices: (mpsc::Sender<(u32, Ring, ProcessCapture)>, mpsc::Receiver<(u32, Ring, ProcessCapture)>),
     /// Their processes, also those that could not be opened.
     tried: Vec<u32>,
@@ -435,11 +648,11 @@ impl Sources {
         s.open_game();
         s.open_mic();
         if s.wants_voices() {
-            for pid in voice_app_pids() {
+            for pid in app_pids(s.game_pid) {
                 s.tried.push(pid);
                 match open_process(pid, s.cfg.game_volume, Kind::Voice) {
                     Ok(v) => s.list.push(v),
-                    Err(e) => log::warn!("voice chat process {pid}: {e}"),
+                    Err(e) => log::warn!("app process {pid}: {e}"),
                 }
             }
         }
@@ -491,7 +704,7 @@ impl Sources {
         }
     }
 
-    /// Voice chat apps only next to a game's own sound (the device loopback has them already).
+    /// The apps only next to a game's own sound (the device loopback has them already).
     fn wants_voices(&self) -> bool {
         self.apps && self.list.iter().any(|s| s.kind == Kind::Game && s._capture.is_some())
     }
@@ -499,7 +712,11 @@ impl Sources {
     /// Every now and then: is everything still there?
     fn check(&mut self) {
         while let Ok((pid, ring, cap)) = self.voices.1.try_recv() {
-            self.list.push(process_source(pid, self.cfg.game_volume, Kind::Voice, ring, cap));
+            // (Not if the game's own sound gave way to the whole device's meanwhile: that has the apps. And not
+            // if the app was taken off the list or ended meanwhile.)
+            if self.wants_voices() && self.tried.contains(&pid) {
+                self.list.push(process_source(pid, self.cfg.game_volume, Kind::Voice, ring, cap));
+            }
         }
         if self.checked.elapsed() < CHECK {
             return;
@@ -514,8 +731,12 @@ impl Sources {
                 Kind::Mic => (self.cfg.mic_device.clone(), false),
                 _ => (self.cfg.game_audio_device.clone(), true),
             };
-            let fine = self.list.iter().find(|s| s.kind == kind).is_some_and(|s| {
-                s._capture.is_some() || (!s.broken.load(Ordering::SeqCst) && right_device(&s.device, &wanted, output))
+            let fine = self.list.iter_mut().find(|s| s.kind == kind).is_some_and(|s| {
+                if s._capture.is_some() {
+                    !s.stopped()
+                } else {
+                    !s.broken.load(Ordering::SeqCst) && right_device(s, &wanted, output)
+                }
             });
             if !fine {
                 let there = self.list.len();
@@ -527,11 +748,20 @@ impl Sources {
                 self.failed[i] = (!self.list.iter().any(|s| s.kind == kind)).then(Instant::now);
             }
         }
-        if self.checked_apps.elapsed() >= CHECK_APPS && self.wants_voices() {
+        if !self.wants_voices() {
+            // (The game's own sound could not be opened again, and the whole device has the apps already.)
+            self.list.retain(|s| s.kind != Kind::Voice);
+            self.tried.clear();
+        } else if self.checked_apps.elapsed() >= CHECK_APPS {
             self.checked_apps = Instant::now();
-            let now = voice_app_pids();
-            self.list.retain(|s| s.kind != Kind::Voice || now.contains(&s.pid));
-            self.tried.retain(|p| now.contains(p));
+            let now = app_pids(self.game_pid);
+            // A capture that stopped by itself is opened again, as long as its app runs.
+            let stopped: Vec<u32> = self.list.iter().filter(|s| s.kind == Kind::Voice && s.stopped()).map(|s| s.pid).collect();
+            for pid in &stopped {
+                log::info!("app process {pid}: its sound stopped, opening it again");
+            }
+            self.list.retain(|s| s.kind != Kind::Voice || (now.contains(&s.pid) && !stopped.contains(&s.pid)));
+            self.tried.retain(|p| now.contains(p) && !stopped.contains(p));
             for pid in now {
                 if self.tried.contains(&pid) {
                     continue;
@@ -542,19 +772,25 @@ impl Sources {
                     Ok((ring, cap)) => {
                         let _ = tx.send((pid, ring, cap));
                     }
-                    Err(e) => log::warn!("voice chat process {pid}: {e}"),
+                    Err(e) => log::warn!("app process {pid}: {e}"),
                 });
             }
         }
     }
 }
 
-/// Voice chat apps whose sound counts as voice chat: their root processes (the child processes
-/// that play the sound are part of the captured tree).
-pub fn voice_app_pids() -> Vec<u32> {
+/// The programs whose sound is in the clip besides the game (Config::sound_apps). The settings change it while a
+/// recording runs: it takes the new ones within CHECK_APPS.
+static SOUND_APPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn set_sound_apps(list: &[String]) {
+    *SOUND_APPS.lock().unwrap() = crate::config::clean_sound_apps(list);
+}
+
+/// All processes: (id, parent, exe file in lower case).
+fn processes() -> Vec<(u32, u32, String)> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
-    const APPS: [&str; 7] = ["discord.exe", "discordptb.exe", "discordcanary.exe", "ts3client_win64.exe", "teamspeak.exe", "mumble.exe", "guilded.exe"];
     let mut list: Vec<(u32, u32, String)> = Vec::new();
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return Vec::new() };
@@ -570,18 +806,117 @@ pub fn voice_app_pids() -> Vec<u32> {
         }
         let _ = CloseHandle(snap);
     }
-    let is_app = |name: &str| APPS.contains(&name);
+    list
+}
+
+/// The apps of the settings that run (`game`: the game's process): their root processes (the child processes
+/// that play the sound are part of the captured tree). Not ClipTool, not the game, and not a program the game
+/// was started from (a launcher): the game's sound is in its tree, it would be there twice.
+pub fn app_pids(game: Option<u32>) -> Vec<u32> {
+    let apps = SOUND_APPS.lock().unwrap().clone();
+    if apps.is_empty() {
+        return Vec::new();
+    }
+    roots(&processes(), &apps, game, started)
+}
+
+/// When process `pid` started (FILETIME), 0 if Windows does not say.
+fn started(pid: u32) -> u64 {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return 0 };
+        let (mut created, mut exited, mut kernel, mut user) =
+            (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let ok = GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(h);
+        if ok {
+            (created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64
+        } else {
+            0
+        }
+    }
+}
+
+/// `born`: when a process started (0: not known).
+fn roots(list: &[(u32, u32, String)], apps: &[String], game: Option<u32>, born: impl Fn(u32) -> u64) -> Vec<u32> {
+    let is_app = |name: &str| apps.iter().any(|a| a == name);
+    let entry = |pid: u32| list.iter().find(|(p, _, _)| *p == pid);
+    // `pid` and the processes above it (at most 64: ids are used again, parents can form a loop). Windows gives an
+    // ended process's id to new processes: a "parent" that started after its child is another process, the chain
+    // ends there (or a program whose starter has ended would count as a child of an unrelated one).
+    let chain = |pid: u32| {
+        let mut up = vec![pid];
+        while up.len() < 64 {
+            let child = up[up.len() - 1];
+            let Some(&(_, parent, _)) = entry(child) else { break };
+            if parent == 0 || up.contains(&parent) || entry(parent).is_none() {
+                break;
+            }
+            let (b_child, b_parent) = (born(child), born(parent));
+            if b_child != 0 && b_parent != 0 && b_parent > b_child {
+                break;
+            }
+            up.push(parent);
+        }
+        up
+    };
+    // The game and the processes above it.
+    let above: Vec<u32> = game.filter(|g| *g != 0).map(&chain).unwrap_or_default();
+    let me = std::process::id();
+    let captured = |pid: u32, name: &str| is_app(name) && pid != me && !above.contains(&pid);
     list.iter()
-        .filter(|(_, parent, name)| is_app(name) && !list.iter().any(|(p, _, n)| p == parent && is_app(n)))
+        .filter(|(pid, _, name)| {
+            // (Not below one that is captured, even through other programs: it is in that tree. A launcher of the
+            // game is not captured.)
+            captured(*pid, name)
+                && !chain(*pid)[1..].iter().any(|p| entry(*p).is_some_and(|(_, _, n)| captured(*p, n)))
+        })
         .map(|(pid, _, _)| *pid)
         .collect()
+}
+
+/// Programs that have sound open on an output device now (playing it or ready to): the settings page offers them
+/// for the clip. Exe files in lower case, without ClipTool, parts of Windows and the process `game` (its sound
+/// is in the clip anyway).
+pub fn playing_apps(game: Option<u32>) -> Vec<String> {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::{eRender, IAudioSessionControl2, IAudioSessionManager2, DEVICE_STATE_ACTIVE};
+    use windows::Win32::System::Com::CLSCTX_ALL;
+    let pids: Vec<u32> = endpoints(|e| unsafe {
+        let mut pids = Vec::new();
+        let devices = e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        for i in 0..devices.GetCount()? {
+            let Ok(manager) = devices.Item(i).and_then(|d| d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)) else { continue };
+            let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
+            for j in 0..sessions.GetCount().unwrap_or(0) {
+                let pid = sessions.GetSession(j).and_then(|s| s.cast::<IAudioSessionControl2>()).and_then(|s| s.GetProcessId());
+                pids.extend(pid.ok());
+            }
+        }
+        Ok(pids)
+    })
+    .unwrap_or_default();
+    let list = processes();
+    let me = std::process::id();
+    const NOT: [&str; 6] = ["cliptool.exe", "msedgewebview2.exe", "ffmpeg.exe", "svchost.exe", "audiodg.exe", "explorer.exe"];
+    let mut out: Vec<String> = Vec::new();
+    for pid in pids.into_iter().filter(|p| *p != 0 && *p != me && Some(*p) != game) {
+        if let Some((_, _, name)) = list.iter().find(|(p, _, _)| *p == pid) {
+            if !NOT.contains(&name.as_str()) && !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 pub fn enabled(cfg: &Config) -> bool {
     cfg.game_audio || cfg.mic
 }
 
-/// Game sound only from the game's processes (and voice chat apart), not the whole device.
+/// Game sound only from the game's processes (and the apps of the settings apart), not the whole device.
 pub fn app_sound(cfg: &Config) -> bool {
     cfg.game_audio && cfg.audio_source == "apps" && crate::proc_audio::supported()
 }
@@ -591,7 +926,7 @@ pub fn separate_tracks(cfg: &Config) -> bool {
     cfg.separate_tracks && cfg.game_audio && cfg.mic
 }
 
-/// Channels sent to ffmpeg: 2 (mix), 6 (mix, game, mic) or 8 (mix, game, mic, voice chat).
+/// Channels sent to ffmpeg: 2 (mix), 6 (mix, game, mic) or 8 (mix, game, mic, apps).
 pub fn channels(cfg: &Config) -> u32 {
     match (separate_tracks(cfg), app_sound(cfg)) {
         (false, _) => 2,
@@ -624,6 +959,11 @@ impl AudioMixer {
             .spawn(move || {
                 let channels = channels(&cfg) as usize;
                 let mut sources = Sources::open(cfg, game_pid, test);
+                // What the sources caught while the others were being opened is from before the start: it would
+                // stay late by that much.
+                for s in &sources.list {
+                    s.ring.lock().unwrap().clear();
+                }
                 let start = Instant::now();
                 let mut produced: u64 = 0;
                 let (mut game, mut voice, mut mic) = (Vec::new(), Vec::new(), Vec::new());
@@ -643,12 +983,12 @@ impl AudioMixer {
                         v.clear();
                         v.resize(n, [0f32; 2]);
                     }
-                    for s in &sources.list {
+                    for s in &mut sources.list {
                         let dst = match s.kind { Kind::Game => &mut game, Kind::Voice => &mut voice, Kind::Mic => &mut mic };
-                        take(&mut s.ring.lock().unwrap(), dst, s.volume);
+                        take(&mut s.ring.lock().unwrap(), dst, s.volume, &mut s.level);
                     }
                     let mut bytes = Vec::with_capacity(n * channels * 4);
-                    let mut put = |v: f32| bytes.extend_from_slice(&v.clamp(-1.0, 1.0).to_le_bytes());
+                    let mut put = |v: f32| bytes.extend_from_slice(&finite(v).clamp(-1.0, 1.0).to_le_bytes());
                     for i in 0..n {
                         put(game[i][0] + voice[i][0] + mic[i][0]);
                         put(game[i][1] + voice[i][1] + mic[i][1]);
@@ -684,8 +1024,12 @@ impl AudioMixer {
             .name("audio-write".into())
             .spawn(move || {
                 if outlet.run(STARTUP_SYNC, sink).is_err() {
-                    log::warn!("audio sink closed");
-                    run.store(false, Ordering::Relaxed);
+                    // (After `halt`, ffmpeg was ended on purpose.)
+                    if run.swap(false, Ordering::Relaxed) {
+                        log::warn!("audio sink closed");
+                    } else {
+                        log::debug!("audio sink closed after halt");
+                    }
                 }
             })
             .expect("spawn audio writer");
@@ -693,8 +1037,14 @@ impl AudioMixer {
         Self { running, threads: vec![mix, write] }
     }
 
-    pub fn stop(mut self) {
+    /// Let the threads end, without waiting for them: before ffmpeg is ended on purpose, so that its closed
+    /// input does not count as an error. `stop` waits for them.
+    pub fn halt(&self) {
         self.running.store(false, Ordering::Relaxed);
+    }
+
+    pub fn stop(mut self) {
+        self.halt();
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -704,6 +1054,54 @@ impl AudioMixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Which processes of the apps of the settings are captured.
+    #[test]
+    fn apps_of_the_settings() {
+        let apps: Vec<String> = ["discord.exe", "spotify.exe", "launcher.exe"].map(String::from).to_vec();
+        let p = |pid: u32, parent: u32, name: &str| (pid, parent, name.to_string());
+        let list = vec![
+            p(10, 1, "discord.exe"), p(11, 10, "discord.exe"), p(12, 10, "discord.exe"), p(20, 1, "spotify.exe"),
+            p(30, 1, "launcher.exe"), p(31, 30, "game.exe"), p(40, 1, "chrome.exe"), p(std::process::id(), 1, "spotify.exe"),
+        ];
+        let sorted = |mut v: Vec<u32>| { v.sort(); v };
+        let roots = |list: &[(u32, u32, String)], apps: &[String], game: Option<u32>| roots(list, apps, game, |_| 0);
+        // Not the child processes (in the captured tree already), not the game's launcher, not ClipTool itself.
+        assert_eq!(sorted(roots(&list, &apps, Some(31))), vec![10, 20]);
+        assert_eq!(sorted(roots(&list, &apps, None)), vec![10, 20, 30]);
+        assert!(roots(&list, &[], None).is_empty());
+        // A listed child of the game's launcher: the launcher is not captured, so the child is.
+        let steam = vec![p(50, 1, "steam.exe"), p(51, 50, "steamwebhelper.exe"), p(52, 50, "game.exe")];
+        let both: Vec<String> = ["steam.exe", "steamwebhelper.exe"].map(String::from).to_vec();
+        assert_eq!(roots(&steam, &both, Some(52)), vec![51]);
+        // Parents in a loop (process ids are used again) end all the same.
+        let looped = vec![p(5, 6, "a.exe"), p(6, 5, "b.exe")];
+        assert!(roots(&looped, &["a.exe".to_string()], Some(6)).is_empty());
+        // Below a captured one through a program that is not listed: in its tree already.
+        let deep = vec![p(60, 1, "discord.exe"), p(61, 60, "helper.exe"), p(62, 61, "spotify.exe")];
+        assert_eq!(roots(&deep, &apps, None), vec![60]);
+        // Windows gives ended processes' ids to new ones. Discord's starter (100) has ended, its id now belongs to
+        // a child of Discord (200): Discord is still captured, not taken for a child of its own child.
+        let times = |list: Vec<(u32, u32, String, u64)>| {
+            let born: Vec<(u32, u64)> = list.iter().map(|e| (e.0, e.3)).collect();
+            let list: Vec<(u32, u32, String)> = list.into_iter().map(|e| (e.0, e.1, e.2)).collect();
+            (list, move |pid: u32| born.iter().find(|b| b.0 == pid).map_or(0, |b| b.1))
+        };
+        let (list, born) = times(vec![(200, 100, "discord.exe".into(), 50), (100, 200, "discord.exe".into(), 60), (201, 200, "discord.exe".into(), 70)]);
+        assert_eq!(super::roots(&list, &apps, None, &born), vec![200]);
+        // The same for the game's ended starter: its id on a child of Discord does not make Discord a launcher.
+        let (list, born) = times(vec![
+            (10, 1, "discord.exe".into(), 5), (99, 10, "discord.exe".into(), 150), (31, 99, "game.exe".into(), 100),
+        ]);
+        assert_eq!(super::roots(&list, &apps, Some(31), &born), vec![10]);
+        // Not known when they started: as before.
+        assert!(super::roots(&list, &apps, Some(31), |_| 0).is_empty());
+        // Asking Windows: this process started before now, 0 for one that is not there.
+        assert!(started(std::process::id()) > 0 && started(0) == 0);
+        // Asking Windows works (what plays depends on the PC).
+        let playing = playing_apps(None);
+        assert!(playing.iter().all(|a| a == &a.to_lowercase() && a != "cliptool.exe"), "{playing:?}");
+    }
 
     fn rms(v: &[[f32; 2]]) -> f32 {
         (v.iter().map(|f| f[0] * f[0]).sum::<f32>() / v.len().max(1) as f32).sqrt()
@@ -760,6 +1158,7 @@ mod tests {
         // `ppm`: how much faster the device is. Ten minutes in steps of 10 ms.
         let drift = |ppm: f64, start: usize| {
             let mut q: VecDeque<[f32; 2]> = (0..start).map(|_| [0.5; 2]).collect();
+            let mut level = Level::default();
             let (mut given, mut zeros, mut most) = (0u64, 0usize, 0usize);
             for step in 1..=60_000u64 {
                 let due = (step as f64 * 480.0 * (1.0 + ppm / 1e6)) as u64;
@@ -768,7 +1167,7 @@ mod tests {
                 }
                 given = due;
                 let mut dst = vec![[0f32; 2]; 480];
-                take(&mut q, &mut dst, 1.0);
+                take(&mut q, &mut dst, 1.0, &mut level);
                 zeros += dst.iter().filter(|f| f[0] != 0.5).count();
                 most = most.max(q.len());
             }
@@ -782,16 +1181,205 @@ mod tests {
         assert!(zeros == 0 && most <= 11_100, "{zeros} {most}");
         // A source that says nothing is silent.
         let mut dst = vec![[0f32; 2]; 480];
-        take(&mut VecDeque::new(), &mut dst, 1.0);
+        take(&mut VecDeque::new(), &mut dst, 1.0, &mut Level::default());
         assert!(dst.iter().all(|f| *f == [0.0; 2]));
         // It stopped in the middle: the rest is silence, not a tone that stays.
         let mut q: VecDeque<[f32; 2]> = vec![[0.5; 2]; 100].into();
-        take(&mut q, &mut dst, 1.0);
+        take(&mut q, &mut dst, 1.0, &mut Level::default());
         assert!(dst[99] == [0.5; 2] && dst[100] == [0.0; 2]);
         // The volume counts, and what is there already stays.
         let mut dst = vec![[0.25f32; 2]; 4];
-        take(&mut vec![[0.5; 2]; 4].into(), &mut dst, 0.5);
+        take(&mut vec![[0.5; 2]; 4].into(), &mut dst, 0.5, &mut Level::default());
         assert_eq!(dst, vec![[0.5; 2]; 4]);
+    }
+
+    /// A source that waits for good (it came back from a hiccup with all it had) comes back to LEVEL, little by
+    /// little and without a gap; a device that delivers 100 ms at once loses nothing.
+    #[test]
+    fn a_source_that_waits_for_good_comes_back() {
+        // A minute in steps of 10 ms; every `every` steps the source delivers what is due. The frames carry their
+        // number (from 1): silence shows as 0, a dropped frame as a step of more than 1.
+        let run = |start: usize, every: usize| {
+            let mut q: VecDeque<[f32; 2]> = (1..=start).map(|i| [i as f32; 2]).collect();
+            let (mut next, mut level, mut out) = (start as f32 + 1.0, Level::default(), Vec::new());
+            for step in 0..6000 {
+                if step % every == 0 {
+                    for _ in 0..480 * every {
+                        q.push_back([next; 2]);
+                        next += 1.0;
+                    }
+                }
+                let mut dst = vec![[0f32; 2]; 480];
+                take(&mut q, &mut dst, 1.0, &mut level);
+                out.extend(dst.iter().map(|f| f[0]));
+            }
+            let gaps = out.iter().filter(|v| **v == 0.0).count();
+            assert!(out.windows(2).all(|w| w[1] > w[0]), "in order");
+            let dropped = (next as usize - 1 - q.len()) - out.len();
+            (q.len(), gaps, dropped)
+        };
+        // 80 ms ahead for good: back to LEVEL, without a gap.
+        assert_eq!(run(3840, 1), (LEVEL, 0, 3840 - LEVEL));
+        // 100 ms at once (a Bluetooth device, say): nothing is dropped.
+        assert_eq!(run(0, 10), (0, 0, 0));
+    }
+
+    /// The loopback of a surround device keeps the centre (voices) and the rear, not the LFE; sound only in front
+    /// stays as loud as it was, and nothing goes beyond full scale. Microphones give their first two channels, as
+    /// before.
+    #[test]
+    fn surround_into_stereo() {
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
+        // 5.1: front left and right, centre, LFE, back left and right.
+        assert!(near(stereo(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0], true), [SIDE, SIDE]), "the centre on both sides");
+        assert_eq!(stereo(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0], true), [0.0, 0.0], "no LFE");
+        assert!(near(stereo(&[0.0, 0.0, 0.0, 0.0, 0.0, 1.0], true), [0.0, SIDE]), "back right stays right");
+        // Only in front (music or a call): as loud as before, up to full scale.
+        for n in [4, 6, 8] {
+            let mut c = vec![0.0; n];
+            (c[0], c[1]) = (0.8, -0.6);
+            assert_eq!(stereo(&c, true), [0.8, -0.6], "{n} channels");
+            (c[0], c[1]) = (1.0, -1.0);
+            assert!(stereo(&c, true).iter().all(|x| (x.abs() - 1.0).abs() < 0.03), "{n} channels at full scale");
+        }
+        let mut seed = 7u32;
+        for n in [4, 6, 8] {
+            // All channels at full scale: just below full scale, not more.
+            assert!(stereo(&vec![1.0; n], true).iter().all(|x| *x > 0.97 && *x <= 1.0), "{n} channels");
+            for _ in 0..1000 {
+                let c: Vec<f32> = (0..n)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                        (seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+                    })
+                    .collect();
+                let [l, r] = stereo(&c, true);
+                assert!(l.abs() <= 1.0 && r.abs() <= 1.0, "{c:?}");
+            }
+        }
+        // Smooth: up to the knee the sum itself; above it rising more and more slowly, never beyond full scale.
+        assert_eq!((soft(0.9), soft(-0.5), soft(0.0)), (0.9, -0.5, 0.0));
+        let bent: Vec<f32> = (90..=300).map(|i| soft(i as f32 / 100.0)).collect();
+        assert!(bent.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] <= 0.01 + 1e-6) && bent.iter().all(|x| *x <= 1.0));
+        assert!(bent[..30].windows(2).all(|w| w[1] > w[0]), "still rising above the knee");
+        assert_eq!(soft(-2.0), -soft(2.0));
+        // 7.1 as 16 bit from the device: front left at half, the LFE at full scale.
+        let s = to_stereo(&[16384i16, 0, 0, 32767, 0, 0, 0, 0], 8, true, |x| x as f32 / 32768.0);
+        assert_eq!(s.len(), 1);
+        assert!(near(s[0], [0.5, 0.0]), "{s:?}");
+        // Microphones (arrays too) and layouts that are not clear: the first two channels.
+        assert_eq!(stereo(&[0.1, 0.2, 0.3, 0.4], false), [0.1, 0.2]);
+        assert_eq!(stereo(&[0.1, 0.2, 0.3], true), [0.1, 0.2]);
+        assert_eq!(stereo(&[0.5], true), [0.5, 0.5]);
+        assert_eq!(to_stereo(&[0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], 10, true, |x| x), vec![[0.1, 0.2]]);
+        assert_eq!(to_stereo(&[0.1f32, 0.2, 0.3, 0.4], 1, false, |x| x), vec![[0.1; 2], [0.2; 2], [0.3; 2], [0.4; 2]]);
+    }
+
+    /// Numbers that are none (a broken driver or app) become silence: before the noise suppression, and in the
+    /// recording.
+    #[test]
+    fn broken_numbers_become_silence() {
+        assert_eq!(to_stereo(&[f32::NAN, 0.5, f32::INFINITY, -0.25], 2, false, |x| x), vec![[0.0, 0.5], [0.0, -0.25]]);
+        let ring = new_ring();
+        push(&ring, &[[f32::NAN, f32::NEG_INFINITY], [0.1, 0.2]]);
+        assert_eq!(ring.lock().unwrap().iter().copied().collect::<Vec<_>>(), vec![[0.0, 0.0], [0.1, 0.2]]);
+        assert_eq!((finite(f32::NAN), finite(-0.5)), (0.0, -0.5));
+    }
+
+    /// A microphone whose second channel has nothing on it is heard on both sides; a stereo one stays stereo.
+    #[test]
+    fn a_microphone_with_one_live_channel() {
+        let tone = |i: usize| (i as f32 * 0.05).sin() * 0.1;
+        // A second in blocks of 10 ms, the channels at these levels; gives the last block.
+        let second = |p: &mut Pick, l: f32, r: f32| {
+            let mut last = Vec::new();
+            for b in 0..100 {
+                last = (0..480).map(|j| [tone(b * 480 + j) * l, tone(b * 480 + j) * r]).collect::<Vec<[f32; 2]>>();
+                p.apply(&mut last);
+            }
+            last
+        };
+        let both = |v: &[[f32; 2]]| v.iter().all(|f| f[0] == f[1]) && rms(v) > 0.05;
+        let mut p = Pick::new(48_000);
+        assert!(both(&second(&mut p, 1.0, 0.001)), "the left one on both sides");
+        // The right one gets sound of its own: stereo again.
+        assert!(second(&mut p, 1.0, 0.5).iter().all(|f| f[1] == f[0] * 0.5));
+        let mut p = Pick::new(48_000);
+        assert!(both(&second(&mut p, 0.0, 1.0)), "the right one on both sides");
+        let mut p = Pick::new(48_000);
+        assert!(second(&mut p, 1.0, 0.7).iter().all(|f| f[1] == f[0] * 0.7), "a stereo microphone stays stereo");
+        let mut p = Pick::new(48_000);
+        assert!(second(&mut p, 0.01, 0.0).iter().all(|f| f[1] == 0.0), "too quiet to tell");
+    }
+
+    /// Windows' own answer about the default devices, also on a thread with the other kind of COM.
+    #[test]
+    fn default_devices_by_id() {
+        fn ask() {
+            // (Where cpal sees a default device, Windows' own answer has one too.)
+            let host = cpal::default_host();
+            assert_eq!(default_id(true).is_some(), host.default_output_device().is_some());
+            assert_eq!(default_id(false).is_some(), host.default_input_device().is_some());
+            for (output, start) in [(true, "{0.0.0."), (false, "{0.0.1.")] {
+                if let Some(id) = default_id(output) {
+                    assert!(id.starts_with(start), "{id}");
+                    assert_eq!(default_id(output).as_deref(), Some(id.as_str()), "the same each time");
+                    assert!(device_count().is_some_and(|n| n >= 1));
+                }
+            }
+        }
+        ask();
+        std::thread::spawn(|| {
+            use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+            let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            ask();
+            if com.is_ok() {
+                unsafe { CoUninitialize() };
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Whether a source is on the device that should be used: by Windows' endpoint IDs; names only when devices
+    /// came or went.
+    #[test]
+    fn the_right_device() {
+        let mut s = Source::new(new_ring(), 1.0, Kind::Game);
+        s.device = "Headset (USB)".into();
+        assert!(right_device(&mut s, "Headset", true), "the one from the settings");
+        let Some(id) = default_id(true) else {
+            assert!(cpal::default_host().default_output_device().is_none());
+            return;
+        };
+        s.device = "Speakers".into();
+        s.default_id = Some(id.clone());
+        assert!(right_device(&mut s, "", true), "still the default one");
+        s.devices = device_count();
+        assert!(right_device(&mut s, "No such device here", true), "no device came or went: not asked");
+        s.devices = None;
+        assert!(right_device(&mut s, "No such device here", true), "asked by name: not there");
+        assert_eq!(s.devices, device_count(), "until devices come or go again");
+        s.default_id = Some("{0.0.0.00000000}.{gone}".into());
+        assert!(!right_device(&mut s, "", true), "the default device is another one now");
+    }
+
+    /// `halt` lets the threads end (before ffmpeg is ended on purpose), `stop` waits for them.
+    #[test]
+    fn halt_then_stop() {
+        let cfg = Config { game_audio: false, mic: false, ..Config::default() };
+        let got = Arc::new(AtomicUsize::new(0));
+        let g = got.clone();
+        let m = AudioMixer::start(&cfg, None, Box::new(move |d: &[u8]| {
+            g.fetch_add(d.len(), Ordering::SeqCst);
+            Ok(())
+        }));
+        std::thread::sleep(Duration::from_millis(300));
+        m.halt();
+        let t = Instant::now();
+        m.stop();
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(got.load(Ordering::SeqCst) > 0, "silence was written");
     }
 
     #[test]

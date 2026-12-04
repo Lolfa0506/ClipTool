@@ -21,6 +21,8 @@ pub(crate) struct Probe {
     pub fps: String,
     /// Sample rate of the first audio track.
     pub sample_rate: u32,
+    /// Codec of the pictures as ffmpeg names it: "h264", "hevc", "av1" ...
+    pub codec: String,
 }
 
 /// What work ends with that was told to stop (`util::stoppable`). The callers look for exactly this text.
@@ -102,6 +104,14 @@ pub(crate) fn probe(ffmpeg: &Path, path: &Path) -> Result<Probe, String> {
         .captures(&text)
         .map(|c| (c[1].parse().unwrap_or(1920), c[2].parse().unwrap_or(1080)))
         .unwrap_or((1920, 1080));
+    // A video from a phone may be stored lying on its side, with the angle to turn it by: ffmpeg turns its
+    // pictures upright when it decodes them, so they are as wide as the stored ones are high.
+    let rotation = text.split_once("Video: ").and_then(|(_, v)| {
+        let stream = v.split("Stream #").next().unwrap_or(v);
+        regex::Regex::new(r"(?i)display ?matrix: rotation of (-?\d+(?:\.\d+)?) degrees").unwrap().captures(stream)?[1].parse::<f64>().ok()
+    });
+    let (width, height) = if rotation.is_some_and(|r| (r / 90.0).round() as i64 % 2 != 0) { (height, width) } else { (width, height) };
+    let codec = regex::Regex::new(r"Video: (\w+)").unwrap().captures(&text).map(|c| c[1].to_string()).unwrap_or_default();
     let fps = regex::Regex::new(r"Video: .*?, (\d+(?:\.\d+)?) fps").unwrap()
         .captures(&text)
         .map(|c| c[1].to_string())
@@ -122,6 +132,7 @@ pub(crate) fn probe(ffmpeg: &Path, path: &Path) -> Result<Probe, String> {
         audio_tracks,
         fps,
         sample_rate,
+        codec,
     })
 }
 
@@ -208,6 +219,18 @@ pub fn discord(ffmpeg: &Path, family: &str, src: &Path, dst: &Path, limit: u64, 
     finish(dst, |tmp| discord_to(ffmpeg, family, src, tmp, limit, mark))
 }
 
+/// Picture size and frame rate (None: the one it has) of a Discord export with `video_k` kbit/s for its pictures.
+fn discord_size(p: &Probe, video_k: f64) -> (u32, u32, Option<u32>) {
+    // 480, 720 or 1080 on the short side, so a video in 9:16 gets as many pixels as one in 16:9; never more than it has.
+    let short = if video_k < 900.0 { 480 } else if video_k < 2500.0 { 720 } else { 1080 };
+    let short = short.min(p.width.min(p.height));
+    let long = |side: u32, other: u32| ((side as f64 * short as f64 / other.max(1) as f64).round() as u32 / 2 * 2).max(2);
+    let (width, height) = if p.width >= p.height { (long(p.width, p.height), short) } else { (short, long(p.height, p.width)) };
+    // 30 or 60 pictures per second, but not more than it has (more would only repeat them, 24 or 25 would judder).
+    let fps = if video_k < 1500.0 { 30 } else { 60 };
+    (width.max(2), height.max(2), faster(p, fps as f64).then_some(fps))
+}
+
 fn discord_to(ffmpeg: &Path, family: &str, src: &Path, dst: &Path, limit: u64, mark: Option<&Mark>) -> Result<(), String> {
     let p = probe(ffmpeg, src)?;
     let audio_k = 96.0;
@@ -218,11 +241,11 @@ fn discord_to(ffmpeg: &Path, family: &str, src: &Path, dst: &Path, limit: u64, m
     }
     let work = Work::new("Export")?;
     for _ in 0..3 {
-        let height = if video_k < 900.0 { 480 } else if video_k < 2500.0 { 720 } else { 1080 };
-        let height = height.min(p.height - p.height % 2);
-        let width = ((p.width as f64 * height as f64 / p.height.max(1) as f64).round() as u32 / 2 * 2).max(2);
-        let fps = if video_k < 1500.0 { 30 } else { 60 };
-        let chain = if faster(&p, fps as f64) { format!("fps={fps},scale=-2:{height}") } else { format!("scale=-2:{height},fps={fps}") };
+        let (width, height, fps) = discord_size(&p, video_k);
+        let chain = match fps {
+            Some(f) => format!("fps={f},scale={width}:{height}"),
+            None => format!("scale={width}:{height}"),
+        };
         let graph = watermark::complex(mark, &work.0, &chain, width, height)?;
         let mut args = s(&["-hide_banner", "-loglevel", "error", "-y"]);
         args.extend(input(src));
@@ -232,7 +255,7 @@ fn discord_to(ffmpeg: &Path, family: &str, src: &Path, dst: &Path, limit: u64, m
         args.push(path_arg(dst));
         run_in(ffmpeg, &args, Some(&work.0))?;
         let size = dst.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
-        log::info!("discord export: {} kbit/s, {height}p{fps} -> {size} bytes", video_k as u32);
+        log::info!("discord export: {} kbit/s, {width}x{height}, {} fps -> {size} bytes", video_k as u32, fps.map_or(p.fps.clone(), |f| f.to_string()));
         if size <= limit {
             return Ok(());
         }
@@ -415,6 +438,9 @@ fn shots_graph(shots: &[Shot], first: usize, room: bool, opts: &MontageOpts, fon
     let mut sound = n;
     for (i, shot) in shots.iter().enumerate() {
         let scaled = if shot.fast { format!("fps=60,{scaled},format=yuv420p,settb=AVTB") } else { format!("{scaled},fps=60,format=yuv420p,settb=AVTB") };
+        // Exactly as long as its sound (see below): pictures that end before the sound, as they may in a recording,
+        // would put the sound of every following clip late. The last picture stays for what is missing.
+        let scaled = format!("{scaled},tpad=stop=-1:stop_mode=clone,trim=end={:.6}", shot.dur);
         // The watermark goes on every clip that does not have it yet (not on the joined video,
         // which would put a second one on clips exported with it before).
         match opts.mark.filter(|_| !shot.marked) {
@@ -544,10 +570,11 @@ fn montage_to(ffmpeg: &Path, video_args: &[String], clips: &[PathBuf], dst: &Pat
     let room = has_room(&full);
     let overlaps: Vec<f64> = (1..full.len()).map(|i| transition_at(opts.transition, i).filter(|_| room).map(|t| t.1).unwrap_or(0.0)).collect();
     if let (true, Some(m)) = (opts.beat_sync, &opts.music) {
-        match crate::beats::analyze(ffmpeg, m) {
+        let total: f64 = full.iter().sum();
+        // (Not much more of the music than the montage can use: all of a long file would be in memory at once.)
+        match crate::beats::analyze_first(ffmpeg, m, (total + 2.0).max(60.0)) {
             Ok(b) if b.confidence >= crate::beats::MIN_CONFIDENCE => {
                 // The music loops: its beats again after every round.
-                let total: f64 = full.iter().sum();
                 let song = probe(ffmpeg, m).map(|p| p.duration).unwrap_or(total).max(1.0);
                 let mut beats = Vec::new();
                 let mut bars = Vec::new();
@@ -567,8 +594,10 @@ fn montage_to(ffmpeg: &Path, video_args: &[String], clips: &[PathBuf], dst: &Pat
             Err(e) => log::warn!("montage beats: {e}"),
         }
     }
+    // In whole pictures (60 per second), so that the pictures and the sound of every clip end at the same time.
     let shots: Vec<Shot> = probes.iter().enumerate()
-        .map(|(i, p)| Shot { dur: durations[i], audio: p.audio, marked: opts.marked.get(i).copied().unwrap_or(false), fast: faster(p, 60.0) })
+        .map(|(i, p)| Shot { dur: ((durations[i] * 60.0).round() / 60.0).max(1.0 / 60.0), audio: p.audio,
+                             marked: opts.marked.get(i).copied().unwrap_or(false), fast: faster(p, 60.0) })
         .collect();
     let skip: Vec<f64> = full.iter().zip(&durations).map(|(f, d)| f - d).collect();
     let plan = Plan { ffmpeg, video_args, clips, shots: &shots, skip: &skip, overlaps: &overlaps, opts, font: &font, pulses: &pulses, work: &work.0 };
@@ -942,10 +971,101 @@ mod tests {
         make(&ff, &src, &["-f", "lavfi", "-i", "testsrc2=s=322x182:r=60000/1001:d=2.5", "-f", "lavfi", "-i", "sine=r=44100:d=2.5", "-map", "0:v", "-map", "1:a",
                           "-map", "1:a", "-map", "1:a", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"]);
         let p = probe(&ff, &src).unwrap();
-        assert_eq!((p.width, p.height, p.audio, p.audio_tracks, p.fps.as_str(), p.sample_rate), (322, 182, true, 3, "59.94", 44100));
+        assert_eq!((p.width, p.height, p.audio, p.audio_tracks, p.fps.as_str(), p.sample_rate, p.codec.as_str()),
+                   (322, 182, true, 3, "59.94", 44100, "h264"));
         assert_eq!(Some(p.duration), media::probe_duration(&ff, &src));
         assert!((p.duration - 2.5).abs() < 0.1);
         assert!(probe(&ff, &dir.0.join("missing.mp4")).is_err());
+        let hevc = dir.0.join("hevc.mp4");
+        make(&ff, &hevc, &["-i", &src.to_string_lossy(), "-map", "0:v", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=none"]);
+        assert_eq!(probe(&ff, &hevc).unwrap().codec, "hevc");
+        // Stored lying on its side, as phones do: as high as it is shown, and exported that way.
+        for angle in ["90", "-90", "180"] {
+            let turned = dir.0.join(format!("turned{angle}.mp4"));
+            make(&ff, &turned, &["-display_rotation", angle, "-i", &src.to_string_lossy(), "-map", "0", "-c", "copy"]);
+            let p = probe(&ff, &turned).unwrap();
+            let want = if angle == "180" { (322, 182) } else { (182, 322) };
+            assert_eq!((p.width, p.height), want, "{angle}");
+            let out = dir.0.join(format!("discord{angle}.mp4"));
+            discord(&ff, "cpu", &turned, &out, 1_000_000, None).unwrap();
+            let q = probe(&ff, &out).unwrap();
+            assert_eq!((q.width, q.height), want, "{angle}");
+        }
+    }
+
+    #[test]
+    fn discord_sizes() {
+        let video = |width, height, fps: &str| Probe { duration: 30.0, width, height, audio: true, audio_tracks: 1, fps: fps.into(), sample_rate: 48000,
+                                                       codec: "h264".into() };
+        assert_eq!(discord_size(&video(1920, 1080, "60"), 3000.0), (1920, 1080, None));
+        assert_eq!(discord_size(&video(2560, 1440, "144"), 2000.0), (1280, 720, Some(60)));
+        assert_eq!(discord_size(&video(1920, 1080, "60"), 1000.0), (1280, 720, Some(30)));
+        // In 9:16 as many pixels as in 16:9.
+        assert_eq!(discord_size(&video(1080, 1920, "60"), 2000.0), (720, 1280, None));
+        assert_eq!(discord_size(&video(1080, 1920, "60"), 800.0), (480, 852, Some(30)));
+        // Never more pictures or pixels than it has.
+        assert_eq!(discord_size(&video(1920, 1080, "30"), 1600.0), (1280, 720, None));
+        assert_eq!(discord_size(&video(1920, 1080, "24"), 800.0), (852, 480, None));
+        assert_eq!(discord_size(&video(320, 180, "59.94"), 3000.0), (320, 180, None));
+    }
+
+    /// A zoom pulse makes the picture larger around its middle. Skipped without ffmpeg.
+    #[test]
+    fn zoom_pulses_keep_the_middle() {
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        let (w, h) = (320usize, 180usize);
+        let chain = zoom_pulses(&[1.0], w as u32, h as u32).unwrap();
+        // A white square around (49.5, 29.5) on black; picture 60 is the one at the pulse (1.06 times as large).
+        let out = hidden_command(&ff).args(["-v", "error", "-f", "lavfi", "-i",
+            &format!("color=c=black:s={w}x{h}:r=60:d=1.5,drawbox=x=40:y=20:w=20:h=20:color=white:t=fill,format=gray"),
+            "-filter_complex", &format!("[0:v]{chain}[v]"), "-map", "[v]", "-f", "rawvideo", "-pix_fmt", "gray", "-"]).output().unwrap().stdout;
+        assert_eq!(out.len(), 90 * w * h);
+        let centre = |n: usize| {
+            let lit: Vec<(f64, f64)> = out[n * w * h..(n + 1) * w * h].iter().enumerate().filter(|(_, v)| **v > 128)
+                .map(|(i, _)| ((i % w) as f64, (i / w) as f64)).collect();
+            (lit.iter().map(|p| p.0).sum::<f64>() / lit.len() as f64, lit.iter().map(|p| p.1).sum::<f64>() / lit.len() as f64)
+        };
+        assert_eq!(centre(0), (49.5, 29.5));
+        // Around the middle (159.5, 89.5) it is at (42.9, 25.9); from the top left corner it would be at (52.5, 31.3).
+        let (x, y) = centre(60);
+        assert!((x - 42.9).abs() < 1.0 && (y - 25.9).abs() < 1.0, "({x}, {y})");
+    }
+
+    /// Clips whose sound goes on a little longer than their pictures (as in a recording, here through MPEG-TS): the
+    /// sound of every clip still starts with its pictures, after hard cuts too, and nothing ends early. Skipped without ffmpeg.
+    #[test]
+    fn montage_stays_in_sync() {
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        let dir = Work::new("sync-test").unwrap();
+        // Dark and silent, or bright with a tone: 3 s of pictures, 3.3 s of sound.
+        let clip = |name: &str, color: &str, sound: &str| {
+            let ts = dir.0.join(format!("{name}.ts"));
+            make(&ff, &ts, &["-f", "lavfi", "-i", &format!("color=c={color}:s=160x90:r=60:d=3"), "-f", "lavfi", "-i", &format!("{sound}:d=3.3"),
+                             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-f", "mpegts"]);
+            let p = dir.0.join(format!("{name}.mp4"));
+            make(&ff, &p, &["-i", &ts.to_string_lossy(), "-map", "0", "-c", "copy"]);
+            p
+        };
+        let (dark, bright) = (clip("dark", "black", "anullsrc=r=48000:cl=stereo"), clip("bright", "white", "sine=f=440:r=48000"));
+        let args = s(&["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]);
+        for style in ["cut", "fade"] {
+            let dst = dir.0.join(format!("{style}.mp4"));
+            let clips = [dark.clone(), bright.clone(), dark.clone(), bright.clone()];
+            montage(&ff, &args, &clips, &dst, &MontageOpts { transition: style, size: (160, 90), ..Default::default() }).unwrap();
+            // For every 1/60 s: is the picture bright, is there sound.
+            let raw = |a: &[&str]| hidden_command(&ff).args(["-v", "error", "-i"]).arg(&dst).args(a).output().unwrap().stdout;
+            let pictures: Vec<bool> = raw(&["-map", "0:v", "-vf", "scale=8:8,format=gray", "-f", "rawvideo", "-"]).chunks(64)
+                .map(|f| f.iter().map(|v| *v as u32).sum::<u32>() > 64 * 8).collect();
+            let sound: Vec<bool> = raw(&["-map", "0:a", "-ac", "1", "-ar", "48000", "-f", "s16le", "-"]).chunks(1600)
+                .map(|w| w.chunks_exact(2).any(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs() > 60)).collect();
+            let starts = |v: &[bool]| -> Vec<usize> { (0..v.len()).filter(|&k| v[k] && (k == 0 || !v[k - 1])).collect() };
+            let (seen, heard) = (starts(&pictures), starts(&sound));
+            assert!(seen.len() == 2 && heard.len() == 2, "{style}: {seen:?} {heard:?}");
+            for (a, b) in seen.iter().zip(&heard) {
+                assert!(a.abs_diff(*b) <= 3, "{style}: pictures at {a}, sound at {b} (1/60 s)");
+            }
+            assert!(pictures.len().abs_diff(sound.len()) <= 3, "{style}: {} pictures, {} of sound", pictures.len(), sound.len());
+        }
     }
 
     /// Bringing the frame rate down before scaling gives the same pictures as after it. Skipped without ffmpeg.

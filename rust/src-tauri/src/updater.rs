@@ -70,16 +70,66 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     parse(candidate) > parse(current)
 }
 
+/// A look for a newer release that failed: why, and how long GitHub asked to wait before the next one (its limit
+/// of requests), if it said so.
+pub struct CheckFailed {
+    pub error: String,
+    pub wait: Option<Duration>,
+}
+
+impl From<String> for CheckFailed {
+    fn from(error: String) -> Self {
+        CheckFailed { error, wait: None }
+    }
+}
+
+impl From<&str> for CheckFailed {
+    fn from(error: &str) -> Self {
+        error.to_string().into()
+    }
+}
+
+/// When GitHub does not answer because of its limit of requests (403 or 429): wait "retry-after" seconds, or, when
+/// nothing is left of the limit, until "x-ratelimit-reset" (a unix time). `now`: unix time.
+fn limit_wait(status: u16, header: &dyn Fn(&str) -> Option<String>, now: u64) -> Option<Duration> {
+    if status != 403 && status != 429 {
+        return None;
+    }
+    let number = |name: &str| header(name).and_then(|v| v.trim().parse::<u64>().ok());
+    if let Some(secs) = number("retry-after") {
+        return Some(Duration::from_secs(secs));
+    }
+    match (number("x-ratelimit-remaining"), number("x-ratelimit-reset")) {
+        (Some(0), Some(reset)) => Some(Duration::from_secs(reset.saturating_sub(now))),
+        _ => None,
+    }
+}
+
+/// How long until the next look: 6 hours after one that worked. After `failed` failed ones in a row (no network
+/// yet after the start of Windows, GitHub busy) 5, 15, then 60 minutes, or as long as GitHub asked (`wait`), but
+/// never longer than 6 hours.
+pub fn next_look(failed: u32, wait: Option<Duration>) -> Duration {
+    const EVERY: Duration = Duration::from_secs(6 * 3600);
+    let Some(i) = (failed as usize).checked_sub(1) else { return EVERY };
+    let again = Duration::from_secs(60 * [5, 15, 60][i.min(2)]);
+    again.max(wait.unwrap_or_default()).min(EVERY)
+}
+
 /// The newest release if it is newer than this build.
-pub fn check() -> Result<Option<UpdateInfo>, String> {
+pub fn check() -> Result<Option<UpdateInfo>, CheckFailed> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let rel: Release = agent()
-        .get(&url)
-        .set("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| e.to_string())?
-        .into_json()
-        .map_err(|e| e.to_string())?;
+    let answer = agent().get(&url).set("Accept", "application/vnd.github+json").call().map_err(|e| {
+        let error = e.to_string();
+        let wait = match &e {
+            ureq::Error::Status(status, resp) => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                limit_wait(*status, &|name| resp.header(name).map(str::to_string), now)
+            }
+            ureq::Error::Transport(_) => None,
+        };
+        CheckFailed { error, wait }
+    })?;
+    let rel: Release = answer.into_json().map_err(|e| e.to_string())?;
     if rel.draft || rel.prerelease || !is_newer(&rel.tag_name, &current_version()) {
         return Ok(None);
     }
@@ -259,6 +309,46 @@ fn start_locked(path: &Path, lock: std::fs::File, args: &[&str]) -> Result<std::
     let child = std::process::Command::new(path).args(args).spawn().map_err(|e| e.to_string())?;
     std::mem::forget(lock); // and until ClipTool ends in any case
     Ok(child)
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::*;
+
+    #[test]
+    fn github_says_how_long_to_wait() {
+        let headers = |list: &'static [(&'static str, &'static str)]| {
+            move |name: &str| list.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string())
+        };
+        let now = 1_000_000;
+        // Out of requests: until the limit starts anew.
+        let out = headers(&[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1001800")]);
+        assert_eq!(limit_wait(403, &out, now), Some(Duration::from_secs(1800)));
+        assert_eq!(limit_wait(429, &out, now), Some(Duration::from_secs(1800)));
+        assert_eq!(limit_wait(403, &out, 1_002_000), Some(Duration::ZERO), "over already");
+        // "retry-after" counts first.
+        let after = headers(&[("retry-after", " 60 "), ("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1001800")]);
+        assert_eq!(limit_wait(403, &after, now), Some(Duration::from_secs(60)));
+        // Not the limit, or nothing said: the usual pause.
+        let left = headers(&[("x-ratelimit-remaining", "12"), ("x-ratelimit-reset", "1001800")]);
+        assert_eq!(limit_wait(403, &left, now), None);
+        assert_eq!(limit_wait(403, &headers(&[]), now), None);
+        assert_eq!(limit_wait(404, &out, now), None);
+        assert_eq!(limit_wait(500, &after, now), None);
+        assert_eq!(limit_wait(403, &headers(&[("retry-after", "soon")]), now), None);
+    }
+
+    #[test]
+    fn a_failed_look_is_tried_again_soon() {
+        let min = |m: u64| Duration::from_secs(60 * m);
+        assert_eq!(next_look(0, None), min(360));
+        assert_eq!(next_look(0, Some(min(30))), min(360), "worked: what GitHub said before does not count");
+        assert_eq!([1, 2, 3, 4, 100].map(|f| next_look(f, None)), [min(5), min(15), min(60), min(60), min(60)]);
+        // GitHub's limit: not before it starts anew, but at most the usual 6 hours.
+        assert_eq!(next_look(1, Some(min(42))), min(42));
+        assert_eq!(next_look(3, Some(min(1))), min(60));
+        assert_eq!(next_look(1, Some(min(10_000))), min(360));
+    }
 }
 
 #[cfg(test)]

@@ -189,11 +189,13 @@ fn edit_shift(trak: &[u8], movie_scale: u32, scale: u32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    // (The test program has no console in a release build: without `hidden_command` every ffmpeg opens a console
+    // window of its own, and now and then one of them ends with 0xC000013A before it is done.)
+    use crate::util::hidden_command;
 
     /// What ffmpeg itself says: the times of all keyframes.
     fn expected(ff: &Path, file: &Path) -> Vec<f64> {
-        let out = Command::new(ff).args(["-hide_banner", "-skip_frame", "nokey", "-i"]).arg(file)
+        let out = hidden_command(ff).args(["-hide_banner", "-skip_frame", "nokey", "-i"]).arg(file)
             .args(["-an", "-vf", "showinfo", "-fps_mode", "passthrough", "-f", "null", "-"]).output().unwrap();
         let re = regex::Regex::new(r"pts_time:([\d.]+)").unwrap();
         re.captures_iter(&String::from_utf8_lossy(&out.stderr)).map(|c| c[1].parse().unwrap()).collect()
@@ -206,7 +208,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let make = |name: &str, args: &[&str]| {
             let f = dir.join(name);
-            let o = Command::new(&ff)
+            let o = hidden_command(&ff)
                 .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=60:d=7", "-f", "lavfi", "-i", "sine=d=7"])
                 .args(args).arg(&f).output().unwrap();
             assert!(o.status.success(), "{name}: {} {}", o.status, String::from_utf8_lossy(&o.stderr));
@@ -220,7 +222,7 @@ mod tests {
         let uneven = make("uneven.mp4", &with(&["-force_key_frames", "0.5,1.7,4.25", "-g", "1000", "-sc_threshold", "0"]));
         let hevc = make("hevc.mp4", &["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=none:keyint=60", "-tag:v", "hvc1"]);
         let cut = dir.join("cut.mp4");
-        assert!(Command::new(&ff).args(["-v", "error", "-y", "-ss", "2.5", "-i"]).arg(&plain)
+        assert!(hidden_command(&ff).args(["-v", "error", "-y", "-ss", "2.5", "-i"]).arg(&plain)
             .args(["-c", "copy"]).arg(&cut).status().unwrap().success());
         for f in [&plain, &bframes, &uneven, &hevc, &cut] {
             let (got, want) = (read(f), expected(&ff, f));

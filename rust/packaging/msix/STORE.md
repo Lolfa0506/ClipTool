@@ -39,7 +39,7 @@ Diese Schritte kann nur der Kontoinhaber erledigen: Konto anlegen, Identität be
    - **Funktionen mit Begründung:** Bei `runFullTrust` den Text aus „Begründung für runFullTrust“ unten einfügen.
    - **Store-Eintrag (Deutsch und Englisch):** Texte von unten einfügen, PNG-Screenshots hochladen.
 6. **Absenden.** Die Prüfung dauert meist ein bis drei Tage.
-7. **Testen und freigeben.** Die Store-Version installieren und prüfen: Aufnahme (ohne gelben Rand um das Spiel, sobald Windows es ClipTool erlaubt hat), Ton vom Mikrofon, Sprachbefehl, Auto-Clips, Handy-App. Erst dann die Sichtbarkeit auf öffentlich stellen.
+7. **Testen und freigeben.** Die Store-Version installieren und prüfen: Aufnahme (ohne gelben Rand um das Spiel, sobald Windows es ClipTool erlaubt hat), Ton vom Mikrofon, Auto-Clips, Handy-App. Erst dann die Sichtbarkeit auf öffentlich stellen.
 
 Für ein Update der Store-Version: Version erhöhen, neues MSIX bauen und in einer neuen Einreichung hochladen.
 
@@ -56,8 +56,8 @@ ClipTool erkennt deine Spiele und nimmt im Hintergrund auf, auf der Grafikkarte 
 • In VALORANT, CS2 und League of Legends clippt ClipTool deine 3Ks, 4Ks und Aces von selbst
 • Marker-Hotkey: Stellen während des Spielens markieren und im Player direkt hinspringen
 • Highlights: ClipTool findet laute Momente und schlägt sie als Clip vor – in jedem Spiel
-• Sofort-Replay über dem Spiel, ganze Sessions aufnehmen, Sprachbefehl „Clip das“
-• Nur Spiel und Sprach-Chat im Clip: Musik und Browser bleiben draußen, jede Quelle auf Wunsch als eigene Tonspur
+• Sofort-Replay über dem Spiel und ganze Sessions aufnehmen
+• Du bestimmst, welche Apps im Clip zu hören sind: neben dem Spiel etwa Discord, Spotify oder der Browser – jede Quelle auf Wunsch als eigene Tonspur
 • Zuschneiden, Zeitlupe, Zoom, Text und automatische Untertitel (Spracherkennung auf deinem PC)
 • Export für Discord (unter 10 MB), TikTok und YouTube Shorts (9:16), GIF – auf Wunsch mit Wasserzeichen
 • Montagen mit Übergängen und Musik, Rückblick nach jedem Spiel, jeden Montag ein Best-of der Woche
@@ -78,8 +78,8 @@ ClipTool detects your games and records in the background, on the graphics card 
 • In VALORANT, CS2 and League of Legends ClipTool clips your 3Ks, 4Ks and aces by itself
 • Marker hotkey: mark moments while you play and jump straight to them in the player
 • Highlights: ClipTool finds loud moments and suggests them as clips – in every game
-• Instant replay over the game, whole-session recording, voice command "clip that"
-• Only the game and voice chat in the clip: music and browser stay out, each source on its own track if you like
+• Instant replay over the game and whole-session recording
+• You choose which apps are heard in the clip: besides the game, Discord, Spotify or your browser, say – each source on its own track if you like
 • Trim, slow motion, zoom, text and automatic subtitles (speech recognition on your PC)
 • Export for Discord (below 10 MB), TikTok and YouTube Shorts (9:16), GIF – with a watermark if you like
 • Montages with transitions and music, a recap after every game, a best-of of the week every Monday
