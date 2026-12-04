@@ -1,6 +1,7 @@
 //! Settings storage (JSON in %APPDATA%\ClipTool), same format as the Python version.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -52,6 +53,19 @@ pub fn clean_sound_apps(list: &[String]) -> Vec<String> {
             && !a.chars().any(|c| c.is_control() || "\\/:*?\"<>|".contains(c));
         if fine && !out.contains(&a) && out.len() < 100 {
             out.push(a);
+        }
+    }
+    out
+}
+
+/// How loud each app is in the clip: exe files as in `clean_sound_apps`, 0 (silent) to 2 (twice as loud).
+pub fn clean_sound_volumes(map: &BTreeMap<String, f32>) -> BTreeMap<String, f32> {
+    let mut out = BTreeMap::new();
+    for (exe, v) in map {
+        if let Some(exe) = clean_sound_apps(std::slice::from_ref(exe)).pop() {
+            if out.len() < 200 {
+                out.insert(exe, if v.is_finite() { v.clamp(0.0, 2.0) } else { 1.0 });
+            }
         }
     }
     out
@@ -162,6 +176,8 @@ pub struct Config {
     pub audio_source: String,
     /// With audio_source "apps": the programs (exe files, lower case) whose sound is in the clip besides the game.
     pub sound_apps: Vec<String>,
+    /// How loud an app is in the clip (exe file, 1.0: as it plays). Apps that are not in it are 1.0.
+    pub sound_volumes: BTreeMap<String, f32>,
     /// Microphone noise suppression: "off", "normal" or "strong".
     pub mic_denoise: String,
     // sessions, live stream, instant replay, share links
@@ -273,6 +289,7 @@ impl Default for Config {
             hdr_tonemap: true,
             audio_source: "apps".into(),
             sound_apps: DEFAULT_SOUND_APPS.map(String::from).to_vec(),
+            sound_volumes: BTreeMap::new(),
             mic_denoise: "normal".into(),
             hotkey_session: String::new(),
             session_auto: false,
@@ -322,6 +339,26 @@ mod tests {
         let mut c: Config = serde_json::from_str("{}").unwrap();
         c.fix_numbers();
         assert!(c.sound_apps.contains(&"discord.exe".to_string()), "older settings keep voice chat in the clip");
+        assert!(c.sound_volumes.is_empty());
+        let v: BTreeMap<String, f32> = [(" Spotify.EXE", 0.5), ("bad", 1.0), ("loud.exe", 9.0), ("nan.exe", f32::NAN), ("off.exe", -1.0)]
+            .map(|(k, v)| (k.to_string(), v)).into_iter().collect();
+        let want: BTreeMap<String, f32> = [("spotify.exe", 0.5), ("loud.exe", 2.0), ("nan.exe", 1.0), ("off.exe", 0.0)]
+            .map(|(k, v)| (k.to_string(), v)).into_iter().collect();
+        assert_eq!(clean_sound_volumes(&v), want);
+        // Older settings: the apps keep the game's volume.
+        let mut old: Config = serde_json::from_str(r#"{"game_volume": 0.4, "sound_apps": ["discord.exe", "spotify.exe"]}"#).unwrap();
+        old.adopt_app_volumes();
+        let kept: BTreeMap<String, f32> = [("discord.exe", 0.4), ("spotify.exe", 0.4)].map(|(k, v)| (k.to_string(), v)).into_iter().collect();
+        assert_eq!(old.sound_volumes, kept);
+        let mut loud: Config = serde_json::from_str(r#"{"game_volume": 3.0, "sound_apps": ["discord.exe"]}"#).unwrap();
+        loud.adopt_app_volumes();
+        assert_eq!(loud.sound_volumes.get("discord.exe"), Some(&2.0));
+        let mut same = Config::default();
+        same.adopt_app_volumes();
+        assert!(same.sound_volumes.is_empty(), "at 100 % nothing to keep");
+        // Moving a fader does not restart the recording (the buffer would be lost).
+        let d = Config::default();
+        assert!(!d.needs_restart(&Config { game_volume: 0.5, mic_volume: 1.5, sound_volumes: want, ..d.clone() }));
     }
 
     #[test]
@@ -408,6 +445,12 @@ impl Config {
     pub fn load() -> Self {
         match crate::util::load_json::<Config>(&config_file()) {
             crate::util::Loaded::Good(mut c) => {
+                let had_volumes = std::fs::read_to_string(config_file()).ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .is_some_and(|v| v.get("sound_volumes").is_some());
+                if !had_volumes {
+                    c.adopt_app_volumes();
+                }
                 let plain = c.open_secrets();
                 c.fix_hotkeys();
                 c.fix_numbers();
@@ -433,6 +476,15 @@ impl Config {
         }
     }
 
+    /// Settings from before the mixer: the apps in the clip were as loud as the game. They stay so, now with
+    /// faders of their own.
+    fn adopt_app_volumes(&mut self) {
+        if self.sound_volumes.is_empty() && self.game_volume.is_finite() && (self.game_volume - 1.0).abs() > 0.001 {
+            let v = self.game_volume.clamp(0.0, 2.0);
+            self.sound_volumes = self.sound_apps.iter().map(|a| (a.clone(), v)).collect();
+        }
+    }
+
     /// Numbers that would not work, or not end (from the page, or a file changed by hand).
     pub fn fix_numbers(&mut self) {
         self.fps = if self.fps == 0 { 60 } else { self.fps.clamp(10, 500) };
@@ -447,6 +499,7 @@ impl Config {
         }
         self.audio_bitrate_kbps = self.audio_bitrate_kbps.clamp(64, 512);
         self.sound_apps = clean_sound_apps(&self.sound_apps);
+        self.sound_volumes = clean_sound_volumes(&self.sound_volumes);
     }
 
     /// Hotkeys that came later with defaults (marker Alt+F5, replay Alt+F12): if the user already
@@ -505,7 +558,8 @@ impl Config {
         crate::util::write_atomic(&config_file(), serde_json::to_string_pretty(&file).unwrap_or_default().as_bytes())
     }
 
-    /// True if a change between `self` and `other` needs an ffmpeg restart.
+    /// True if a change between `self` and `other` needs an ffmpeg restart. (Not the volumes: a recording takes
+    /// them as they are, see audio::set_mix.)
     pub fn needs_restart(&self, other: &Config) -> bool {
         self.fps != other.fps
             || self.monitor != other.monitor
@@ -518,10 +572,8 @@ impl Config {
             || self.monitor_auto != other.monitor_auto
             || self.game_audio != other.game_audio
             || self.game_audio_device != other.game_audio_device
-            || self.game_volume != other.game_volume
             || self.mic != other.mic
             || self.mic_device != other.mic_device
-            || self.mic_volume != other.mic_volume
             || self.audio_bitrate_kbps != other.audio_bitrate_kbps
             || self.ffmpeg_path != other.ffmpeg_path
             || self.separate_tracks != other.separate_tracks

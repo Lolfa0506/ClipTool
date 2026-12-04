@@ -37,7 +37,7 @@ Clipping-App für Games unter Windows. ClipTool nimmt im Hintergrund auf, währe
 - **Ton getrennt:** Spiel und Stimme im Editor einzeln lauter oder leiser (bei getrennten Tonspuren).
 - **Automatische Untertitel:** Spracherkennung (whisper.cpp in FFmpeg) direkt auf dem PC; das Sprachmodell (148 MB) wird beim ersten Mal geladen.
 - **Puffer im Arbeitsspeicher:** Der Replay-Puffer liegt im RAM statt auf der SSD, wenn genug da ist.
-- **Ton pro App:** Du bestimmst, welche Apps im Clip zu hören sind: neben dem Spiel zum Beispiel Discord, Spotify oder der Browser. Alle anderen bleiben draußen. Auf Wunsch jede Quelle als eigene Tonspur.
+- **Ton pro App:** Im Mixer bestimmst du, welche Apps im Clip zu hören sind und wie laut: neben dem Spiel zum Beispiel Discord, Spotify oder der Browser, jede mit eigenem Regler und Pegelanzeige. Alle anderen bleiben draußen. Auf Wunsch jede Quelle als eigene Tonspur.
 - **Rauschfilter** fürs Mikrofon, **HDR** richtig aufgenommen, **Leistungsprofile** (Leistung, Ausgewogen, Qualität).
 - **Sessions:** Ganze Spiel-Sessions aufnehmen, per Knopf, Hotkey oder automatisch.
 - **Live-Stream** zu Twitch, YouTube oder einem eigenen Server, während die Clips weiterlaufen.

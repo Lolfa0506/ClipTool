@@ -227,8 +227,11 @@ enum Kind {
 
 struct Source {
     ring: Ring,
-    volume: f32,
     kind: Kind,
+    /// Exe file of an app of the settings (its volume, see Volumes).
+    exe: String,
+    /// The volume it had in the last block (a new one is faded to, see the mixer).
+    gain: Option<f32>,
     /// Name of the device, and whether it failed (unplugged, say).
     device: String,
     broken: Arc<AtomicBool>,
@@ -246,11 +249,12 @@ struct Source {
 }
 
 impl Source {
-    fn new(ring: Ring, volume: f32, kind: Kind) -> Self {
+    fn new(ring: Ring, kind: Kind) -> Self {
         Source {
             ring,
-            volume,
             kind,
+            exe: String::new(),
+            gain: None,
             device: String::new(),
             broken: Arc::default(),
             default_id: None,
@@ -434,7 +438,7 @@ fn new_ring() -> Ring {
 }
 
 /// A cpal device: output (loopback) or input (microphone, optionally denoised).
-fn open_device(device: &Device, loopback: bool, volume: f32, kind: Kind, denoise: Option<bool>) -> Result<Source, String> {
+fn open_device(device: &Device, loopback: bool, kind: Kind, denoise: Option<bool>) -> Result<Source, String> {
     let cfg = if loopback { device.default_output_config() } else { device.default_input_config() }
         .map_err(|e| e.to_string())?;
     let channels = cfg.channels() as usize;
@@ -485,13 +489,13 @@ fn open_device(device: &Device, loopback: bool, volume: f32, kind: Kind, denoise
         default_id: default_id(loopback),
         devices: device_count(),
         _stream: Some(stream),
-        ..Source::new(ring, volume, kind)
+        ..Source::new(ring, kind)
     })
 }
 
 /// The sound of one process tree (game or app of the settings).
-fn open_process(pid: u32, volume: f32, kind: Kind) -> Result<Source, String> {
-    capture_process(pid, kind).map(|(ring, cap)| process_source(pid, volume, kind, ring, cap))
+fn open_process(pid: u32, exe: String, kind: Kind) -> Result<Source, String> {
+    capture_process(pid, kind).map(|(ring, cap)| process_source(pid, exe, kind, ring, cap))
 }
 
 fn capture_process(pid: u32, kind: Kind) -> Result<(Ring, ProcessCapture), String> {
@@ -502,12 +506,12 @@ fn capture_process(pid: u32, kind: Kind) -> Result<(Ring, ProcessCapture), Strin
     Ok((ring, cap))
 }
 
-fn process_source(pid: u32, volume: f32, kind: Kind, ring: Ring, cap: ProcessCapture) -> Source {
-    Source { pid, _capture: Some(cap), ..Source::new(ring, volume, kind) }
+fn process_source(pid: u32, exe: String, kind: Kind, ring: Ring, cap: ProcessCapture) -> Source {
+    Source { pid, exe, _capture: Some(cap), ..Source::new(ring, kind) }
 }
 
 /// Test tone instead of a device (CLIPTOOL_TEST_AUDIO): game 440 Hz, voice 550 Hz, mic 660 Hz.
-fn open_test(kind: Kind, volume: f32) -> Source {
+fn open_test(kind: Kind) -> Source {
     let ring = new_ring();
     let r = ring.clone();
     let run = Arc::new(AtomicBool::new(true));
@@ -529,7 +533,7 @@ fn open_test(kind: Kind, volume: f32) -> Source {
             std::thread::sleep(Duration::from_millis(10));
         }
     });
-    Source { _test: Some(run), ..Source::new(ring, volume, kind) }
+    Source { _test: Some(run), ..Source::new(ring, kind) }
 }
 
 fn find_device(name: &str, output: bool) -> Option<Device> {
@@ -616,8 +620,9 @@ struct Sources {
     apps: bool,
     game_pid: Option<u32>,
     list: Vec<Source>,
-    /// Apps of the settings (`set_sound_apps`) that were opened meanwhile (opening takes a moment, the sound must not wait).
-    voices: (mpsc::Sender<(u32, Ring, ProcessCapture)>, mpsc::Receiver<(u32, Ring, ProcessCapture)>),
+    /// Apps of the settings (`set_mix`) that were opened meanwhile (opening takes a moment, the sound must not wait):
+    /// process, exe file.
+    voices: (mpsc::Sender<(u32, String, Ring, ProcessCapture)>, mpsc::Receiver<(u32, String, Ring, ProcessCapture)>),
     /// Their processes, also those that could not be opened.
     tried: Vec<u32>,
     checked: Instant,
@@ -635,22 +640,22 @@ impl Sources {
         let mut s = Sources { cfg, apps, game_pid, list: Vec::new(), voices: mpsc::channel(), tried: Vec::new(), checked: now, checked_apps: now, failed: [None; 2], told: false };
         if test {
             if s.cfg.game_audio {
-                s.list.push(open_test(Kind::Game, s.cfg.game_volume));
+                s.list.push(open_test(Kind::Game));
                 if apps {
-                    s.list.push(open_test(Kind::Voice, s.cfg.game_volume));
+                    s.list.push(Source { exe: "test.exe".into(), ..open_test(Kind::Voice) });
                 }
             }
             if s.cfg.mic {
-                s.list.push(open_test(Kind::Mic, s.cfg.mic_volume));
+                s.list.push(open_test(Kind::Mic));
             }
             return s;
         }
         s.open_game();
         s.open_mic();
         if s.wants_voices() {
-            for pid in app_pids(s.game_pid) {
+            for (pid, exe) in app_roots(s.game_pid) {
                 s.tried.push(pid);
-                match open_process(pid, s.cfg.game_volume, Kind::Voice) {
+                match open_process(pid, exe, Kind::Voice) {
                     Ok(v) => s.list.push(v),
                     Err(e) => log::warn!("app process {pid}: {e}"),
                 }
@@ -663,9 +668,8 @@ impl Sources {
         if !self.cfg.game_audio {
             return;
         }
-        let volume = self.cfg.game_volume;
         let game = match (self.apps, self.game_pid) {
-            (true, Some(pid)) => open_process(pid, volume, Kind::Game)
+            (true, Some(pid)) => open_process(pid, String::new(), Kind::Game)
                 .map_err(|e| log::warn!("game sound of process {pid}: {e}; using the whole device"))
                 .ok(),
             _ => None,
@@ -674,7 +678,7 @@ impl Sources {
         let game = game.or_else(|| {
             find_device(&self.cfg.game_audio_device, true)
                 .ok_or_else(|| "no output device".to_string())
-                .and_then(|d| open_device(&d, true, volume, Kind::Game, None))
+                .and_then(|d| open_device(&d, true, Kind::Game, None))
                 .map_err(|e| self.report("game audio", &e))
                 .ok()
         });
@@ -688,7 +692,7 @@ impl Sources {
         let denoise = match self.cfg.mic_denoise.as_str() { "strong" => Some(true), "normal" => Some(false), _ => None };
         let mic = find_device(&self.cfg.mic_device, false)
             .ok_or_else(|| "no microphone".to_string())
-            .and_then(|d| open_device(&d, false, self.cfg.mic_volume, Kind::Mic, denoise))
+            .and_then(|d| open_device(&d, false, Kind::Mic, denoise))
             .map_err(|e| match crate::mic::access() {
                 crate::mic::Access::Allowed => self.report("mic", &e),
                 // (The page shows what to do about it.)
@@ -711,11 +715,11 @@ impl Sources {
 
     /// Every now and then: is everything still there?
     fn check(&mut self) {
-        while let Ok((pid, ring, cap)) = self.voices.1.try_recv() {
+        while let Ok((pid, exe, ring, cap)) = self.voices.1.try_recv() {
             // (Not if the game's own sound gave way to the whole device's meanwhile: that has the apps. And not
             // if the app was taken off the list or ended meanwhile.)
             if self.wants_voices() && self.tried.contains(&pid) {
-                self.list.push(process_source(pid, self.cfg.game_volume, Kind::Voice, ring, cap));
+                self.list.push(process_source(pid, exe, Kind::Voice, ring, cap));
             }
         }
         if self.checked.elapsed() < CHECK {
@@ -754,7 +758,8 @@ impl Sources {
             self.tried.clear();
         } else if self.checked_apps.elapsed() >= CHECK_APPS {
             self.checked_apps = Instant::now();
-            let now = app_pids(self.game_pid);
+            let roots = app_roots(self.game_pid);
+            let now: Vec<u32> = roots.iter().map(|r| r.0).collect();
             // A capture that stopped by itself is opened again, as long as its app runs.
             let stopped: Vec<u32> = self.list.iter().filter(|s| s.kind == Kind::Voice && s.stopped()).map(|s| s.pid).collect();
             for pid in &stopped {
@@ -762,7 +767,7 @@ impl Sources {
             }
             self.list.retain(|s| s.kind != Kind::Voice || (now.contains(&s.pid) && !stopped.contains(&s.pid)));
             self.tried.retain(|p| now.contains(p) && !stopped.contains(p));
-            for pid in now {
+            for (pid, exe) in roots {
                 if self.tried.contains(&pid) {
                     continue;
                 }
@@ -770,7 +775,7 @@ impl Sources {
                 let tx = self.voices.0.clone();
                 std::thread::spawn(move || match capture_process(pid, Kind::Voice) {
                     Ok((ring, cap)) => {
-                        let _ = tx.send((pid, ring, cap));
+                        let _ = tx.send((pid, exe, ring, cap));
                     }
                     Err(e) => log::warn!("app process {pid}: {e}"),
                 });
@@ -783,8 +788,40 @@ impl Sources {
 /// recording runs: it takes the new ones within CHECK_APPS.
 static SOUND_APPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-pub fn set_sound_apps(list: &[String]) {
-    *SOUND_APPS.lock().unwrap() = crate::config::clean_sound_apps(list);
+/// How loud game, microphone and each app are in the clip (1.0: as they play).
+#[derive(Clone, Debug, PartialEq)]
+struct Volumes {
+    game: f32,
+    mic: f32,
+    apps: Vec<(String, f32)>,
+}
+
+impl Volumes {
+    fn of(cfg: &Config) -> Self {
+        let apps = crate::config::clean_sound_volumes(&cfg.sound_volumes).into_iter().collect();
+        let fine = |v: f32| if v.is_finite() { v.clamp(0.0, 4.0) } else { 1.0 };
+        Volumes { game: fine(cfg.game_volume), mic: fine(cfg.mic_volume), apps }
+    }
+
+    fn get(&self, kind: Kind, exe: &str) -> f32 {
+        match kind {
+            Kind::Game => self.game,
+            Kind::Mic => self.mic,
+            Kind::Voice => self.apps.iter().find(|(e, _)| e == exe).map_or(1.0, |a| a.1),
+        }
+    }
+}
+
+/// The volumes of the settings, and how often they were set: a recording takes new ones at once (a fader is not
+/// worth a restart, it would throw away the buffer).
+static VOLUMES: Mutex<Volumes> = Mutex::new(Volumes { game: 1.0, mic: 1.0, apps: Vec::new() });
+static VOLUMES_SET: AtomicUsize = AtomicUsize::new(0);
+
+/// The apps in the clip and the volumes of the settings, for the recordings now and later.
+pub fn set_mix(cfg: &Config) {
+    *SOUND_APPS.lock().unwrap() = crate::config::clean_sound_apps(&cfg.sound_apps);
+    *VOLUMES.lock().unwrap() = Volumes::of(cfg);
+    VOLUMES_SET.fetch_add(1, Ordering::SeqCst);
 }
 
 /// All processes: (id, parent, exe file in lower case).
@@ -812,12 +849,17 @@ fn processes() -> Vec<(u32, u32, String)> {
 /// The apps of the settings that run (`game`: the game's process): their root processes (the child processes
 /// that play the sound are part of the captured tree). Not ClipTool, not the game, and not a program the game
 /// was started from (a launcher): the game's sound is in its tree, it would be there twice.
-pub fn app_pids(game: Option<u32>) -> Vec<u32> {
+/// With their exe files.
+fn app_roots(game: Option<u32>) -> Vec<(u32, String)> {
     let apps = SOUND_APPS.lock().unwrap().clone();
     if apps.is_empty() {
         return Vec::new();
     }
-    roots(&processes(), &apps, game, started)
+    let list = processes();
+    roots(&list, &apps, game, started)
+        .into_iter()
+        .map(|pid| (pid, list.iter().find(|e| e.0 == pid).map(|e| e.2.clone()).unwrap_or_default()))
+        .collect()
 }
 
 /// When process `pid` started (FILETIME), 0 if Windows does not say.
@@ -912,6 +954,159 @@ pub fn playing_apps(game: Option<u32>) -> Vec<String> {
     out
 }
 
+/// The highest level of each channel (0 to 1).
+fn peak(frames: &[[f32; 2]]) -> [f32; 2] {
+    frames.iter().fold([0f32; 2], |p, f| [p[0].max(finite(f[0]).abs()), p[1].max(finite(f[1]).abs())])
+}
+
+/// Levels of the running recording since the page last asked (see `levels`).
+struct Live {
+    at: Option<Instant>,
+    game: [f32; 2],
+    mic: [f32; 2],
+    apps: Vec<(String, [f32; 2])>,
+}
+
+impl Live {
+    fn note(&mut self, kind: Kind, exe: &str, p: [f32; 2]) {
+        let up = |a: &mut [f32; 2]| *a = [a[0].max(p[0]), a[1].max(p[1])];
+        match kind {
+            Kind::Game => up(&mut self.game),
+            Kind::Mic => up(&mut self.mic),
+            Kind::Voice => match self.apps.iter_mut().find(|(e, _)| e == exe) {
+                Some((_, a)) => up(a),
+                None => self.apps.push((exe.to_string(), p)),
+            },
+        }
+    }
+}
+
+static LIVE: Mutex<Live> = Mutex::new(Live { at: None, game: [0.0; 2], mic: [0.0; 2], apps: Vec::new() });
+/// When the page last asked for the levels (ms after CLOCK, 0: never): only then the recording notes them.
+static WATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+fn clock_ms() -> u64 {
+    CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+fn watched() -> bool {
+    let w = WATCHED.load(Ordering::Relaxed);
+    w != 0 && clock_ms().saturating_sub(w) < 2000
+}
+
+/// Levels for the mixer of the settings page, each [left, right] from 0 to 1, before the volume.
+#[derive(serde::Serialize, Debug, Default)]
+pub struct Levels {
+    /// From the running recording (what goes into the clip), else from Windows' meters of the apps.
+    pub live: bool,
+    /// None: not known now (the microphone is only measured while recording).
+    pub game: Option<[f32; 2]>,
+    pub mic: Option<[f32; 2]>,
+    /// By exe file.
+    pub apps: std::collections::BTreeMap<String, [f32; 2]>,
+}
+
+/// `game`: process of the detected game; `whole`: the game's sound is everything you hear (audio_source "system", or
+/// no game detected).
+pub fn levels(game: Option<u32>, whole: bool) -> Levels {
+    WATCHED.store(clock_ms(), Ordering::Relaxed);
+    let mut out = Levels::default();
+    {
+        let mut l = LIVE.lock().unwrap();
+        if l.at.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) {
+            out.live = true;
+            out.game = Some(std::mem::take(&mut l.game));
+            out.mic = Some(std::mem::take(&mut l.mic));
+            out.apps = std::mem::take(&mut l.apps).into_iter().collect();
+        } else {
+            *l = Live { at: None, game: [0.0; 2], mic: [0.0; 2], apps: Vec::new() };
+        }
+    }
+    // The apps that are not recorded (not in the clip, or no recording), and the game without a recording.
+    let sessions = session_peaks();
+    let list = cached_processes();
+    let name = |pid: u32| list.iter().find(|e| e.0 == pid).map(|e| e.2.as_str());
+    let me = std::process::id();
+    let mut game_peak: Option<[f32; 2]> = None;
+    for (pid, p) in sessions {
+        if pid == 0 || pid == me {
+            continue;
+        }
+        if whole || game.is_some_and(|g| in_tree(&list, pid, g)) {
+            let g = game_peak.get_or_insert([0.0; 2]);
+            *g = [g[0].max(p[0]), g[1].max(p[1])];
+        }
+        if let Some(exe) = name(pid) {
+            if !out.live || !out.apps.contains_key(exe) {
+                let a = out.apps.entry(exe.to_string()).or_insert([0.0; 2]);
+                *a = [a[0].max(p[0]), a[1].max(p[1])];
+            }
+        }
+    }
+    if !out.live {
+        out.game = game_peak.or((whole || game.is_some()).then_some([0.0; 2]));
+    }
+    out
+}
+
+/// Is `pid` the process `root` or started by it (also through others)?
+fn in_tree(list: &[(u32, u32, String)], pid: u32, root: u32) -> bool {
+    let mut p = pid;
+    for _ in 0..64 {
+        if p == root {
+            return true;
+        }
+        match list.iter().find(|e| e.0 == p) {
+            Some(&(_, parent, _)) if parent != 0 && parent != p => p = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The process list, at most 2 s old (the page asks for levels many times a second).
+fn cached_processes() -> Vec<(u32, u32, String)> {
+    static CACHE: Mutex<Option<(Instant, Vec<(u32, u32, String)>)>> = Mutex::new(None);
+    let mut c = CACHE.lock().unwrap();
+    if !c.as_ref().is_some_and(|(t, _)| t.elapsed() < Duration::from_secs(2)) {
+        *c = Some((Instant::now(), processes()));
+    }
+    c.as_ref().map(|(_, l)| l.clone()).unwrap_or_default()
+}
+
+/// Windows' meter of every sound session on an output device: (process, [left, right] 0 to 1).
+fn session_peaks() -> Vec<(u32, [f32; 2])> {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+    use windows::Win32::Media::Audio::{eRender, IAudioSessionControl2, IAudioSessionManager2, DEVICE_STATE_ACTIVE};
+    use windows::Win32::System::Com::CLSCTX_ALL;
+    endpoints(|e| unsafe {
+        let mut out = Vec::new();
+        let devices = e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        for i in 0..devices.GetCount()? {
+            let Ok(manager) = devices.Item(i).and_then(|d| d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)) else { continue };
+            let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
+            for j in 0..sessions.GetCount().unwrap_or(0) {
+                let Ok(session) = sessions.GetSession(j) else { continue };
+                let Ok(pid) = session.cast::<IAudioSessionControl2>().and_then(|s| s.GetProcessId()) else { continue };
+                let Ok(meter) = session.cast::<IAudioMeterInformation>() else { continue };
+                let count = meter.GetMeteringChannelCount().unwrap_or(0) as usize;
+                let mut values = vec![0f32; count.clamp(1, 32)];
+                let p = if count >= 1 && meter.GetChannelsPeakValues(&mut values).is_ok() {
+                    [values[0], values[count.min(2) - 1]]
+                } else {
+                    let v = meter.GetPeakValue().unwrap_or(0.0);
+                    [v, v]
+                };
+                out.push((pid, [finite(p[0]).clamp(0.0, 1.0), finite(p[1]).clamp(0.0, 1.0)]));
+            }
+        }
+        Ok(out)
+    })
+    .unwrap_or_default()
+}
+
 pub fn enabled(cfg: &Config) -> bool {
     cfg.game_audio || cfg.mic
 }
@@ -958,6 +1153,10 @@ impl AudioMixer {
             .name("audio-mix".into())
             .spawn(move || {
                 let channels = channels(&cfg) as usize;
+                // (Set again by the settings while it runs. Also the first time: they may have been set after `cfg` was
+                // read, while the recording started. Not set at all in unit tests.)
+                let mut set = 0;
+                let mut volumes = Volumes::of(&cfg);
                 let mut sources = Sources::open(cfg, game_pid, test);
                 // What the sources caught while the others were being opened is from before the start: it would
                 // stay late by that much.
@@ -966,7 +1165,7 @@ impl AudioMixer {
                 }
                 let start = Instant::now();
                 let mut produced: u64 = 0;
-                let (mut game, mut voice, mut mic) = (Vec::new(), Vec::new(), Vec::new());
+                let (mut game, mut voice, mut mic, mut one) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 while run.load(Ordering::Relaxed) {
                     let target = (start.elapsed().as_secs_f64() * RATE as f64) as u64;
                     let mut n = (target - produced) as usize;
@@ -983,10 +1182,35 @@ impl AudioMixer {
                         v.clear();
                         v.resize(n, [0f32; 2]);
                     }
+                    if VOLUMES_SET.load(Ordering::SeqCst) != set {
+                        set = VOLUMES_SET.load(Ordering::SeqCst);
+                        volumes = VOLUMES.lock().unwrap().clone();
+                    }
+                    // The levels as the sources deliver them (before the volume: the page shows its faders on them).
+                    let mut live = watched().then(|| LIVE.lock().unwrap());
                     for s in &mut sources.list {
                         let dst = match s.kind { Kind::Game => &mut game, Kind::Voice => &mut voice, Kind::Mic => &mut mic };
-                        take(&mut s.ring.lock().unwrap(), dst, s.volume, &mut s.level);
+                        one.clear();
+                        one.resize(n, [0f32; 2]);
+                        take(&mut s.ring.lock().unwrap(), &mut one, 1.0, &mut s.level);
+                        // A new volume is faded to over the block: a jump would click.
+                        let volume = volumes.get(s.kind, &s.exe);
+                        let from = s.gain.unwrap_or(volume);
+                        s.gain = Some(volume);
+                        let step = (volume - from) / n as f32;
+                        for (i, (d, f)) in dst.iter_mut().zip(&one).enumerate() {
+                            let g = from + step * (i + 1) as f32;
+                            d[0] += f[0] * g;
+                            d[1] += f[1] * g;
+                        }
+                        if let Some(l) = live.as_mut() {
+                            l.note(s.kind, &s.exe, peak(&one));
+                        }
                     }
+                    if let Some(l) = live.as_mut() {
+                        l.at = Some(Instant::now());
+                    }
+                    drop(live);
                     let mut bytes = Vec::with_capacity(n * channels * 4);
                     let mut put = |v: f32| bytes.extend_from_slice(&finite(v).clamp(-1.0, 1.0).to_le_bytes());
                     for i in 0..n {
@@ -1054,6 +1278,36 @@ impl AudioMixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mixer's volumes and levels.
+    #[test]
+    fn volumes_and_levels() {
+        let cfg = Config {
+            game_volume: 0.5,
+            mic_volume: f32::NAN,
+            sound_volumes: [("discord.exe".to_string(), 0.25), ("loud.exe".to_string(), 7.0)].into_iter().collect(),
+            ..Config::default()
+        };
+        let v = Volumes::of(&cfg);
+        assert_eq!((v.get(Kind::Game, ""), v.get(Kind::Mic, "")), (0.5, 1.0));
+        assert_eq!((v.get(Kind::Voice, "discord.exe"), v.get(Kind::Voice, "loud.exe")), (0.25, 2.0));
+        assert_eq!(v.get(Kind::Voice, "spotify.exe"), 1.0, "an app without a volume: as it plays");
+        assert_eq!(peak(&[[0.5, -0.25], [-0.75, 0.1], [f32::NAN, 0.0]]), [0.75, 0.25]);
+        let mut l = Live { at: None, game: [0.0; 2], mic: [0.0; 2], apps: Vec::new() };
+        l.note(Kind::Voice, "a.exe", [0.1, 0.2]);
+        l.note(Kind::Voice, "a.exe", [0.3, 0.1]);
+        l.note(Kind::Game, "", [0.4, 0.4]);
+        assert_eq!((l.apps, l.game, l.mic), (vec![("a.exe".to_string(), [0.3, 0.2])], [0.4, 0.4], [0.0; 2]));
+        let list = vec![p3(10, 1, "game.exe"), p3(11, 10, "helper.exe"), p3(12, 1, "x.exe"), p3(13, 13, "self.exe")];
+        assert!(in_tree(&list, 10, 10) && in_tree(&list, 11, 10) && !in_tree(&list, 12, 10) && !in_tree(&list, 13, 10));
+        // Asking Windows: the game's level is known (everything you hear), the microphone's only while recording.
+        let lv = levels(None, true);
+        assert!(lv.game.is_some() && (lv.live || lv.mic.is_none()));
+    }
+
+    fn p3(pid: u32, parent: u32, name: &str) -> (u32, u32, String) {
+        (pid, parent, name.to_string())
+    }
 
     /// Which processes of the apps of the settings are captured.
     #[test]
@@ -1345,7 +1599,7 @@ mod tests {
     /// came or went.
     #[test]
     fn the_right_device() {
-        let mut s = Source::new(new_ring(), 1.0, Kind::Game);
+        let mut s = Source::new(new_ring(), Kind::Game);
         s.device = "Headset (USB)".into();
         assert!(right_device(&mut s, "Headset", true), "the one from the settings");
         let Some(id) = default_id(true) else {

@@ -409,6 +409,7 @@ const FORMATS = {
   day: (l) => new Intl.DateTimeFormat(l, { day: "numeric", month: "short", year: "numeric" }),
   month: (l) => new Intl.DateTimeFormat(l, { month: "long", year: "numeric" }),
   number: (l) => new Intl.NumberFormat(l),
+  db: (l) => new Intl.NumberFormat(l, { minimumFractionDigits: 1, maximumFractionDigits: 1 }),
   names: () => new Intl.Collator(),
 };
 const formats = {};
@@ -2196,8 +2197,8 @@ const sel = (id, opts, cls = "") => `<select id="${id}" class="${cls}">${opts.ma
 /** Toggle chips for the auto-clip categories of one game. */
 const chips = (game, opts) => `<div class="chips" data-game="${game}">${opts.map(([v, l]) =>
   `<button class="chip-opt" data-cat="${v}">${esc(l)}</button>`).join("")}</div>`;
-/** Apps whose sound can go into the clip: [name, exe files]. The first SOUND_APPS_SHOWN are always offered,
- * the others when they are chosen or have sound open now. */
+/** Apps whose sound can go into the clip: [name, exe files]. The mixer shows those that are in the clip, have sound
+ * open now (playing_apps) or were added with "+ App"; that one offers the others. */
 const SOUND_APPS = [
   ["Discord", ["discord.exe", "discordptb.exe", "discordcanary.exe"]], ["TeamSpeak", ["ts3client_win64.exe", "teamspeak.exe"]],
   ["Mumble", ["mumble.exe"]], ["Spotify", ["spotify.exe"]], ["Chrome", ["chrome.exe"]], ["Edge", ["msedge.exe"]],
@@ -2206,30 +2207,129 @@ const SOUND_APPS = [
   ["Zoom", ["zoom.exe"]], ["Telegram", ["telegram.exe"]], ["WhatsApp", ["whatsapp.exe", "whatsapp.root.exe"]],
   ["Apple Music", ["applemusic.exe"]], ["TIDAL", ["tidal.exe"]], ["Deezer", ["deezer.exe"]],
 ];
-const SOUND_APPS_SHOWN = 8;
 /** Programs that have sound open now (playing_apps), offered as well. */
 let playingApps = [];
-/** The chips of the apps in the clip, `chosen` (exe files) switched on. */
-function fillSoundApps(chosen) {
-  const box = $("#sound-apps");
-  if (!box) return;
-  const on = new Set(chosen), known = new Set(SOUND_APPS.flatMap(([, exes]) => exes));
-  const groups = SOUND_APPS.map(([name, exes], i) => [name, exes, i < SOUND_APPS_SHOWN]);
-  for (const exe of [...chosen, ...playingApps]) {
-    if (!known.has(exe)) { known.add(exe); groups.push([exe.replace(/\.exe$/i, ""), [exe], true]); }
-  }
-  box.innerHTML = groups.filter(([, exes, always]) => always || exes.some((e) => on.has(e) || playingApps.includes(e)))
-    .map(([name, exes]) => `<button class="chip-opt${exes.some((e) => on.has(e)) ? " on" : ""}" data-exes="${esc(exes.join("|"))}" title="${esc(exes.join(", "))}">${esc(name)}</button>`)
-    .join("");
-  soundAppsState();
+/** Exe files of the apps added to the mixer: they stay in it also when they are taken out of the clip again. */
+const mixerAdded = new Set();
+/** Fader position (0 … FADER) and volume (1: as it plays, at most 2, as in Rust): squared, so that the quiet end is
+ * not most of the way. 0 dB sits at 71 %. */
+const FADER = 1000;
+const faderToVol = (p) => Math.round(2 * (Math.min(FADER, Math.max(0, p)) / FADER) ** 2 * 1000) / 1000;
+const volToFader = (v) => Math.round(Math.sqrt(Math.min(2, Math.max(0, Number.isFinite(v) ? v : 1)) / 2) * FADER);
+function fmtDb(v) {
+  if (v <= 0.001) return "-\u221e dB";
+  const db = 20 * Math.log10(v), r = Math.abs(db) < 0.05 ? 0 : db;
+  return `${r > 0 ? "+" : ""}${format("db").format(r)} dB`;
 }
-/** The exe files of the chips that are on. */
-const chosenSoundApps = () => $$("#sound-apps .chip-opt.on").flatMap((b) => b.dataset.exes.split("|"));
-/** The choice only counts with "game and chosen apps": with "everything you hear", every app is in the clip. */
-function soundAppsState() {
-  const game = $("#game_audio").checked, apps = game && $("#audio_source").value === "apps";
-  $$("#sound-apps .chip-opt").forEach((b) => (b.disabled = !apps));
-  setHint("sound-apps-row", t(apps || !game ? "h_sound_apps" : "h_sound_apps_all"));
+/** The marks of the meters' scale (dB). Green up to -20 dB, yellow up to -9 dB, red above (as in OBS). */
+const DB_MARKS = [0, -6, -12, -18, -24, -30, -36, -42, -48, -54, -60];
+/** One channel strip of the mixer: state, name, dB, fader with stereo meter and scale, button for in or out of the clip. */
+function mixerStrip(kind, name, fader, attrs = "", tip = name) {
+  return `<div class="mx-strip" data-kind="${kind}"${attrs}><div class="mx-state"></div>` +
+    `<div class="mx-name" title="${esc(tip)}">${esc(name)}</div><div class="mx-db"></div>` +
+    `<div class="mx-body"><input type="range" class="mx-fader" min="0" max="${FADER}" step="1" ${fader} aria-label="${esc(t("mx_volume_of", { n: name }))}">` +
+    `<div class="mx-meter" aria-hidden="true">${'<div class="mx-bar"><i></i><b></b></div>'.repeat(2)}</div>` +
+    `<div class="mx-scale" aria-hidden="true">${DB_MARKS.map((d) => `<span style="top:${(-d / 60) * 100}%">${d}</span>`).join("")}</div></div>` +
+    `<button class="mx-mute" type="button"></button></div>`;
+}
+/** The mixer: game and microphone (their faders are game_volume and mic_volume), then the apps (fillSoundApps). */
+const mixer = () => `<div class="mixer" id="mixer"><div class="mx-strips">` +
+  mixerStrip("game", t("mx_game"), 'id="game_volume"') + mixerStrip("mic", t("s_mic"), 'id="mic_volume"') +
+  `<div class="mx-sep"></div><div id="mx-apps"></div></div><div class="mx-note hidden" id="mx-note"></div></div>`;
+/** The strips of the apps, `chosen` (exe files) in the clip. `keep`: fader positions that were moved and not applied stay. */
+function fillSoundApps(chosen, keep = false) {
+  const box = $("#mx-apps");
+  if (!box) return;
+  const vols = { ...((state.cfg && state.cfg.sound_volumes) || {}) };
+  if (keep) for (const s of box.querySelectorAll(".mx-strip")) for (const e of s.dataset.exes.split("|")) vols[e] = faderToVol(+s.querySelector(".mx-fader").value);
+  const on = new Set(chosen), known = new Set(SOUND_APPS.flatMap(([, exes]) => exes));
+  const groups = SOUND_APPS.map(([name, exes]) => [name, exes]);
+  for (const exe of [...chosen, ...playingApps, ...mixerAdded]) {
+    if (!known.has(exe)) { known.add(exe); groups.push([exe.replace(/\.exe$/i, ""), [exe]]); }
+  }
+  const shown = ([, exes]) => exes.some((e) => on.has(e) || playingApps.includes(e) || mixerAdded.has(e));
+  const volume = (exes) => { const e = exes.find((x) => Number.isFinite(vols[x])); return e ? vols[e] : 1; };
+  const add = groups.filter((g) => !shown(g));
+  box.innerHTML = groups.filter(shown).map(([name, exes]) =>
+    mixerStrip("app", name, `value="${volToFader(volume(exes))}"`, ` data-exes="${esc(exes.join("|"))}"`, exes.join(", "))).join("") +
+    (add.length ? `<label class="mx-add" title="${esc(t("mx_add"))}"><i>&#xE710;</i><span>${esc(t("mx_add"))}</span>` +
+      `<select id="mx-add-select" aria-label="${esc(t("mx_add"))}"><option value="">${esc(t("mx_add"))}</option>` +
+      add.map(([name, exes]) => `<option value="${esc(exes.join("|"))}">${esc(name)}</option>`).join("") + `</select></label>` : "");
+  for (const s of box.querySelectorAll(".mx-strip")) s.classList.toggle("on", s.dataset.exes.split("|").some((e) => on.has(e)));
+  mixerState();
+}
+/** The exe files of the apps in the clip. */
+const chosenSoundApps = () => $$("#mx-apps .mx-strip.on").flatMap((s) => s.dataset.exes.split("|"));
+/** The volumes of the apps: those of the mixer, and those of the settings for apps it does not show. 1 is not written. */
+function mixerVolumes() {
+  const out = { ...((state.cfg && state.cfg.sound_volumes) || {}) };
+  for (const s of $$("#mx-apps .mx-strip")) {
+    const v = faderToVol(+s.querySelector(".mx-fader").value);
+    for (const e of s.dataset.exes.split("|")) { if (v === 1) delete out[e]; else out[e] = v; }
+  }
+  return Object.fromEntries(Object.entries(out).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+}
+/** States of the strips. The choice of apps only counts with "game and chosen apps": with "everything you hear" every app is
+ * in the clip (as loud as the game), without game sound none is. */
+function mixerState() {
+  const game = $("#game_audio").checked, mic = $("#mic").checked, apps = game && $("#audio_source").value === "apps";
+  for (const s of $$("#mixer .mx-strip")) {
+    const kind = s.dataset.kind, f = s.querySelector(".mx-fader"), b = s.querySelector(".mx-mute");
+    const on = kind === "game" ? game : kind === "mic" ? mic : s.classList.contains("on");
+    const usable = kind !== "app" || apps, inClip = usable ? on : game;
+    s.classList.toggle("muted", !inClip);
+    s.classList.toggle("off", !usable);
+    setText(s.querySelector(".mx-state"), t(inClip ? "mx_in" : "mx_out"));
+    b.disabled = f.disabled = !usable;
+    setHtml(b, `<i>${inClip ? "&#xE767;" : "&#xE74F;"}</i>`);
+    setTitle(b, usable ? t(on ? "mx_take_out" : "mx_take_in") : "");
+    b.setAttribute("aria-label", t(on ? "mx_take_out" : "mx_take_in"));
+    b.setAttribute("aria-pressed", String(!on));
+    const v = faderToVol(+f.value);
+    setText(s.querySelector(".mx-db"), fmtDb(v));
+    setTitle(f, `${Math.round(v * 100)} % \u00b7 ${t("mx_reset")}`);
+  }
+  setHint("mixer-row", t(apps || !game ? "h_mixer" : "h_mixer_all"));
+}
+/** The meters while the mixer is on screen: audio_levels gives the levels before the faders, they are applied here. */
+const meters = new WeakMap();
+let levelsPolling = false;
+async function pollLevels() {
+  const m = $("#mixer");
+  if (!m || m.offsetParent === null || document.hidden) return setTimeout(pollLevels, 400);
+  let lv = null;
+  try { lv = await invoke("audio_levels"); } catch { /* (silence) */ }
+  showLevels(lv);
+  setTimeout(pollLevels, 60);
+}
+function showLevels(lv) {
+  const now = performance.now();
+  for (const s of $$("#mixer .mx-strip")) {
+    const kind = s.dataset.kind;
+    let raw = null;
+    if (lv && kind !== "app") raw = lv[kind] || null;
+    else if (lv) raw = s.dataset.exes.split("|").reduce((p, e) => (lv.apps[e] ? [Math.max(p[0], lv.apps[e][0]), Math.max(p[1], lv.apps[e][1])] : p), [0, 0]);
+    s.classList.toggle("idle", !raw);
+    const gain = faderToVol(+s.querySelector(".mx-fader").value);
+    const st = meters.get(s) || { at: now, d: [0, 0], h: [0, 0], ht: [0, 0] };
+    const dt = Math.min(0.5, (now - st.at) / 1000);
+    st.at = now;
+    s.querySelectorAll(".mx-bar").forEach((bar, i) => {
+      const x = raw ? (Number(raw[i]) || 0) * gain : 0;
+      const f = x > 0 ? Math.min(1, Math.max(0, (20 * Math.log10(x) + 60) / 60)) : 0;
+      st.d[i] = Math.max(f, st.d[i] - dt * 0.5); // (falls 30 dB a second)
+      if (f >= st.h[i]) { st.h[i] = f; st.ht[i] = now; } else if (now - st.ht[i] > 1500) st.h[i] = Math.max(f, st.h[i] - dt * 0.5);
+      bar.style.setProperty("--l", st.d[i].toFixed(3));
+      bar.style.setProperty("--h", st.h[i].toFixed(3));
+    });
+    meters.set(s, st);
+  }
+  const note = $("#mx-note");
+  if (note) {
+    const show = !!lv && !lv.live && $("#mic").checked;
+    note.classList.toggle("hidden", !show);
+    setText(note, show ? t("mx_note") : "");
+  }
 }
 /** Pages of the settings: [id, icon]. Their texts are "sec_" + id. */
 const SECTIONS = [["general", "&#xE713;"], ["capture", "&#xE714;"], ["auto", "&#xE945;"], ["video", "&#xE7F4;"], ["audio", "&#xE767;"],
@@ -2255,7 +2355,7 @@ const refreshSettings = oneAtATime(async () => {
   fillDevices();
   if (apps) {
     playingApps = apps;
-    fillSoundApps(chosenSoundApps()); // (keeps what was switched meanwhile)
+    fillSoundApps(chosenSoundApps(), true); // (keeps what was switched or moved meanwhile)
   }
   updateLabels();
   const late = unsavedSettings() || state.cfg !== shown; // edited or applied in the meantime
@@ -2378,15 +2478,13 @@ function buildSettings() {
     section("audio", group(t("g_audio"), [
       row(t("s_game"), t("h_game"), sw("game_audio")),
       row(t("s_audio_source"), t("h_audio_source"), sel("audio_source", [["apps", t("as_apps")], ["system", t("as_system")]]), "audio-source-row"),
-      row(t("s_sound_apps"), t("h_sound_apps"), `<div class="chips" id="sound-apps"></div>`, "sound-apps-row"),
       row(t("s_out"), "", sel("game_audio_device", deviceOptions(0, cfg.game_audio_device)), "out-device-row"),
-      row(t("s_vol"), "", `<span class="muted" id="game_volume-label"></span><input type="range" id="game_volume" min="0" max="200">`),
       row(t("s_mic"), "", sw("mic"), "mic-row"),
       row(t("s_mic_dev"), "", sel("mic_device", deviceOptions(1, cfg.mic_device))),
-      row(t("s_vol"), "", `<span class="muted" id="mic_volume-label"></span><input type="range" id="mic_volume" min="0" max="200">`),
       row(t("s_denoise"), t("h_denoise"), sel("mic_denoise", [["off", t("dn_off")], ["normal", t("dn_normal")], ["strong", t("dn_strong")]], "narrow")),
       row(t("s_tracks"), t("h_tracks3"), sw("separate_tracks")),
-    ])) +
+    ]) +
+    group(t("g_mixer"), [row(t("s_mixer"), t("h_mixer"), mixer(), "mixer-row")])) +
     section("stream", group(t("g_stream"), [
       row(t("s_stream_service"), "", sel("stream_service", [["twitch", "Twitch"], ["youtube", "YouTube"], ["custom", t("stream_custom")]], "mid")),
       row(t("s_stream_server"), t("h_stream_server"), `<input id="stream_server" class="path" placeholder="rtmp://…" spellcheck="false">`, "stream-server-row"),
@@ -2458,13 +2556,38 @@ function buildSettings() {
   $("#logs").onclick = () => invoke("clip_action", { action: "logs", path: "" });
   for (const id of Object.keys(hotkeys)) $(`#${id}`).onclick = () => captureHotkey(id);
   $$("#settings-groups .chips[data-game] .chip-opt").forEach((b) => (b.onclick = () => { b.classList.toggle("on"); setDirty(true); }));
-  // (Its chips are made anew when the list of programs with sound changes.)
-  $("#sound-apps").onclick = (e) => {
-    const b = e.target.closest(".chip-opt");
+  // In or out of the clip. (The strips of the apps are made anew when the list of programs with sound changes.)
+  $("#mixer").onclick = (e) => {
+    const b = e.target.closest(".mx-mute");
     if (!b || b.disabled) return;
-    b.classList.toggle("on");
-    setDirty(true);
+    const s = b.closest(".mx-strip");
+    if (s.dataset.kind === "app") {
+      for (const x of s.dataset.exes.split("|")) mixerAdded.add(x); // (stays in the mixer when it is out of the clip)
+      s.classList.toggle("on");
+      mixerState();
+      setDirty(true);
+      return;
+    }
+    // (Game and microphone: their switches above.)
+    const box = $(s.dataset.kind === "game" ? "#game_audio" : "#mic");
+    box.checked = !box.checked;
+    box.dispatchEvent(new Event("change", { bubbles: true }));
   };
+  $("#mixer").ondblclick = (e) => {
+    const f = e.target.closest(".mx-fader");
+    if (!f || f.disabled) return;
+    f.value = volToFader(1);
+    f.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  // "+ App": in the mixer and in the clip.
+  $("#mixer").addEventListener("change", (e) => {
+    if (e.target.id !== "mx-add-select" || !e.target.value) return;
+    const exes = e.target.value.split("|");
+    for (const x of exes) mixerAdded.add(x);
+    fillSoundApps([...chosenSoundApps(), ...exes], true);
+    setDirty(true);
+  });
+  if (!levelsPolling) { levelsPolling = true; pollLevels(); }
   // (`out` is looked up when it is written: "Apply" may have built the form anew meanwhile.)
   $("#recap-now").onclick = () => nowJob("recap-now", async () => {
     const out = () => $("#recap-result"), from = place();
@@ -2596,9 +2719,9 @@ function fillSettings() {
     $$(`.chips[data-game="${game}"] .chip-opt`).forEach((b) => b.classList.toggle("on", list.includes(b.dataset.cat)));
   }
   showAutostart();
-  $("#game_volume").value = Math.round(c.game_volume * 100);
+  $("#game_volume").value = volToFader(c.game_volume);
   $("#sound_volume").value = c.sound_volume ?? 60;
-  $("#mic_volume").value = Math.round(c.mic_volume * 100);
+  $("#mic_volume").value = volToFader(c.mic_volume);
   hotkeys.hotkey = c.hotkey;
   hotkeys.hotkey_long = c.hotkey_long;
   hotkeys.hotkey_screenshot = c.hotkey_screenshot;
@@ -2635,10 +2758,8 @@ function bitrateMonitor() {
 function updateLabels() {
   const q = +$("#quality").value;
   $("#quality-label").textContent = t(q <= 18 ? "q_vhigh" : q <= 22 ? "q_high" : q <= 26 ? "q_mid" : "q_low");
-  $("#game_volume-label").textContent = `${$("#game_volume").value} %`;
   $("#sound_volume-label").textContent = `${$("#sound_volume").value} %`;
   $("#sound_volume").disabled = $("#sound-test").disabled = !$("#sound_feedback").checked;
-  $("#mic_volume-label").textContent = `${$("#mic_volume").value} %`;
   $("#montage_music_volume-label").textContent = `${$("#montage_music_volume").value} %`;
   $("#montage_game_volume-label").textContent = `${$("#montage_game_volume").value} %`;
   const wmOn = $("#watermark").checked, wmImage = $("#watermark_kind").value === "image";
@@ -2646,8 +2767,8 @@ function updateLabels() {
   $("#wm-image-row").classList.toggle("hidden", !wmImage);
   for (const id of ["#watermark_kind", "#watermark_text", "#watermark_pos", "#wm-pick"]) $(id).disabled = !wmOn;
   $$("#settings-groups input[type=range]").forEach(paintRange);
-  $("#game_audio_device").disabled = $("#game_volume").disabled = !$("#game_audio").checked;
-  $("#mic_device").disabled = $("#mic_volume").disabled = !$("#mic").checked;
+  $("#game_audio_device").disabled = !$("#game_audio").checked;
+  $("#mic_device").disabled = !$("#mic").checked;
   // Automatic bitrate: show the value it will use, updated live when the frame rate changes.
   const auto = $("#bitrate_auto").checked, br = $("#max_bitrate_mbps");
   br.disabled = auto;
@@ -2677,7 +2798,7 @@ function updateLabels() {
   $("#archive_favorites").disabled = archive === "0";
   setHint("archive-row", t(archive === "game" ? "h_archive_game" : "h_archive"));
   $("#audio_source").disabled = !$("#game_audio").checked;
-  soundAppsState();
+  mixerState();
   $("#mic_denoise").disabled = !$("#mic").checked;
   micHint();
   hotkeyHints();
@@ -2788,6 +2909,7 @@ function collect() {
     hdr_tonemap: $("#hdr_tonemap").checked,
     audio_source: $("#audio_source").value,
     sound_apps: chosenSoundApps(),
+    sound_volumes: mixerVolumes(),
     mic_denoise: $("#mic_denoise").value,
     session_auto: $("#session_auto").checked,
     stream_service: $("#stream_service").value,
@@ -2830,10 +2952,10 @@ function collect() {
     draw_mouse: $("#draw_mouse").checked,
     game_audio: $("#game_audio").checked,
     game_audio_device: $("#game_audio_device").value,
-    game_volume: n("game_volume") / 100,
+    game_volume: faderToVol(n("game_volume")),
     mic: $("#mic").checked,
     mic_device: $("#mic_device").value,
-    mic_volume: n("mic_volume") / 100,
+    mic_volume: faderToVol(n("mic_volume")),
     separate_tracks: $("#separate_tracks").checked,
     start_buffer_on_launch: $("#start_buffer_on_launch").checked,
     sound_feedback: $("#sound_feedback").checked,
@@ -3306,8 +3428,12 @@ Object.assign(STR.de, {
   perf_performance: "Leistung – meiste FPS im Spiel", perf_balanced: "Ausgewogen", perf_quality: "Qualität – schönstes Bild",
   s_hdr: "HDR richtig aufnehmen", h_hdr: "Bei HDR-Bildschirmen: Farben werden umgerechnet, damit Clips überall richtig aussehen",
   s_audio_source: "Tonquelle", h_audio_source: "Mit „Spiel und ausgewählte Apps“ bestimmst du darunter, welche Programme mit in den Clip kommen",
-  s_sound_apps: "Apps im Clip", h_sound_apps: "Ihr Ton kommt mit in den Clip, alle anderen bleiben draußen. Ohne erkanntes Spiel ist alles drin, was du hörst.",
-  h_sound_apps_all: "Bei „Alles, was du hörst“ ist jede App im Clip.",
+  g_mixer: "Mixer", s_mixer: "Apps im Clip und Lautstärke",
+  h_mixer: "Mit den Reglern stellst du ein, wie laut Spiel, Mikrofon und jede App im Clip sind. Der Lautsprecher-Knopf nimmt eine Quelle ganz heraus. Ohne erkanntes Spiel ist alles drin, was du hörst.",
+  h_mixer_all: "Bei „Alles, was du hörst“ ist jede App im Clip, so laut wie das Spiel.",
+  mx_game: "Spiel", mx_in: "Im Clip", mx_out: "Nicht im Clip", mx_take_out: "Aus dem Clip nehmen", mx_take_in: "In den Clip nehmen",
+  mx_add: "App hinzufügen", mx_volume_of: "Lautstärke: {n}", mx_reset: "Doppelklick: zurück auf 0 dB",
+  mx_note: "Den Pegel des Mikrofons zeigt der Mixer, während ClipTool aufnimmt.",
   as_apps: "Spiel und ausgewählte Apps", as_system: "Alles, was du hörst",
   s_denoise: "Rauschfilter", h_denoise: "Filtert Lüfter, Tastatur und Rauschen aus dem Mikrofon",
   dn_off: "Aus", dn_normal: "Normal", dn_strong: "Stark",
@@ -3359,8 +3485,12 @@ Object.assign(STR.en, {
   perf_performance: "Performance – most FPS in game", perf_balanced: "Balanced", perf_quality: "Quality – best picture",
   s_hdr: "Record HDR correctly", h_hdr: "HDR screens: colors are converted so clips look right everywhere",
   s_audio_source: "Sound source", h_audio_source: "With “Game and chosen apps” you choose below which programs are in the clip",
-  s_sound_apps: "Apps in the clip", h_sound_apps: "Their sound goes into the clip, all others stay out. Without a detected game, everything you hear is in it.",
-  h_sound_apps_all: "With “Everything you hear”, every app is in the clip.",
+  g_mixer: "Mixer", s_mixer: "Apps in the clip and volume",
+  h_mixer: "The faders set how loud the game, the microphone and each app are in the clip. The speaker button takes a source out completely. Without a detected game, everything you hear is in it.",
+  h_mixer_all: "With “Everything you hear”, every app is in the clip, as loud as the game.",
+  mx_game: "Game", mx_in: "In clip", mx_out: "Not in clip", mx_take_out: "Take out of the clip", mx_take_in: "Put into the clip",
+  mx_add: "Add app", mx_volume_of: "Volume: {n}", mx_reset: "Double-click: back to 0 dB",
+  mx_note: "The mixer shows the microphone's level while ClipTool records.",
   as_apps: "Game and chosen apps", as_system: "Everything you hear",
   s_denoise: "Noise filter", h_denoise: "Filters fans, keyboard and hiss out of the microphone",
   dn_off: "Off", dn_normal: "Normal", dn_strong: "Strong",

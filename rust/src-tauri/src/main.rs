@@ -3203,6 +3203,16 @@ fn playing_apps(app: AppHandle) -> Vec<String> {
     audio::playing_apps(game)
 }
 
+/// Levels for the mixer of the settings: asked many times a second while it is shown.
+#[tauri::command(async)]
+fn audio_levels(app: AppHandle) -> audio::Levels {
+    let st = state(&app);
+    // (The game of the recording; without one the game that runs now.)
+    let game = if st.recorder.running() { *st.recorder.current_pid.lock().unwrap() } else { *st.recorder.game_pid.lock().unwrap() };
+    let apps = audio::app_sound(&st.cfg.lock().unwrap());
+    audio::levels(game, !(apps && game.is_some()))
+}
+
 #[tauri::command(async)]
 fn get_autostart() -> bool {
     autostart_enabled()
@@ -3253,7 +3263,7 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     }
     new.save().map_err(|e| e.to_string())?;
     *st.cfg.lock().unwrap() = new.clone();
-    audio::set_sound_apps(&new.sound_apps); // (a recording takes them within seconds, without a restart)
+    audio::set_mix(&new); // (a recording takes the volumes at once and the apps within seconds, without a restart)
     if new.theme != old.theme {
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.set_theme(theme_of(&new.theme));
@@ -3658,7 +3668,7 @@ fn main() {
     init_logging();
     let cfg = Arc::new(Mutex::new(Config::load()));
     i18n::set(&cfg.lock().unwrap().language);
-    audio::set_sound_apps(&cfg.lock().unwrap().sound_apps);
+    audio::set_mix(&cfg.lock().unwrap());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| second_start(app, &args)))
@@ -3826,7 +3836,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            get_info, get_config, get_encoder, list_devices, playing_apps, get_autostart, apply_settings, toggle_recording,
+            get_info, get_config, get_encoder, list_devices, playing_apps, audio_levels, get_autostart, apply_settings, toggle_recording,
             save_clip, hotkey_capture, list_clips, clip_meta, clip_action, delete_clips, rename_clip, trim_clip,
             preview_monitor, quit_app, list_monitors, check_update, install_update, export_clip, make_montage,
             share_discord, set_favorite, set_tags, cleanup_now, take_screenshot, render_edit, make_bestof,

@@ -715,3 +715,52 @@ body:has(.view.active .float-bar:not(.hidden)) .toast { bottom: 88px; }
   .player-head > .ghost:not(#back) span { display: none; }
   .timeline:not(.trimmed) ~ .controls #sel-label, #fx-hint.plain { display: none; }
 }
+
+/* ---------------------------------------------------------------- mixer (audio settings)
+   One strip per source, as in OBS: state, name, dB, a fader with a stereo meter (green up to -20 dB, yellow up to -9 dB,
+   red above) and its scale, and a button that takes the source out of the clip. */
+#mixer-row { flex-direction: column; align-items: stretch; gap: 14px; }
+#mixer-row .ctl { flex: 1 1 auto; justify-content: flex-start; width: 100%; }
+.mixer { width: 100%; min-width: 0; }
+.mx-strips { display: flex; flex-wrap: wrap; align-items: stretch; gap: 10px 8px; padding: 2px; }
+#mx-apps { display: contents; }
+.mx-sep { flex: none; width: 1px; margin: 8px 4px; background: var(--line-strong); }
+.mx-strip { flex: none; width: 108px; display: flex; flex-direction: column; align-items: center; gap: 6px; padding-bottom: 10px;
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; transition: opacity .14s; }
+.mx-state { align-self: stretch; padding: 5px 6px; font-size: 10.5px; font-weight: 650; letter-spacing: .05em; text-transform: uppercase;
+  text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  background: color-mix(in srgb, var(--accent) 24%, transparent); color: var(--text); }
+.mx-strip.muted .mx-state { background: var(--surface-3); color: var(--text-3); }
+.mx-name { max-width: 96px; margin-top: 2px; font-size: 13.5px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mx-db { margin-top: -4px; font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.mx-body { display: flex; align-items: stretch; gap: 5px; height: 172px; padding: 7px 0; }
+.mx-body input.mx-fader { writing-mode: vertical-lr; direction: rtl; width: 22px; height: 100%; }
+.mx-body input.mx-fader::-webkit-slider-runnable-track { width: 4px; height: 100%; border-radius: 2px;
+  background: linear-gradient(to top, var(--accent) var(--p, 50%), var(--surface-3) var(--p, 50%)); }
+.mx-body input.mx-fader::-webkit-slider-thumb { width: 22px; height: 12px; margin: 0 0 0 -9px; border-radius: 3px; background: #fff; }
+.mx-body input.mx-fader:hover::-webkit-slider-thumb { transform: scale(1.06); }
+.mx-body input.mx-fader:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 2px var(--accent); }
+.mx-meter { display: flex; gap: 2px; }
+.mx-bar { position: relative; width: 7px; height: 100%; border-radius: 2px; overflow: hidden;
+  background: linear-gradient(to top, color-mix(in srgb, var(--ok) 16%, transparent) 0 66.67%, color-mix(in srgb, var(--gold) 16%, transparent) 66.67% 85%,
+    color-mix(in srgb, var(--rec) 18%, transparent) 85%); }
+.mx-bar i { position: absolute; inset: 0; background: linear-gradient(to top, var(--ok) 0 66.67%, var(--gold) 66.67% 85%, var(--rec) 85%);
+  clip-path: inset(calc((1 - var(--l, 0)) * 100%) 0 0 0); transition: clip-path 60ms linear; }
+.mx-bar b { position: absolute; left: 0; right: 0; height: 2px; bottom: calc(var(--h, 0) * 100% - 2px); background: var(--text); opacity: .75; }
+.mx-strip.muted .mx-meter, .mx-strip.idle .mx-meter { opacity: .4; }
+.mx-scale { position: relative; width: 20px; font-size: 9.5px; line-height: 1; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.mx-scale span { position: absolute; right: 0; transform: translateY(-50%); }
+.mx-mute { width: 40px; height: 30px; padding: 0; border-radius: 8px; background: var(--surface-3); border: 1px solid var(--line); color: var(--text); }
+.mx-mute i { font-size: 15px; }
+.mx-mute:hover { background: color-mix(in srgb, var(--surface-3) 80%, var(--text) 10%); }
+.mx-strip.muted .mx-mute { background: color-mix(in srgb, var(--rec) 16%, transparent); border-color: color-mix(in srgb, var(--rec) 45%, transparent); color: var(--rec); }
+.mx-strip.off { opacity: .5; }
+.mx-strip.off .mx-mute:disabled { opacity: 1; }
+.mx-body input.mx-fader:disabled { cursor: default; }
+.mx-add { position: relative; flex: none; width: 108px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+  border: 1px dashed var(--line-strong); border-radius: 12px; color: var(--text-2); font-weight: 600; font-size: 12.5px; text-align: center; cursor: pointer;
+  transition: background-color .12s, color .12s; }
+.mx-add:hover { background: var(--surface-2); color: var(--text); }
+.mx-add i { font-size: 18px; }
+.srow .mx-add select { position: absolute; inset: 0; width: 100%; height: 100%; min-width: 0; opacity: 0; cursor: pointer; }
+.mx-note { margin-top: 6px; font-size: 12px; color: var(--text-3); }
