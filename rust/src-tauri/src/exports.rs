@@ -231,13 +231,32 @@ fn discord_size(p: &Probe, video_k: f64) -> (u32, u32, Option<u32>) {
     (width.max(2), height.max(2), faster(p, fps as f64).then_some(fps))
 }
 
+/// Bit rate (kbit/s) of the sound of an export below a size, and the least one for its pictures.
+const SMALL_AUDIO_K: f64 = 96.0;
+const SMALL_MIN_VIDEO_K: f64 = 150.0;
+
+/// All the kbit that fit into `limit` bytes (6 % stay free for the container).
+fn small_kbit(limit: u64) -> f64 {
+    limit as f64 * 8.0 * 0.94 / 1000.0
+}
+
+/// The longest clip that still fits into `limit` bytes with `SMALL_MIN_VIDEO_K` for its pictures.
+fn small_max_secs(limit: u64, audio: bool) -> f64 {
+    small_kbit(limit) / (SMALL_MIN_VIDEO_K + if audio { SMALL_AUDIO_K } else { 0.0 })
+}
+
+/// A size for the texts: "10" (MB) for Discord's 10 MiB, as the upload hosts count it.
+fn size_mb(limit: u64) -> String {
+    (limit / 1_000_000).to_string()
+}
+
 fn discord_to(ffmpeg: &Path, family: &str, src: &Path, dst: &Path, limit: u64, mark: Option<&Mark>) -> Result<(), String> {
     let p = probe(ffmpeg, src)?;
-    let audio_k = 96.0;
-    let total_k = limit as f64 * 8.0 * 0.94 / 1000.0 / p.duration.max(0.5);
-    let mut video_k = total_k - if p.audio { audio_k } else { 0.0 };
-    if video_k < 150.0 {
-        return Err(tf("too_long_for_discord", &[("s", &format!("{:.0}", limit as f64 * 8.0 / 1000.0 / 250.0))]));
+    let total_k = small_kbit(limit) / p.duration.max(0.5);
+    let mut video_k = total_k - if p.audio { SMALL_AUDIO_K } else { 0.0 };
+    if video_k < SMALL_MIN_VIDEO_K {
+        let secs = small_max_secs(limit, p.audio).floor().to_string();
+        return Err(tf("too_long_for_discord", &[("mb", &size_mb(limit)), ("s", &secs)]));
     }
     let work = Work::new("Export")?;
     for _ in 0..3 {
@@ -261,7 +280,7 @@ fn discord_to(ffmpeg: &Path, family: &str, src: &Path, dst: &Path, limit: u64, m
         }
         video_k *= 0.85 * limit as f64 / size as f64;
     }
-    Err(t("discord_too_big").into())
+    Err(tf("discord_too_big", &[("mb", &size_mb(limit))]))
 }
 
 /// 9:16 cut-out for TikTok / Shorts / Reels. `x` = horizontal position of the frame (0 = left, 1 = right).
@@ -1007,6 +1026,23 @@ mod tests {
         assert_eq!(discord_size(&video(1920, 1080, "30"), 1600.0), (1280, 720, None));
         assert_eq!(discord_size(&video(1920, 1080, "24"), 800.0), (852, 480, None));
         assert_eq!(discord_size(&video(320, 180, "59.94"), 3000.0), (320, 180, None));
+    }
+
+    /// "Too long" names the length where the export really stops (with and without sound) and the real size.
+    #[test]
+    fn too_long_says_what_fits() {
+        let discord = 10 * 1024 * 1024;
+        assert_eq!((small_max_secs(discord, true).floor(), small_max_secs(discord, false).floor()), (320.0, 525.0));
+        for (limit, audio) in [(discord, true), (discord, false), (200_000_000, true), (1_000_000_000, false)] {
+            let max = small_max_secs(limit, audio);
+            // What `discord_to` leaves for the pictures of a clip that long.
+            let video_k = |secs: f64| small_kbit(limit) / secs - if audio { SMALL_AUDIO_K } else { 0.0 };
+            assert!(video_k(max - 0.01) >= SMALL_MIN_VIDEO_K && video_k(max + 0.01) < SMALL_MIN_VIDEO_K, "{limit} {audio}");
+        }
+        assert_eq!([size_mb(discord), size_mb(200_000_000), size_mb(1_000_000_000)], ["10", "200", "1000"]);
+        let text = tf("too_long_for_discord", &[("mb", "200"), ("s", "6114")]);
+        assert!(text.contains("200 MB") && text.contains("6114 s"), "{text}");
+        assert!(tf("discord_too_big", &[("mb", "1000")]).contains("1000 MB"));
     }
 
     /// A zoom pulse makes the picture larger around its middle. Skipped without ffmpeg.

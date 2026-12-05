@@ -673,6 +673,7 @@ dependencies = [
  "native-tls",
  "nnnoiseless",
  "p256",
+ "png",
  "qrcode",
  "regex",
  "serde",

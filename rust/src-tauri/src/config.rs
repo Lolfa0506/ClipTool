@@ -58,6 +58,23 @@ pub fn clean_sound_apps(list: &[String]) -> Vec<String> {
     out
 }
 
+/// "#rrggbb"
+pub fn is_color(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Name of a stored background picture: "background-<number>.jpg" (a new name for each picture, so
+/// the window does not show the one before from its cache).
+pub fn is_background_name(s: &str) -> bool {
+    s.strip_prefix("background-").and_then(|r| r.strip_suffix(".jpg"))
+        .is_some_and(|n| !n.is_empty() && n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Where a background picture is stored.
+pub fn background_file(name: &str) -> Option<PathBuf> {
+    is_background_name(name).then(|| local_dir().join(name))
+}
+
 /// How loud each app is in the clip: exe files as in `clean_sound_apps`, 0 (silent) to 2 (twice as loud).
 pub fn clean_sound_volumes(map: &BTreeMap<String, f32>) -> BTreeMap<String, f32> {
     let mut out = BTreeMap::new();
@@ -106,6 +123,14 @@ pub struct Config {
     pub language: String,
     /// "system", "dark", "light", "oled" or "nord"
     pub theme: String,
+    /// Own accent color "#rrggbb", "" = the theme's.
+    pub accent_color: String,
+    /// Own picture behind the window: file in the local folder (`background_file`), "" = none.
+    pub background: String,
+    /// How much the picture is faded into the theme color, in percent (0 = full picture).
+    pub background_dim: u32,
+    /// Blur of the picture in pixels.
+    pub background_blur: u32,
     /// Bitrate cap follows frame rate and resolution (max_bitrate_mbps is ignored).
     pub bitrate_auto: bool,
     /// Record the monitor the game runs on (monitor is ignored).
@@ -255,6 +280,10 @@ impl Default for Config {
             ffmpeg_path: String::new(),
             language: "auto".into(),
             theme: "dark".into(),
+            accent_color: String::new(),
+            background: String::new(),
+            background_dim: 55,
+            background_blur: 0,
             bitrate_auto: true,
             monitor_auto: true,
             auto_game: true,
@@ -331,6 +360,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn design_values_are_cleaned() {
+        let mut c = Config {
+            accent_color: "#12AbEf".into(),
+            background: "background-1733350000123.jpg".into(),
+            background_dim: 400,
+            background_blur: 99,
+            ..Config::default()
+        };
+        c.fix_numbers();
+        assert_eq!((c.accent_color.as_str(), c.background_dim, c.background_blur), ("#12abef", 95, 40));
+        assert_eq!(c.background, "background-1733350000123.jpg");
+        for bad in ["#12345", "12345678", "#gggggg", "red", "#1234567"] {
+            let mut c = Config { accent_color: bad.into(), ..Config::default() };
+            c.fix_numbers();
+            assert_eq!(c.accent_color, "", "{bad}");
+        }
+        for bad in ["..\\x.jpg", "background-.jpg", "background-1.png", "background-1.jpg/..", "c:\\background-1.jpg", "background-12a.jpg", "../background-1.jpg"] {
+            let mut c = Config { background: bad.into(), ..Config::default() };
+            c.fix_numbers();
+            assert_eq!(c.background, "", "{bad}");
+            assert!(background_file(bad).is_none());
+        }
+        assert!(background_file("background-7.jpg").is_some_and(|p| p.ends_with("background-7.jpg")));
+    }
+
+    #[test]
     fn sound_apps_are_cleaned() {
         let list: Vec<String> = [" Discord.EXE ", "discord.exe", "", ".exe", "bad\\x.exe", "a/b.exe", "spotify", "my app.exe"]
             .map(String::from).to_vec();
@@ -340,6 +395,7 @@ mod tests {
         c.fix_numbers();
         assert!(c.sound_apps.contains(&"discord.exe".to_string()), "older settings keep voice chat in the clip");
         assert!(c.sound_volumes.is_empty());
+        assert_eq!((c.background.as_str(), c.background_dim, c.accent_color.as_str()), ("", 55, ""));
         let v: BTreeMap<String, f32> = [(" Spotify.EXE", 0.5), ("bad", 1.0), ("loud.exe", 9.0), ("nan.exe", f32::NAN), ("off.exe", -1.0)]
             .map(|(k, v)| (k.to_string(), v)).into_iter().collect();
         let want: BTreeMap<String, f32> = [("spotify.exe", 0.5), ("loud.exe", 2.0), ("nan.exe", 1.0), ("off.exe", 0.0)]
@@ -415,6 +471,9 @@ mod tests {
         let mut c = Config { hotkey: "alt+f12".into(), hotkey_session: "ALT+F5".into(), ..Config::default() };
         c.fix_hotkeys();
         assert_eq!((c.hotkey_marker.as_str(), c.hotkey_replay.as_str(), c.hotkey_session.as_str()), ("alt+f5", "", ""));
+        let mut c = Config { hotkey: "Ctrl + Alt+F9".into(), hotkey_stream: "alt+ctrl+f9".into(), ..Config::default() };
+        c.fix_hotkeys();
+        assert_eq!(c.hotkey_stream, "", "the same key, written another way");
     }
 }
 
@@ -500,12 +559,22 @@ impl Config {
         self.audio_bitrate_kbps = self.audio_bitrate_kbps.clamp(64, 512);
         self.sound_apps = clean_sound_apps(&self.sound_apps);
         self.sound_volumes = clean_sound_volumes(&self.sound_volumes);
+        self.background_dim = self.background_dim.min(95);
+        self.background_blur = self.background_blur.min(40);
+        if !is_color(&self.accent_color) {
+            self.accent_color.clear();
+        }
+        self.accent_color.make_ascii_lowercase();
+        if !is_background_name(&self.background) {
+            self.background.clear();
+        }
     }
 
     /// Hotkeys that came later with defaults (marker Alt+F5, replay Alt+F12): if the user already
     /// uses that combination for something else, the newer action gets none.
     pub fn fix_hotkeys(&mut self) {
-        let norm = |k: &str| k.trim().to_lowercase();
+        // (By what a key is, not how it is written: see `hotkey::identity`.)
+        let norm = |k: &str| crate::hotkey::identity(k).map(|(m, key)| format!("{m}+{key}")).unwrap_or_else(|| k.trim().to_lowercase());
         let mut taken: Vec<String> = [&self.hotkey, &self.hotkey_long, &self.hotkey_screenshot].iter().map(|k| norm(k)).collect();
         for k in [&mut self.hotkey_marker, &mut self.hotkey_replay, &mut self.hotkey_session, &mut self.hotkey_stream] {
             let n = norm(k);

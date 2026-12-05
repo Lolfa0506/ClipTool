@@ -51,8 +51,8 @@ const MAX_MESSAGE: usize = 64 * 1024;
 const MAX_RATE: usize = 60;
 /// Pieces of the body sent to the relay.
 const PIECE: usize = 64 * 1024;
-/// Connections to the local server at once: it takes 8 and drops more, so the others wait here
-/// (a gallery asks for many previews at once). Two stay free for the home network.
+/// Connections to the local server at once: it takes six of one device and drops more, so the others wait
+/// here (a gallery asks for many previews at once).
 const LOCAL_SLOTS: usize = 6;
 
 static SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());

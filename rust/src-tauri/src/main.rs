@@ -17,6 +17,7 @@ mod exports;
 mod games;
 mod highlights;
 mod hotkey;
+mod icons;
 mod i18n;
 mod keyframes;
 mod library;
@@ -132,6 +133,8 @@ struct AppInfo {
     hotkey_marker: String,
     /// The watermark picture, if one was chosen (for the preview in the settings).
     watermark_file: Option<String>,
+    /// The background picture of the window, if one is set.
+    background_file: Option<String>,
     /// Installed from the Microsoft Store: Windows updates it, autostart is a Windows setting.
     packaged: bool,
     /// The replay buffer is in memory, and how big it is.
@@ -680,6 +683,8 @@ impl Drop for Ended {
 /// monitor; when the game process ends, a recording started this way stops again.
 /// If the user stops the recording while a game runs, it is not restarted for that game.
 fn game_watch(app: AppHandle) {
+    /// One more with every game that is detected: the end of a game does not decide for one that came after it.
+    static GAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     // The game that another one has taken over from while it still runs.
     let mut before = None::<u32>;
     // Another program in front while the game still runs: (its process, how often in a row).
@@ -724,7 +729,9 @@ fn game_watch(app: AppHandle) {
                 *st.game.lock().unwrap() = Some(g.clone());
                 util::GAME_RUNS.store(true, Ordering::SeqCst);
                 BACKGROUND_STOP.store(true, Ordering::SeqCst);
+                util::calm_background(); // (exports that run already)
                 if new {
+                    GAMES.fetch_add(1, Ordering::SeqCst);
                     log::info!("game detected: {} (pid {})", g.name, g.pid);
                     *st.game_since.lock().unwrap() = Some((g.name.clone(), chrono::Local::now().timestamp()));
                     *st.recorder.game_name.lock().unwrap() = Some(g.name.clone());
@@ -824,25 +831,34 @@ fn game_watch(app: AppHandle) {
                 before = None;
                 ENDING.fetch_add(1, Ordering::SeqCst);
                 let auto = st.auto_started.swap(false, Ordering::SeqCst);
+                let ended = GAMES.load(Ordering::SeqCst);
                 let h = app.clone();
                 std::thread::spawn(move || {
                     let _ended = Ended;
                     let st = state(&h);
-                    // A clip that is being saved needs the buffer, and the name of the game.
+                    // A clip that is being saved needs the buffer, and the name of the game. (It is counted before its
+                    // thread starts; the moment is for one that a hotkey or the auto clips start at the same time.)
                     std::thread::sleep(std::time::Duration::from_millis(300));
                     st.recorder.wait_saved(std::time::Duration::from_secs(20));
                     let next = st.game.lock().unwrap().is_some();
-                    if !next {
-                        *st.recorder.game_name.lock().unwrap() = None;
-                    }
-                    if session && st.recorder.session_info().is_some() {
+                    // A game detected since this one ended (meanwhile game_watch went on) got a session of its own if this
+                    // one's was over by then: that one is not this game's to end.
+                    let theirs = GAMES.load(Ordering::SeqCst) != ended && st.session_auto.load(Ordering::SeqCst);
+                    if session && !theirs && st.recorder.session_info().is_some() {
                         st.recorder.stop_session();
                         let _ = h.emit("session", false);
+                        // (Also for a game detected after the look above: it saw this session still on and began none.)
+                        let next = next || (GAMES.load(Ordering::SeqCst) != ended && st.game.lock().unwrap().is_some());
                         if next && st.cfg.lock().unwrap().session_auto {
                             begin_session(h.clone(), true); // a session of its own for the next game
                         }
                     }
-                    // (The next game is there already: the recording goes on for that one.)
+                    // (The next game is there already: the recording goes on for that one. Also if it was detected only
+                    // just now, after the look above: then its recording would be stopped under it.)
+                    let next = next || (GAMES.load(Ordering::SeqCst) != ended && st.game.lock().unwrap().is_some());
+                    if !next {
+                        *st.recorder.game_name.lock().unwrap() = None;
+                    }
                     let active = st.recorder.running() || st.status.lock().unwrap().0 == "starting";
                     if auto && next {
                         if active {
@@ -1242,7 +1258,8 @@ fn replay_flow(app: AppHandle) {
         if !matches!(maker.join(), Ok(Ok(()))) {
             log::warn!("replay window could not be made");
         }
-        replay::done();
+        // `done` only once the replay is shown (or hidden): until then the timer of an older replay must not remove
+        // the window that was just made for this one.
         match saved {
             Ok(p) => {
                 let dur = st.recorder.ensure_ffmpeg().ok().and_then(|f| media::probe_duration(&f, &p)).unwrap_or(secs as f64);
@@ -1252,9 +1269,11 @@ fn replay_flow(app: AppHandle) {
                     None => t("replay_title").to_string(),
                 };
                 replay::show(&app, &p, dur, &title, game_window(&app));
+                replay::done();
             }
             Err(e) => {
                 replay::hide(&app);
+                replay::done();
                 notify(&app, t("replay_title"), &e)
             }
         }
@@ -1823,10 +1842,22 @@ fn archive_flow(app: &AppHandle) -> Result<(usize, u64), String> {
     let age = if cfg.archive_after_game { std::time::Duration::from_secs(120) } else { std::time::Duration::from_secs(days as u64 * 86_400) };
     let list = archive::due(&root, age, cfg.archive_favorites, &|p: &Path| library::is_favorite(&library::key(&root, p)));
     let h = app.clone();
+    // Thumbnail and length (`file_key`) and the phone version (`mobile::key`) are kept under names made from the
+    // size of the clip, which the archive changes: they move to the new names (same pictures and sound).
+    let caches = |p: &Path| {
+        let mut v = Vec::new();
+        if let Some(k) = file_key(p) {
+            v.extend([config::thumb_dir().join(format!("{k}.jpg")), config::thumb_dir().join(format!("{k}.txt"))]);
+        }
+        if let Some(k) = mobile::key(p) {
+            v.push(mobile::cache_dir().join(format!("{k}.mp4")));
+        }
+        v
+    };
     // (While a run is going on already: Err(archive::RUNNING), which the settings page shows as such.)
     let (n, saved) = archive::try_run(&ffmpeg, cfg.quality, list, &BACKGROUND_STOP, &move |done, total, saved, converted| {
         let _ = h.emit("archive-progress", (done, total, saved, converted));
-    })?;
+    }, &caches)?;
     if n > 0 {
         let _ = app.emit("clips-changed", ());
     }
@@ -2325,6 +2356,8 @@ fn phone_info(lan: remote::RemoteInfo) -> PhoneInfo {
 
 #[tauri::command(async)]
 fn remote_info(app: AppHandle) -> Result<Option<PhoneInfo>, String> {
+    // (Not in the middle of "Apply", which starts and stops the same: two would run at once.)
+    let _turn = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
     let lan = match remote::info() {
         Some(i) => Some(i),
         None => apply_remote(&app)?,
@@ -2335,6 +2368,8 @@ fn remote_info(app: AppHandle) -> Result<Option<PhoneInfo>, String> {
 /// New link: the old one (a bookmark on a phone) stops working.
 #[tauri::command(async)]
 fn remote_new_link(app: AppHandle) -> Result<Option<PhoneInfo>, String> {
+    // (Not in the middle of "Apply": the relay could be started again with the old token.)
+    let _turn = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
     // Who had the old link gets no notifications any more, whatever happens next.
     push::forget_all()?;
     let info = remote::new_link(&remote_token_file());
@@ -2725,7 +2760,8 @@ async fn get_stats(app: AppHandle) -> Result<stats::Stats, String> {
                 let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
                 let rest = title.strip_prefix(&format!("{game} · ")).unwrap_or("").to_string();
                 let favorite = library::is_favorite(&library::key(&root, &p));
-                let montage = game.eq_ignore_ascii_case("montage") || game.eq_ignore_ascii_case("best-of");
+                // (Montages, best-ofs and recaps: not clips of the user's own.)
+                let montage = bestof::is_made_by_app_game(&game);
                 stats::Entry {
                     path: p.to_string_lossy().into_owned(),
                     duration: if image { None } else { cached_meta(&p).1 },
@@ -2901,6 +2937,61 @@ async fn store_watermark(app: AppHandle, request: tauri::ipc::Request<'_>) -> Re
     .map_err(|e| e.to_string())?
 }
 
+/// Own background picture of the window: converted to JPEG (at most 2560 px on its longer side, first
+/// frame of an animation) and stored under a new name. Returns that name and the path for the preview;
+/// the settings take the name with "Apply" (pictures no setting uses are removed then and at the start).
+#[tauri::command]
+async fn store_background(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<(String, String), String> {
+    let (data, name) = upload(&request, 40_000_000)?;
+    let ext = Path::new(&name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !["png", "jpg", "jpeg", "webp", "bmp", "gif", "avif", "jfif"].contains(&ext.as_str()) {
+        return Err(t("image_invalid").into());
+    }
+    let ffmpeg = state(&app).recorder.ensure_ffmpeg()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = config::local_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let name = format!("background-{stamp}.jpg");
+        // (Its own name for each upload: two quick ones would else write and remove each other's.)
+        let tmp = dir.join(format!("background-upload-{stamp}.{ext}"));
+        let dst = dir.join(&name);
+        std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
+        let out = util::run(util::background_command(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(util::input(&tmp))
+            .args(["-frames:v", "1", "-vf",
+                   "scale='min(2560,iw)':'min(2560,ih)':force_original_aspect_ratio=decrease:flags=lanczos,format=yuvj420p",
+                   "-q:v", "3"])
+            .arg(&dst));
+        let _ = std::fs::remove_file(&tmp);
+        match out {
+            Ok(o) if o.status.success() && dst.metadata().map(|m| m.len() > 0).unwrap_or(false) => {
+                log::info!("background picture: {name} ({} bytes in)", data.len());
+                Ok((name, dst.to_string_lossy().into_owned()))
+            }
+            _ => {
+                let _ = std::fs::remove_file(&dst);
+                Err(t("image_invalid").to_string())
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Remove background pictures other than `keep` (the one the settings use).
+fn cleanup_backgrounds(keep: &str) {
+    if let Ok(rd) = std::fs::read_dir(config::local_dir()) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name != keep && (config::is_background_name(&name) || name.starts_with("background-upload")) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 /// Transition and music of montages (dialog before a montage). `music`: file name in the music
 /// folder, "" = no music (the stored file is removed).
 #[tauri::command(async)]
@@ -2909,14 +3000,17 @@ fn save_montage_options(app: AppHandle, transition: String, music: String, music
     // (Not in the middle of "Apply": that writes the file before it changes the settings in memory.)
     let _turn = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
     let st = state(&app);
-    let mut cfg = st.cfg.lock().unwrap();
+    // (Changed and written on a copy: the settings in memory stay locked only for a moment, and stay as on disk
+    // if writing fails.)
+    let mut cfg = st.cfg.lock().unwrap().clone();
     cfg.montage_transition = if exports::TRANSITIONS.contains(&transition.as_str()) { transition } else { "fade".into() };
     let safe = util::safe_filename(&music) == music;
     cfg.montage_music = if safe && !music.is_empty() && config::music_dir().join(&music).is_file() { music } else { String::new() };
     cfg.montage_music_volume = if music_volume.is_finite() { music_volume.clamp(0.0, 1.0) } else { 0.5 };
     cfg.montage_game_volume = if game_volume.is_finite() { game_volume.clamp(0.0, 1.0) } else { 0.8 };
     cfg.save().map_err(|e| e.to_string())?;
-    Ok(cfg.clone())
+    *st.cfg.lock().unwrap() = cfg.clone();
+    Ok(cfg)
 }
 
 /// Remove music files other than `keep` (the one the settings use). Only at start: while the app
@@ -2976,9 +3070,9 @@ fn toggle_recording_flow(app: &AppHandle) {
         st.auto_started.store(false, Ordering::SeqCst);
         let rec = st.recorder.clone();
         std::thread::spawn(move || {
-            // What was about to become a clip: before the recording ends (like at the end of a game or an update).
+            // What was about to become a clip: before the recording ends (like at the end of a game or an update). (It
+            // is counted as being saved already when flush returns: see save_clip_flow.)
             if events::flush(true) {
-                std::thread::sleep(std::time::Duration::from_millis(200));
                 rec.wait_saved(std::time::Duration::from_secs(20));
             }
             rec.stop();
@@ -3000,6 +3094,9 @@ fn save_clip_flow(app: AppHandle, seconds: Option<u32>, label: Option<String>) {
         notify(&app, t("no_clip_title"), t("no_clip"));
         return;
     }
+    // Counted before the thread starts: a stop right after this (the end of a game, quitting; events::flush calls this
+    // before it returns) waits for the clip instead of emptying the buffer under it.
+    let saving = state(&app).recorder.begin_save();
     let _ = app.emit("saving", true);
     std::thread::spawn(move || {
         let length = seconds.unwrap_or(state(&app).cfg.lock().unwrap().clip_seconds);
@@ -3009,6 +3106,7 @@ fn save_clip_flow(app: AppHandle, seconds: Option<u32>, label: Option<String>) {
         } else {
             state(&app).recorder.save_clip(seconds, label.as_deref())
         };
+        drop(saving); // (the buffer is not needed any more)
         let cfg = state(&app).cfg.lock().unwrap().clone();
         if res.is_ok() && cfg.overlay {
             let text = match &label {
@@ -3164,6 +3262,7 @@ fn get_info(app: AppHandle) -> AppInfo {
         cs2,
         hotkey_marker: cfg.hotkey_marker,
         watermark_file: Some(watermark::image_file()).filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()),
+        background_file: config::background_file(&cfg.background).filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()),
         packaged: util::is_packaged(),
         buffer_ram: st.recorder.running() && st.recorder.in_ram(),
         buffer_mb: (st.recorder.buffer_bytes() / 1_000_000) as u32,
@@ -3201,6 +3300,12 @@ fn list_devices() -> (Vec<String>, Vec<String>) {
 fn playing_apps(app: AppHandle) -> Vec<String> {
     let game = *state(&app).recorder.current_pid.lock().unwrap();
     audio::playing_apps(game)
+}
+
+/// Icons of programs for the mixer (exe file -> PNG data URL), of those that run now or ran before.
+#[tauri::command(async)]
+fn app_icons(exes: Vec<String>) -> std::collections::HashMap<String, String> {
+    icons::icons(&exes)
 }
 
 /// Levels for the mixer of the settings: asked many times a second while it is shown.
@@ -3247,6 +3352,9 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     }
     new.fix_numbers();
     new.fix_buffer();
+    if config::background_file(&new.background).is_some_and(|p| !p.is_file()) {
+        new.background.clear(); // (stored by store_background first)
+    }
     new.replay_seconds = new.replay_seconds.clamp(5, 30);
     new.sound_volume = new.sound_volume.clamp(5, 100);
     new.max_bitrate_mbps = new.max_bitrate_mbps.clamp(5, MAX_MBPS);
@@ -3257,13 +3365,17 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
     for k in &keys {
         hotkey::parse(k)?;
     }
-    let norm: Vec<String> = keys.iter().map(|k| k.trim().to_lowercase()).collect();
+    // (By what they are, not how they are written: "Ctrl+Alt+F9" and "alt+ctrl+f9" are one key, it would do both.)
+    let norm: Vec<_> = keys.iter().map(|k| hotkey::identity(k)).collect();
     if (1..norm.len()).any(|i| norm[..i].contains(&norm[i])) {
         return Err(t("hotkey_duplicate").into());
     }
     new.save().map_err(|e| e.to_string())?;
     *st.cfg.lock().unwrap() = new.clone();
     audio::set_mix(&new); // (a recording takes the volumes at once and the apps within seconds, without a restart)
+    if new.background != old.background {
+        cleanup_backgrounds(&new.background);
+    }
     if new.theme != old.theme {
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.set_theme(theme_of(&new.theme));
@@ -3772,6 +3884,7 @@ fn main() {
             let c = cfg.lock().unwrap().clone();
             if !config::was_broken() {
                 cleanup_music(&c.montage_music);
+                cleanup_backgrounds(&c.background);
             }
             if c.remote_enabled {
                 if let Err(e) = apply_remote(&handle) {
@@ -3808,9 +3921,13 @@ fn main() {
                     WINDOW.store(NONE, Ordering::SeqCst);
                     *CLOSED.lock().unwrap() = None;
                     phone::stop(); // (its dialog is gone)
+                    let st = state(app);
+                    let rec = &st.recorder;
                     if SHOW_WHEN_READY.load(Ordering::SeqCst) {
                         make_window(app); // asked for while it was going
-                    } else {
+                    } else if !(rec.running() && rec.in_ram()) {
+                        // (Not with the replay buffer in memory: Windows would write it to the page file, during the
+                        // game, and read it back for every clip.)
                         util::trim_memory_soon();
                     }
                 }
@@ -3841,7 +3958,7 @@ fn main() {
             preview_monitor, quit_app, list_monitors, check_update, install_update, export_clip, make_montage,
             share_discord, set_favorite, set_tags, cleanup_now, take_screenshot, render_edit, make_bestof,
             phone_share, phone_stop, upload_prepare, add_marker, find_highlights, get_stats, audio_tracks,
-            subtitle_model_ready, download_subtitle_model, auto_subtitles, store_music, store_watermark, save_montage_options,
+            subtitle_model_ready, download_subtitle_model, auto_subtitles, store_music, store_watermark, store_background, app_icons, save_montage_options,
             share_link, session_toggle, stream_toggle, replay_now, list_stickers, list_sounds, store_sticker, store_sound,
             sound_file, delete_asset, perf_data, archive_now, make_recap, remote_info, remote_new_link, ui_ready, clip_keyframes, wake_page,
             test_sound, page_busy, replay_playing

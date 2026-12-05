@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -156,12 +156,22 @@ fn remember(p: &Path) {
     });
 }
 
+/// Made by the app from clips: exports (Discord, vertical), trims and edits, montages, best-ofs and recaps.
+/// They stay as they are: the exports are H.264 on purpose (phones and Discord play that everywhere), and
+/// each of them was encoded once already from the clip.
+fn made_by_app(p: &Path) -> bool {
+    let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+    // (The game is the part of the name before the date, see `describe` in main.rs; these names have none
+    // with "_" in it.)
+    crate::bestof::is_derived(&stem) || stem.split('_').next().is_some_and(crate::bestof::is_made_by_app_game)
+}
+
 /// Clips that are due: videos older than `age` (by their date) that were not looked at yet, not a
-/// favorite unless `favorites`.
+/// favorite unless `favorites`, not made by the app.
 pub fn due(root: &Path, age: Duration, favorites: bool, is_favorite: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
     let now = SystemTime::now();
     let mut out: Vec<PathBuf> = crate::library::files(root).into_iter().map(|f| f.0)
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")))
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")) && !made_by_app(p))
         .filter(|p| {
             let old = p.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|a| a > age);
             let st = stamp(p);
@@ -210,6 +220,9 @@ pub fn convert(ffmpeg: &Path, enc: &str, quality: u32, src: &Path, stop: &Atomic
     if !worth(&before, size, enc) {
         return Ok(Done::Skipped);
     }
+    // A clip another program holds open (a player, an upload) cannot be replaced at the end: found out now,
+    // not after the whole encoding and the checks.
+    replaceable(src).map_err(|e| format!("in use: {e}"))?;
     let name = src.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let tmp = src.with_file_name(format!(".{name}.archive.mp4"));
     // On the graphics card from beginning to end where that works (a 240 FPS clip keeps the processor
@@ -268,6 +281,16 @@ pub fn convert(ffmpeg: &Path, enc: &str, quality: u32, src: &Path, stop: &Atomic
     Ok(Done::Saved(size - new_size))
 }
 
+/// Can `p` be moved aside right now? Opened for deleting while sharing everything, which Windows refuses
+/// while another program has it open without allowing that (as the swap would be refused). The handle is
+/// closed again at once.
+fn replaceable(p: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4; // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    std::fs::OpenOptions::new().access_mode(DELETE).share_mode(SHARE_ALL).open(p).map(drop)
+}
+
 /// Encode `src` to `tmp`. `card`: decode on the graphics card as well.
 fn encode(ffmpeg: &Path, enc: &str, quality: u32, src: &Path, tmp: &Path, card: bool, stop: &AtomicBool) -> Result<(), String> {
     let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y"].map(String::from).to_vec();
@@ -320,9 +343,40 @@ fn encode(ffmpeg: &Path, enc: &str, quality: u32, src: &Path, tmp: &Path, card: 
     }
 }
 
-/// Files that failed (in use, broken): not tried again in this run of the app.
+/// Files that failed (broken): not tried again in this run of the app.
 static FAILED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Files that were in use, and since when: not tried again before `IN_USE_WAIT` (a clip open in a player
+/// mostly stays open for a while, and the background check comes every few minutes).
+static IN_USE: Mutex<Option<HashMap<PathBuf, Instant>>> = Mutex::new(None);
+const IN_USE_WAIT: Duration = Duration::from_secs(3600);
 pub static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Was `p` in use less than `IN_USE_WAIT` ago? (Forgets the older ones.)
+fn in_use_lately(p: &Path) -> bool {
+    let mut m = IN_USE.lock().unwrap();
+    let m = m.get_or_insert_with(HashMap::new);
+    m.retain(|_, t| t.elapsed() < IN_USE_WAIT);
+    m.contains_key(p)
+}
+
+/// Files kept for a clip under names made from its size (its thumbnail, its length, its phone version):
+/// the same list, in the same order, for the clip before and after it was replaced.
+pub type CachesFn<'a> = dyn Fn(&Path) -> Vec<PathBuf> + 'a;
+
+/// After `p` was replaced: what was kept for it under the names `before` goes to the names it has now. Its
+/// pictures and sound are the same, so they still fit, and the clip list does not read every archived clip
+/// again with ffmpeg.
+fn move_caches(p: &Path, before: &[PathBuf], caches: &CachesFn<'_>) {
+    let after = caches(p);
+    if after.len() != before.len() {
+        return;
+    }
+    for (old, new) in before.iter().zip(&after) {
+        if old != new && old.exists() {
+            let _ = std::fs::rename(old, new);
+        }
+    }
+}
 
 /// Progress for the settings page: (done, total, bytes saved, clips really converted). `done` counts the
 /// skipped and failed ones as well. (It may borrow.)
@@ -332,12 +386,13 @@ pub type CountedProgressFn<'a> = dyn Fn(usize, usize, u64, usize) + Send + Sync 
 pub const RUNNING: &str = "archive-running";
 
 /// Convert all due clips one after another. Returns (converted, bytes saved), or `Err(RUNNING)` while a run
-/// is going on already.
-pub fn try_run(ffmpeg: &Path, quality: u32, list: Vec<PathBuf>, stop: &AtomicBool, progress: &CountedProgressFn<'_>) -> Result<(usize, u64), String> {
+/// is going on already. `caches`: see `CachesFn`.
+pub fn try_run(ffmpeg: &Path, quality: u32, list: Vec<PathBuf>, stop: &AtomicBool, progress: &CountedProgressFn<'_>,
+               caches: &CachesFn<'_>) -> Result<(usize, u64), String> {
     if BUSY.swap(true, Ordering::SeqCst) {
         return Err(RUNNING.into());
     }
-    let list: Vec<PathBuf> = list.into_iter().filter(|p| !FAILED.lock().unwrap().contains(p)).collect();
+    let list: Vec<PathBuf> = list.into_iter().filter(|p| !FAILED.lock().unwrap().contains(p) && !in_use_lately(p)).collect();
     let enc = if list.is_empty() { String::new() } else { pick_encoder(ffmpeg) };
     let (mut n, mut saved) = (0, 0u64);
     for (i, p) in list.iter().enumerate() {
@@ -345,17 +400,28 @@ pub fn try_run(ffmpeg: &Path, quality: u32, list: Vec<PathBuf>, stop: &AtomicBoo
             break;
         }
         progress(i, list.len(), saved, n);
+        // (Their names before the size changes.)
+        let kept = caches(p);
         match convert(ffmpeg, &enc, quality, p, stop) {
             Ok(Done::Saved(b)) => {
+                move_caches(p, &kept, caches);
                 remember(p);
                 n += 1;
                 saved += b;
             }
             Ok(Done::Skipped) => remember(p),
             Err(e) if e == "stopped" => break,
-            Err(e) if e.starts_with("in use") => log::info!("archive {}: {e}", p.display()), // later
+            Err(e) if e.starts_with("in use") => {
+                log::info!("archive {}: {e}", p.display()); // later
+                IN_USE.lock().unwrap().get_or_insert_with(HashMap::new).insert(p.clone(), Instant::now());
+            }
             Err(e) => {
                 log::warn!("archive {}: {e}", p.display());
+                // A new file that does not pass the check would not pass it after the next start either (and
+                // cost the whole encoding again): remembered like a done clip, so only a changed clip comes back.
+                if e.starts_with("check failed") {
+                    remember(p);
+                }
                 FAILED.lock().unwrap().push(p.clone());
             }
         }
@@ -396,6 +462,96 @@ mod tests {
         left.sort();
         assert_eq!(left, [".c.txt", "a.mp4", "b.mp4", "c.mp4"]);
         assert_eq!((std::fs::read(dir.join("a.mp4")).unwrap(), std::fs::read(dir.join("b.mp4")).unwrap()), (b"a-old".to_vec(), b"b-new".to_vec()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Exports, montages, best-ofs and recaps stay as they were made (H.264 for phones and Discord, encoded once).
+    #[test]
+    fn what_the_app_made_is_not_due() {
+        let dir = std::env::temp_dir().join(format!("cliptool-archive-made-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = "VALORANT_2026-11-01_20-00-00_Ace.mp4";
+        let made = ["VALORANT_2026-11-01_20-00-00_Ace_discord.mp4", "VALORANT_2026-11-01_20-00-00_Ace_discord2.mp4",
+                    "VALORANT_2026-11-01_20-00-00_Ace_hochformat.mp4", "VALORANT_2026-11-01_20-00-00_Ace_vertical3.mp4",
+                    "VALORANT_2026-11-01_20-00-00_Ace_schnitt.mp4", "VALORANT_2026-11-01_20-00-00_Ace_bearbeitet.mp4",
+                    "Montage_2026-11-02_10-00-00.mp4", "Best-of_2026-11-30_10-15-00_Woche 47.mp4",
+                    "Rückblick_2026-11-02_10-00-00_VALORANT.mp4", "Recap_2026-11-02_10-00-00.mp4"];
+        let old = SystemTime::now() - Duration::from_secs(40 * 86_400);
+        for name in made.iter().chain([&clip]) {
+            std::fs::write(dir.join(name), b"x").unwrap();
+            std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(old).unwrap();
+        }
+        assert_eq!(due(&dir, Duration::from_secs(86_400), true, &|_| false), vec![dir.join(clip)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A clip another program holds open without letting it be deleted waits an hour; one that is only read
+    /// (as by most players, which let it be deleted) does not.
+    #[test]
+    fn a_clip_held_open_waits() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("cliptool-archive-held-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("Game_2026-11-01_20-00-00.mp4");
+        std::fs::write(&clip, b"x").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0x1).open(&clip).unwrap();
+        assert!(replaceable(&clip).is_err());
+        drop(held);
+        assert!(replaceable(&clip).is_ok());
+        let shared = std::fs::File::open(&clip).unwrap();
+        assert!(replaceable(&clip).is_ok());
+        drop(shared);
+        assert_eq!(std::fs::read(&clip).unwrap(), b"x", "untouched");
+        // Left out for an hour after it was in use, then tried again.
+        let other = dir.join("Other_2026-11-01_20-00-00.mp4");
+        assert!(!in_use_lately(&clip) && !in_use_lately(&other));
+        IN_USE.lock().unwrap().get_or_insert_with(HashMap::new).insert(clip.clone(), Instant::now());
+        assert!(in_use_lately(&clip) && !in_use_lately(&other));
+        if let Some(then) = Instant::now().checked_sub(IN_USE_WAIT + Duration::from_secs(1)) {
+            IN_USE.lock().unwrap().get_or_insert_with(HashMap::new).insert(clip.clone(), then);
+            assert!(!in_use_lately(&clip));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What was kept under the name made from the old size goes to the new one; the rest stays.
+    #[test]
+    fn kept_files_follow_the_new_size() {
+        let dir = std::env::temp_dir().join(format!("cliptool-archive-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("Game_2026-11-01_20-00-00.mp4");
+        std::fs::write(&clip, b"a large clip").unwrap();
+        let caches = |p: &Path| {
+            let len = p.metadata().map(|m| m.len()).unwrap_or(0);
+            vec![dir.join(format!("{len}.jpg")), dir.join(format!("{len}.txt"))]
+        };
+        let kept = caches(&clip);
+        std::fs::write(&kept[0], b"thumb").unwrap();
+        std::fs::write(&clip, b"small").unwrap();
+        move_caches(&clip, &kept, &caches);
+        assert_eq!(std::fs::read(dir.join("5.jpg")).unwrap(), b"thumb");
+        assert!(!kept[0].exists() && !dir.join("5.txt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A clip held open is found before it is encoded (that would be for nothing). Skipped without ffmpeg.
+    #[test]
+    fn a_clip_in_use_is_not_encoded() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let Ok(ff) = crate::util::find_ffmpeg("") else { return };
+        let dir = std::env::temp_dir().join(format!("cliptool-archive-inuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("Game_2026-11-01_20-00-00.mp4");
+        assert!(hidden_command(&ff)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=2", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "8M"])
+            .arg(&clip).status().unwrap().success());
+        let data = std::fs::read(&clip).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2).open(&clip).unwrap();
+        let r = convert(&ff, "libsvtav1", 23, &clip, &AtomicBool::new(false));
+        assert!(r.as_ref().is_err_and(|e| e.starts_with("in use")), "{r:?}");
+        drop(held);
+        assert!(std::fs::read(&clip).unwrap() == data, "untouched");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no leftovers");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -454,6 +610,7 @@ mod tests {
         std::fs::remove_dir_all(dir.join("other")).unwrap();
 
         let before = std::fs::metadata(&clip).unwrap().len();
+        let date = std::fs::metadata(&clip).unwrap().modified().unwrap();
         let names = |p: &Path| {
             let t = String::from_utf8_lossy(&hidden_command(&ff).arg("-i").arg(p).output().unwrap().stderr).to_string();
             t.lines().filter(|l| l.contains("title") || l.contains("handler_name")).map(|l| l.trim().to_string()).collect::<Vec<_>>()
@@ -472,6 +629,8 @@ mod tests {
         assert!((dur - 4.0).abs() < 0.2 && audio == 3, "{dur} {audio}");
         assert_eq!(names(&clip), names_before, "stream names kept");
         assert!(after.modified().unwrap().duration_since(old).unwrap_or_default() < Duration::from_secs(2), "date kept");
+        // (To the last digit: the names of the thumbnail and the length are made from it.)
+        assert_eq!(after.modified().unwrap(), date, "the very same date");
         assert!(!std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with('.')), "no leftovers");
         // Second time: nothing to do.
         assert_eq!(convert(&ff, &enc, 20, &clip, &stop).unwrap(), Done::Skipped);
@@ -487,14 +646,15 @@ mod tests {
         let note = |done: usize, total: usize, saved: u64, converted: usize| calls.lock().unwrap().push((done, total, saved, converted));
         let go = AtomicBool::new(false);
         BUSY.store(true, Ordering::SeqCst);
-        assert_eq!(try_run(&ff, 23, vec![PathBuf::from("x.mp4")], &go, &note), Err(RUNNING.to_string()));
+        let none = |_: &Path| Vec::new();
+        assert_eq!(try_run(&ff, 23, vec![PathBuf::from("x.mp4")], &go, &note, &none), Err(RUNNING.to_string()));
         assert!(calls.lock().unwrap().is_empty());
         BUSY.store(false, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!("cliptool-archive-count-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let bad = dir.join("Game_2026-11-01_20-00-00.mp4");
         std::fs::write(&bad, b"not a video at all").unwrap();
-        assert_eq!(try_run(&ff, 23, vec![bad], &go, &note), Ok((0, 0)));
+        assert_eq!(try_run(&ff, 23, vec![bad], &go, &note, &none), Ok((0, 0)));
         assert_eq!(*calls.lock().unwrap(), [(0, 1, 0, 0), (1, 1, 0, 0)], "looked at one, converted none");
         assert!(!BUSY.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&dir);

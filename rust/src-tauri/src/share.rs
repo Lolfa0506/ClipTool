@@ -31,7 +31,12 @@ pub fn send_file(webhook: &str, file: &Path, text: &str) -> Result<(), String> {
     ).as_bytes());
     body.extend_from_slice(&data);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).build();
+    // (Per step, not for the whole upload: 10 MB take minutes on a slow line.)
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(120))
+        .timeout_write(Duration::from_secs(120))
+        .build();
     match agent
         .post(webhook.trim())
         .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))

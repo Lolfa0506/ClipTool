@@ -135,11 +135,11 @@ impl Outlet {
     }
 }
 
+/// Names of the outputs and inputs (Windows asked directly, see `endpoint_list`).
 pub fn list_devices() -> (Vec<String>, Vec<String>) {
-    let host = cpal::default_host();
-    let outs = host.output_devices().map(|ds| ds.filter_map(|d| d.name().ok()).collect()).unwrap_or_default();
-    let ins = host.input_devices().map(|ds| ds.filter_map(|d| d.name().ok()).collect()).unwrap_or_default();
-    (outs, ins)
+    let list = endpoint_list().unwrap_or_default();
+    let names = |output: bool| list.iter().filter(|e| e.1 == output).filter_map(|e| e.0.clone()).collect();
+    (names(true), names(false))
 }
 
 /// Linear resampler to 48 kHz that keeps its phase across callbacks.
@@ -375,6 +375,42 @@ fn stereo(c: &[f32], surround: bool) -> [f32; 2] {
     [side(c[0], left), side(c[1], right)]
 }
 
+/// Makes the current thread one that Windows schedules for sound (MMCSS "Audio"), as players and recorders do:
+/// under a game's load a thread of normal priority comes too late now and then, and sound is lost. (cpal means
+/// to do this itself, but hands Windows the thread's ID where it wants a handle, so nothing happens.)
+pub(crate) fn audio_thread_priority() {
+    use windows::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    let mut task = 0u32;
+    if unsafe { AvSetMmThreadCharacteristicsW(windows::core::w!("Audio"), &mut task) }.is_err() {
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    }
+}
+
+/// Keeps a stereo pair below full scale without cutting it flat: turned down at once where a peak would go
+/// over, back up within about 150 ms after it. Sources that are loud together (game and voice chat at full
+/// volume, a fader above 0 dB) would else be clipped, which crackles.
+#[derive(Clone, Copy)]
+struct Limiter {
+    gain: f32,
+}
+
+impl Limiter {
+    const CEIL: f32 = 0.98;
+    const RELEASE: f32 = 1.0 / (0.15 * RATE as f32);
+
+    fn new() -> Self {
+        Limiter { gain: 1.0 }
+    }
+
+    fn apply(&mut self, l: f32, r: f32) -> [f32; 2] {
+        let (l, r) = (finite(l), finite(r));
+        let peak = l.abs().max(r.abs());
+        let most = if peak > Self::CEIL { Self::CEIL / peak } else { 1.0 };
+        self.gain = if most < self.gain { most } else { (self.gain + (1.0 - self.gain) * Self::RELEASE).min(most) };
+        [l * self.gain, r * self.gain]
+    }
+}
+
 /// Unchanged up to KNEE; above it bent smoothly towards full scale, never beyond it.
 fn soft(x: f32) -> f32 {
     const KNEE: f32 = 0.9;
@@ -437,51 +473,68 @@ fn new_ring() -> Ring {
     Arc::new(Mutex::new(VecDeque::with_capacity(RATE as usize)))
 }
 
-/// A cpal device: output (loopback) or input (microphone, optionally denoised).
-fn open_device(device: &Device, loopback: bool, kind: Kind, denoise: Option<bool>) -> Result<Source, String> {
+/// A cpal device: output (loopback) or input (microphone, optionally denoised). `name`: its name as
+/// `find_device` found it (cpal's `name()` may end the app, see `endpoint_list`).
+fn open_device(device: &Device, name: String, loopback: bool, kind: Kind, denoise: Option<bool>) -> Result<Source, String> {
     let cfg = if loopback { device.default_output_config() } else { device.default_input_config() }
         .map_err(|e| e.to_string())?;
     let channels = cfg.channels() as usize;
     let rate = cfg.sample_rate().0;
     let ring = new_ring();
-    let r = ring.clone();
-    let mut rs = Resampler::new(rate);
-    let mut dn = denoise.map(Denoiser::new);
-    let mut pick = (!loopback && channels > 1).then(|| Pick::new(rate));
-    let mut handle = move |mut frames: Vec<[f32; 2]>| {
-        if let Some(p) = pick.as_mut() {
-            p.apply(&mut frames);
-        }
-        let mut out = Vec::with_capacity(frames.len() * 2);
-        rs.process(&frames, &mut out);
-        if let Some(d) = dn.as_mut() {
-            let mut clean = Vec::with_capacity(out.len() + 480);
-            d.process(&out, &mut clean);
-            out = clean;
-        }
-        push(&r, &out);
-    };
-    let stream_cfg: cpal::StreamConfig = cfg.clone().into();
     let broken = Arc::new(AtomicBool::new(false));
-    let b = broken.clone();
-    let err = move |e| {
-        // (Only the first one: a device that is gone says so again and again.)
-        if !b.swap(true, Ordering::SeqCst) {
-            log::warn!("audio stream error: {e}");
+    let build = |buffer_size: cpal::BufferSize| {
+        let r = ring.clone();
+        let mut rs = Resampler::new(rate);
+        let mut dn = denoise.map(Denoiser::new);
+        let mut pick = (!loopback && channels > 1).then(|| Pick::new(rate));
+        let mut boosted = false;
+        let mut handle = move |mut frames: Vec<[f32; 2]>| {
+            if !boosted {
+                boosted = true;
+                audio_thread_priority();
+            }
+            if let Some(p) = pick.as_mut() {
+                p.apply(&mut frames);
+            }
+            let mut out = Vec::with_capacity(frames.len() * 2);
+            rs.process(&frames, &mut out);
+            if let Some(d) = dn.as_mut() {
+                let mut clean = Vec::with_capacity(out.len() + 480);
+                d.process(&out, &mut clean);
+                out = clean;
+            }
+            push(&r, &out);
+        };
+        let stream_cfg = cpal::StreamConfig { buffer_size, ..cfg.clone().into() };
+        let b = broken.clone();
+        let err = move |e| {
+            // (Only the first one: a device that is gone says so again and again.)
+            if !b.swap(true, Ordering::SeqCst) {
+                log::warn!("audio stream error: {e}");
+            }
+        };
+        match cfg.sample_format() {
+            SampleFormat::F32 => device.build_input_stream(
+                &stream_cfg, move |d: &[f32], _: &_| handle(to_stereo(d, channels, loopback, |x| x)), err, None),
+            SampleFormat::I16 => device.build_input_stream(
+                &stream_cfg, move |d: &[i16], _: &_| handle(to_stereo(d, channels, loopback, |x| x as f32 / 32768.0)), err, None),
+            SampleFormat::I32 => device.build_input_stream(
+                &stream_cfg, move |d: &[i32], _: &_| handle(to_stereo(d, channels, loopback, |x| x as f32 / 2_147_483_648.0)), err, None),
+            _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
         }
     };
-    let stream = match cfg.sample_format() {
-        SampleFormat::F32 => device.build_input_stream(
-            &stream_cfg, move |d: &[f32], _: &_| handle(to_stereo(d, channels, loopback, |x| x)), err, None),
-        SampleFormat::I16 => device.build_input_stream(
-            &stream_cfg, move |d: &[i16], _: &_| handle(to_stereo(d, channels, loopback, |x| x as f32 / 32768.0)), err, None),
-        SampleFormat::I32 => device.build_input_stream(
-            &stream_cfg, move |d: &[i32], _: &_| handle(to_stereo(d, channels, loopback, |x| x as f32 / 2_147_483_648.0)), err, None),
-        other => return Err(format!("sample format {other:?} not supported")),
+    if !matches!(cfg.sample_format(), SampleFormat::F32 | SampleFormat::I16 | SampleFormat::I32) {
+        return Err(format!("sample format {:?} not supported", cfg.sample_format()));
     }
-    .map_err(|e| e.to_string())?;
+    // Room for 100 ms in Windows' buffer: with the default one (about 20 ms) sound is lost whenever a game keeps
+    // the PC so busy that this thread comes that late. (It still gets the sound every 10 ms.)
+    let stream = build(cpal::BufferSize::Fixed(rate / 10))
+        .or_else(|e| {
+            log::info!("audio buffer of 100 ms: {e}; with the default one");
+            build(cpal::BufferSize::Default)
+        })
+        .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
-    let name = device.name().unwrap_or_default();
     log::info!("audio source {kind:?}: {name} ({channels} ch, {rate} Hz){}", if denoise.is_some() { ", noise suppression" } else { "" });
     Ok(Source {
         device: name,
@@ -536,19 +589,68 @@ fn open_test(kind: Kind) -> Source {
     Source { _test: Some(run), ..Source::new(ring, kind) }
 }
 
-fn find_device(name: &str, output: bool) -> Option<Device> {
+/// The device of the settings (the one with that name, or the first whose name starts with it), else Windows'
+/// default one; with its name.
+fn find_device(name: &str, output: bool) -> Option<(Device, String)> {
     let host = cpal::default_host();
     if !name.is_empty() {
-        // (By the name first. Asking every device what it can do, as the lists of outputs and inputs do, takes
-        // long, and the sound that is being recorded would wait for it.)
-        let fits = |d: &Device| d.name().is_ok_and(|n| n == name || n.starts_with(name))
-            && if output { d.default_output_config().is_ok() } else { d.default_input_config().is_ok() };
-        if let Some(d) = host.devices().ok().and_then(|mut ds| ds.find(fits)) {
-            return Some(d);
+        // (By the name first, asked from Windows directly; the device itself is the one at the same place in cpal's
+        // list, which asks Windows the same way. Asking every device what it can do, as cpal's lists of outputs and
+        // inputs do, takes long, and the sound that is being recorded would wait for it.)
+        for _ in 0..3 {
+            let (Some(list), Ok(devices)) = (endpoint_list(), host.devices()) else { break };
+            let devices: Vec<Device> = devices.collect();
+            // (A device came or went in between: the places would not match. Also one that went while another came.)
+            if devices.len() != list.len() || endpoint_list().as_ref() != Some(&list) {
+                continue;
+            }
+            let fits = |(n, out): &(Option<String>, bool)| *out == output && n.as_deref().is_some_and(|n| n == name || n.starts_with(name));
+            let found = list.into_iter().zip(devices).find(|(e, d)| {
+                fits(e) && if output { d.default_output_config().is_ok() } else { d.default_input_config().is_ok() }
+            });
+            if let Some(((n, _), d)) = found {
+                return Some((d, n.unwrap_or_default()));
+            }
+            break;
         }
         log::info!("audio device not found: {name}, using default");
     }
-    if output { host.default_output_device() } else { host.default_input_device() }
+    let device = if output { host.default_output_device() } else { host.default_input_device() }?;
+    Some((device, default_name(output).unwrap_or_default()))
+}
+
+/// Windows' audio endpoints that are plugged in and switched on, in the order in which cpal lists its devices
+/// (`devices()` asks Windows the same way): name and whether it is an output. The name is None where Windows
+/// cannot open the device's properties (some virtual or half-installed drivers): cpal's `name()` ends the app
+/// there (`expect`, and panic = abort), so it is never asked.
+fn endpoint_list() -> Option<Vec<(Option<String>, bool)>> {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::{eAll, eRender, IMMEndpoint, DEVICE_STATE_ACTIVE};
+    endpoints(|e| unsafe {
+        let all = e.EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE)?;
+        let mut list = Vec::new();
+        for i in 0..all.GetCount()? {
+            let device = all.Item(i)?;
+            let output = device.cast::<IMMEndpoint>().and_then(|p| p.GetDataFlow()).is_ok_and(|f| f == eRender);
+            list.push((endpoint_name(&device), output));
+        }
+        Ok(list)
+    })
+}
+
+/// The name Windows shows for an audio endpoint ("Speakers (Realtek Audio)").
+fn endpoint_name(device: &windows::Win32::Media::Audio::IMMDevice) -> Option<String> {
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::System::Com::STGM_READ;
+    let name = unsafe { device.OpenPropertyStore(STGM_READ).ok()?.GetValue(&PKEY_Device_FriendlyName).ok()? }.to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Name of Windows' default device for output or input.
+fn default_name(output: bool) -> Option<String> {
+    use windows::Win32::Media::Audio::{eCapture, eConsole, eRender};
+    endpoints(|e| unsafe { Ok(endpoint_name(&e.GetDefaultAudioEndpoint(if output { eRender } else { eCapture }, eConsole)?)) })
+        .flatten()
 }
 
 /// Windows' audio endpoints, asked directly: cpal only tells names, and asking for those may end the app (see
@@ -610,7 +712,7 @@ fn right_device(s: &mut Source, wanted: &str, output: bool) -> bool {
         return true;
     }
     s.devices = count;
-    !cpal::default_host().devices().is_ok_and(|mut ds| ds.any(|d| d.name().is_ok_and(|n| fits(&n))))
+    !endpoint_list().is_some_and(|l| l.iter().any(|(n, out)| *out == output && n.as_deref().is_some_and(|n| fits(n))))
 }
 
 /// The sound sources of a recording: opened, and opened again when a device was unplugged or another
@@ -678,7 +780,7 @@ impl Sources {
         let game = game.or_else(|| {
             find_device(&self.cfg.game_audio_device, true)
                 .ok_or_else(|| "no output device".to_string())
-                .and_then(|d| open_device(&d, true, Kind::Game, None))
+                .and_then(|(d, name)| open_device(&d, name, true, Kind::Game, None))
                 .map_err(|e| self.report("game audio", &e))
                 .ok()
         });
@@ -692,7 +794,7 @@ impl Sources {
         let denoise = match self.cfg.mic_denoise.as_str() { "strong" => Some(true), "normal" => Some(false), _ => None };
         let mic = find_device(&self.cfg.mic_device, false)
             .ok_or_else(|| "no microphone".to_string())
-            .and_then(|d| open_device(&d, false, Kind::Mic, denoise))
+            .and_then(|(d, name)| open_device(&d, name, false, Kind::Mic, denoise))
             .map_err(|e| match crate::mic::access() {
                 crate::mic::Access::Allowed => self.report("mic", &e),
                 // (The page shows what to do about it.)
@@ -825,7 +927,7 @@ pub fn set_mix(cfg: &Config) {
 }
 
 /// All processes: (id, parent, exe file in lower case).
-fn processes() -> Vec<(u32, u32, String)> {
+pub fn processes() -> Vec<(u32, u32, String)> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
     let mut list: Vec<(u32, u32, String)> = Vec::new();
@@ -1075,8 +1177,50 @@ fn cached_processes() -> Vec<(u32, u32, String)> {
     c.as_ref().map(|(_, l)| l.clone()).unwrap_or_default()
 }
 
-/// Windows' meter of every sound session on an output device: (process, [left, right] 0 to 1).
+/// Windows' meter of every sound session on an output device: (process, [left, right] 0 to 1). Read by a thread of
+/// its own while the page asks for them (see `meter_thread`); the first answer is empty.
 fn session_peaks() -> Vec<(u32, [f32; 2])> {
+    if !METER_THREAD.swap(true, Ordering::SeqCst)
+        && std::thread::Builder::new().name("audio-meters".into()).spawn(meter_thread).is_err()
+    {
+        METER_THREAD.store(false, Ordering::SeqCst);
+    }
+    PEAKS.lock().unwrap().clone()
+}
+
+/// The meters' last values (see `meter_thread`).
+static PEAKS: Mutex<Vec<(u32, [f32; 2])>> = Mutex::new(Vec::new());
+/// `meter_thread` runs.
+static METER_THREAD: AtomicBool = AtomicBool::new(false);
+
+/// Reads the sessions' meters every 50 ms while the page shows the mixer, and ends 2 s after it stopped asking.
+/// The devices and their sessions are listed anew only every 2 s: doing that for every answer, many times a
+/// second, kept Windows' sound service busy.
+fn meter_thread() {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    {
+        let mut meters = Vec::new();
+        let mut listed: Option<Instant> = None;
+        while watched() {
+            if !listed.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                meters = session_meters();
+                listed = Some(Instant::now());
+            }
+            let peaks = meters.iter().map(|(pid, m)| (*pid, meter_peak(m))).collect();
+            *PEAKS.lock().unwrap() = peaks;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        PEAKS.lock().unwrap().clear();
+    }
+    if com.is_ok() {
+        unsafe { CoUninitialize() };
+    }
+    METER_THREAD.store(false, Ordering::SeqCst);
+}
+
+/// The meters of the sound sessions on the output devices, with their processes.
+fn session_meters() -> Vec<(u32, windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation)> {
     use windows::core::Interface;
     use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
     use windows::Win32::Media::Audio::{eRender, IAudioSessionControl2, IAudioSessionManager2, DEVICE_STATE_ACTIVE};
@@ -1091,20 +1235,27 @@ fn session_peaks() -> Vec<(u32, [f32; 2])> {
                 let Ok(session) = sessions.GetSession(j) else { continue };
                 let Ok(pid) = session.cast::<IAudioSessionControl2>().and_then(|s| s.GetProcessId()) else { continue };
                 let Ok(meter) = session.cast::<IAudioMeterInformation>() else { continue };
-                let count = meter.GetMeteringChannelCount().unwrap_or(0) as usize;
-                let mut values = vec![0f32; count.clamp(1, 32)];
-                let p = if count >= 1 && meter.GetChannelsPeakValues(&mut values).is_ok() {
-                    [values[0], values[count.min(2) - 1]]
-                } else {
-                    let v = meter.GetPeakValue().unwrap_or(0.0);
-                    [v, v]
-                };
-                out.push((pid, [finite(p[0]).clamp(0.0, 1.0), finite(p[1]).clamp(0.0, 1.0)]));
+                out.push((pid, meter));
             }
         }
         Ok(out)
     })
     .unwrap_or_default()
+}
+
+/// [left, right] of a session's meter, 0 to 1.
+fn meter_peak(meter: &windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation) -> [f32; 2] {
+    unsafe {
+        let count = meter.GetMeteringChannelCount().unwrap_or(0) as usize;
+        let mut values = vec![0f32; count.clamp(1, 32)];
+        let p = if count >= 1 && meter.GetChannelsPeakValues(&mut values).is_ok() {
+            [values[0], values[count.min(2) - 1]]
+        } else {
+            let v = meter.GetPeakValue().unwrap_or(0.0);
+            [v, v]
+        };
+        [finite(p[0]).clamp(0.0, 1.0), finite(p[1]).clamp(0.0, 1.0)]
+    }
 }
 
 pub fn enabled(cfg: &Config) -> bool {
@@ -1166,6 +1317,13 @@ impl AudioMixer {
                 let start = Instant::now();
                 let mut produced: u64 = 0;
                 let (mut game, mut voice, mut mic, mut one) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                // The mix, then game, microphone and voice chat on their own.
+                let mut limits = [Limiter::new(); 4];
+                // (Late by more than MAX_STEP, sound would be skipped. The work is small.)
+                unsafe {
+                    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
                 while run.load(Ordering::Relaxed) {
                     let target = (start.elapsed().as_secs_f64() * RATE as f64) as u64;
                     let mut n = (target - produced) as usize;
@@ -1212,19 +1370,19 @@ impl AudioMixer {
                     }
                     drop(live);
                     let mut bytes = Vec::with_capacity(n * channels * 4);
-                    let mut put = |v: f32| bytes.extend_from_slice(&finite(v).clamp(-1.0, 1.0).to_le_bytes());
+                    let mut put = |v: [f32; 2]| {
+                        for x in v {
+                            bytes.extend_from_slice(&x.clamp(-1.0, 1.0).to_le_bytes());
+                        }
+                    };
                     for i in 0..n {
-                        put(game[i][0] + voice[i][0] + mic[i][0]);
-                        put(game[i][1] + voice[i][1] + mic[i][1]);
+                        put(limits[0].apply(game[i][0] + voice[i][0] + mic[i][0], game[i][1] + voice[i][1] + mic[i][1]));
                         if channels >= 6 {
-                            put(game[i][0]);
-                            put(game[i][1]);
-                            put(mic[i][0]);
-                            put(mic[i][1]);
+                            put(limits[1].apply(game[i][0], game[i][1]));
+                            put(limits[2].apply(mic[i][0], mic[i][1]));
                         }
                         if channels == 8 {
-                            put(voice[i][0]);
-                            put(voice[i][1]);
+                            put(limits[3].apply(voice[i][0], voice[i][1]));
                         }
                     }
                     if !feed.push(bytes) {
@@ -1616,6 +1774,50 @@ mod tests {
         assert_eq!(s.devices, device_count(), "until devices come or go again");
         s.default_id = Some("{0.0.0.00000000}.{gone}".into());
         assert!(!right_device(&mut s, "", true), "the default device is another one now");
+    }
+
+    /// Windows' endpoints asked directly: as many as cpal lists, in the same order and with the same names (cpal's
+    /// `name()` is asked here only where the properties could be opened: elsewhere it would end the test).
+    #[test]
+    fn endpoints_as_cpal_lists_them() {
+        let Some(list) = endpoint_list() else { return };
+        let devices: Vec<Device> = cpal::default_host().devices().unwrap().collect();
+        assert_eq!(list.len(), devices.len());
+        for ((name, _), d) in list.iter().zip(&devices) {
+            if let Some(n) = name {
+                assert_eq!(d.name().ok().as_deref(), Some(n.as_str()));
+            }
+        }
+        let (outs, ins) = list_devices();
+        assert_eq!(outs.len() + ins.len(), list.iter().filter(|e| e.0.is_some()).count());
+        if let Some(first) = outs.first() {
+            let (d, got) = find_device(first, true).expect("found by its name");
+            assert!(got.starts_with(first.as_str()));
+            assert_eq!(d.name().ok(), Some(got));
+        }
+        if let Some((d, got)) = find_device("", true) {
+            assert_eq!(default_name(true).unwrap_or_default(), got);
+            assert!(got.is_empty() || d.name().ok() == Some(got));
+        }
+        assert!(find_device("No such device here", false).is_none() == cpal::default_host().default_input_device().is_none());
+    }
+
+    /// The limiter: quiet sound unchanged, peaks never above its ceiling, back to full level after a peak.
+    #[test]
+    fn limiter_keeps_below_full_scale() {
+        let mut l = Limiter::new();
+        assert_eq!(l.apply(0.5, -0.25), [0.5, -0.25]);
+        for i in 0..4800 {
+            let x = 1.6 * (i as f32 * 0.07).sin();
+            let [a, b] = l.apply(x, -x);
+            assert!(a.abs() <= Limiter::CEIL + 1e-6 && b.abs() <= Limiter::CEIL + 1e-6, "{a} {b}");
+        }
+        assert!(l.gain < 0.7);
+        for _ in 0..RATE {
+            l.apply(0.1, 0.1);
+        }
+        assert!(l.gain > 0.999, "{}", l.gain);
+        assert_eq!(l.apply(f32::NAN, f32::INFINITY), [0.0, 0.0]);
     }
 
     /// `halt` lets the threads end (before ffmpeg is ended on purpose), `stop` waits for them.

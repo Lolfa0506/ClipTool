@@ -261,6 +261,7 @@ fn capture_thread(
         let _ = ready.send(Err(format!("CoInitializeEx failed: {}", windows::core::Error::from(com))));
         return;
     }
+    crate::audio::audio_thread_priority();
     // Scope so every COM object is released before CoUninitialize.
     {
         match open_stream(pid) {

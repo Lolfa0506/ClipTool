@@ -73,12 +73,21 @@ fn group() -> &'static Mutex<Option<Group>> {
 
 /// The local player got a kill; `total` = kills in this group so far (if the game tells).
 pub fn kill(game: Game, total: Option<u32>, knife: bool, wait: Duration) {
-    let mut g = group().lock().unwrap();
-    add_kill(&mut g, game, total, knife, wait, Instant::now());
-    log::info!("auto clip: {} kill #{}{}", game.key(), g.as_ref().unwrap().kills, if knife { " (knife)" } else { "" });
+    let replaced = {
+        let mut g = group().lock().unwrap();
+        let replaced = add_kill(&mut g, game, total, knife, wait, Instant::now());
+        log::info!("auto clip: {} kill #{}{}", game.key(), g.as_ref().unwrap().kills, if knife { " (knife)" } else { "" });
+        replaced
+    };
+    // The other game's group is complete: no more kills of it can come into this group. Decided after the lock is
+    // released, as the deciding thread and `flush` do (saving reads the settings and starts the clip).
+    if let Some(old) = replaced {
+        settle(old);
+    }
 }
 
-fn add_kill(g: &mut Option<Group>, game: Game, total: Option<u32>, knife: bool, wait: Duration, now: Instant) {
+/// Counts a kill into the group of `game`. Returns the group of another game it replaces, which must be settled.
+fn add_kill(g: &mut Option<Group>, game: Game, total: Option<u32>, knife: bool, wait: Duration, now: Instant) -> Option<Group> {
     match g.as_mut() {
         Some(cur) if cur.game == game => {
             cur.kills = total.unwrap_or(cur.kills + 1).max(cur.kills);
@@ -89,10 +98,9 @@ fn add_kill(g: &mut Option<Group>, game: Game, total: Option<u32>, knife: bool, 
             if !cur.closing {
                 cur.due = (now + wait).min(cur.first + max_group(game));
             }
+            None
         }
-        _ => {
-            *g = Some(Group { game, first: now, kills: total.unwrap_or(1).max(1), knife, clutch: None, due: now + wait, closing: false });
-        }
+        _ => g.replace(Group { game, first: now, kills: total.unwrap_or(1).max(1), knife, clutch: None, due: now + wait, closing: false }),
     }
 }
 
@@ -658,6 +666,21 @@ mod tests {
         let mut g = None;
         add_kill(&mut g, Game::Cs2, None, true, Duration::from_secs(25), ms(40_000));
         assert_eq!(g.as_ref().map(|c| (c.kills, c.knife, c.due, c.closing)), Some((1, true, ms(65_000), false)));
+    }
+
+    #[test]
+    fn a_kill_in_another_game_hands_back_the_pending_group() {
+        let t0 = Instant::now();
+        let wait = Duration::from_secs(60);
+        let mut g = None;
+        // Kills of one game only add up: nothing to settle.
+        for i in 0..3 {
+            assert!(add_kill(&mut g, Game::Valorant, None, false, wait, t0 + Duration::from_secs(i)).is_none());
+        }
+        // Another game: its kill begins a group of its own, the pending one comes back to be settled (not dropped).
+        let old = add_kill(&mut g, Game::Cs2, Some(1), false, Duration::from_secs(25), t0 + Duration::from_secs(5));
+        assert_eq!(old.map(|c| (c.game, c.kills)), Some((Game::Valorant, 3)));
+        assert_eq!(g.as_ref().map(|c| (c.game, c.kills)), Some((Game::Cs2, 1)));
     }
 
     fn cs2_msg(health: u64, kills: u64) -> serde_json::Value {

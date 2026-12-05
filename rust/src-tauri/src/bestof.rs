@@ -55,11 +55,18 @@ pub fn is_derived(stem: &str) -> bool {
     re.is_match(stem)
 }
 
+/// Videos the app makes from several clips, named like a clip of a game of their own: montages
+/// ("Montage_..."), best-ofs ("Best-of_...") and recaps ("Rückblick_..." or "Recap_...", after the
+/// language). `game` comes from the file name (see `describe` in main.rs).
+pub fn is_made_by_app_game(game: &str) -> bool {
+    let game = game.to_lowercase();
+    ["montage", "best-of", "rückblick", "recap"].iter().any(|g| game == *g)
+}
+
 /// Score of a clip, or None if it is not a candidate: favorites always are; otherwise only
 /// original auto clips. `game`/`rest` come from the file name (see `describe` in main.rs).
 pub fn score(game: &str, stem: &str, rest: &str, favorite: bool) -> Option<u32> {
-    let derived_game = ["montage", "best-of", "rückblick", "recap"];
-    if derived_game.iter().any(|g| game.to_lowercase() == *g) {
+    if is_made_by_app_game(game) {
         return None;
     }
     let label = label_score(rest);
@@ -177,6 +184,18 @@ mod tests {
         assert_eq!(score("VALORANT", "VALORANT_x_4K_schnitt", "4K schnitt", true), Some(140));
         assert_eq!(score("Montage", "Montage_x", "", true), None);
         assert_eq!(score("Best-of", "Best-of_x_Woche 47", "Woche 47", true), None);
+        assert_eq!(score("Rückblick", "Rückblick_x_VALORANT", "VALORANT", true), None);
+        assert_eq!(score("Recap", "Recap_x", "", true), None);
+    }
+
+    #[test]
+    fn montages_best_ofs_and_recaps_are_made_by_the_app() {
+        for game in ["Montage", "montage", "Best-of", "BEST-OF", "Rückblick", "RÜCKBLICK", "Recap", "recap"] {
+            assert!(is_made_by_app_game(game), "{game}");
+        }
+        for game in ["VALORANT", "CS2", "", "Montage 2", "Recaps", "Best of"] {
+            assert!(!is_made_by_app_game(game), "{game}");
+        }
     }
 
     #[test]

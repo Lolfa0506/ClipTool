@@ -57,7 +57,61 @@ const IDLE_PRIORITY: u32 = 0x0000_0040;
 pub fn background_command(program: impl AsRef<OsStr>) -> Command {
     let mut c = Command::new(program);
     c.creation_flags(DETACHED_PROCESS | if GAME_RUNS.load(Ordering::SeqCst) { IDLE_PRIORITY } else { BELOW_NORMAL_PRIORITY });
+    c.env(BACKGROUND_MARK, "1");
     c
+}
+
+/// Marks a `background_command` (see `calm_on_game`). ffmpeg does not read it.
+const BACKGROUND_MARK: &str = "CLIPTOOL_BACKGROUND";
+
+/// The programs of `background_command` that run now (exports, montages, previews, ...): handles of their own.
+static BACKGROUND: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps a program of `background_command` on the list while it runs (until this is dropped): a game that starts
+/// meanwhile puts it out of its way (`calm_background`), as one started later is from the start. Other programs
+/// are not listed.
+pub struct Calm(Option<usize>);
+
+pub fn calm_on_game(cmd: &Command, child: &Child) -> Calm {
+    use windows::Win32::System::Threading::PROCESS_SET_INFORMATION;
+    if !cmd.get_envs().any(|(k, _)| k == OsStr::new(BACKGROUND_MARK)) {
+        return Calm(None);
+    }
+    // (A handle of its own: the process ID could be another program's once this one ended.)
+    let Ok(h) = (unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, child.id()) }) else { return Calm(None) };
+    let raw = h.0 as usize;
+    BACKGROUND.lock().unwrap_or_else(|e| e.into_inner()).push(raw);
+    // (A game may have started between making the command and starting it.)
+    if GAME_RUNS.load(Ordering::SeqCst) {
+        set_idle(raw);
+    }
+    Calm(Some(raw))
+}
+
+impl Drop for Calm {
+    fn drop(&mut self) {
+        if let Some(raw) = self.0.take() {
+            BACKGROUND.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| *h != raw);
+            unsafe {
+                let _ = CloseHandle(HANDLE(raw as _));
+            }
+        }
+    }
+}
+
+/// A game started: the programs of `background_command` that run now get only the time nobody else wants (an export
+/// started just before would else keep its share, and use the same video encoder as the recording).
+pub fn calm_background() {
+    for raw in BACKGROUND.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        set_idle(*raw);
+    }
+}
+
+fn set_idle(raw: usize) {
+    use windows::Win32::System::Threading::{SetPriorityClass, IDLE_PRIORITY_CLASS};
+    unsafe {
+        let _ = SetPriorityClass(HANDLE(raw as _), IDLE_PRIORITY_CLASS);
+    }
 }
 
 /// Work that belongs to the recording (reading the kill feed): behind the game, but it must get its turn.
@@ -91,6 +145,7 @@ pub fn run(cmd: &mut Command) -> std::io::Result<Output> {
     }
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     kill_with_app(&child);
+    let _calm = calm_on_game(cmd, &child);
     let Some(stop) = STOP.with(|s| s.get()) else { return child.wait_with_output() };
     // (Both pipes are read all the time: a full one would hold up the program.)
     fn all(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
@@ -818,6 +873,30 @@ mod file_tests {
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    /// A program of `background_command` that runs when a game starts gets only the time nobody else wants; others
+    /// are left alone.
+    #[test]
+    fn background_programs_make_way_for_a_game() {
+        use windows::Win32::System::Threading::{GetPriorityClass, IDLE_PRIORITY_CLASS};
+        let mut cmd = background_command("cmd");
+        cmd.args(["/c", "ping", "-n", "4", "127.0.0.1"]).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        let calm = calm_on_game(&cmd, &child);
+        let raw = calm.0.expect("listed");
+        assert!(BACKGROUND.lock().unwrap().contains(&raw));
+        calm_background();
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, child.id()) }.unwrap();
+        assert_eq!(unsafe { GetPriorityClass(h) }, IDLE_PRIORITY_CLASS.0);
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        drop(calm);
+        assert!(!BACKGROUND.lock().unwrap().contains(&raw), "off the list once it ended");
+        assert!(calm_on_game(&hidden_command("cmd"), &child).0.is_none(), "not one of background_command");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 
     #[test]
     fn secrets_are_encrypted() {

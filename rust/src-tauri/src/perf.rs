@@ -45,9 +45,15 @@ const SPARE_SECONDS: usize = 30;
 const ACQUIRE_TIMEOUT_MS: u32 = 100;
 /// A longer pause between two screen updates is an idle screen, not a slow frame.
 const MAX_FRAME_MS: f32 = 2000.0;
-/// Back-off for re-creating the desktop duplication (doubles while it keeps failing).
+/// Back-off for re-creating the desktop duplication (doubles while it keeps failing). Each attempt creates a D3D11
+/// device: when duplication is refused for good (another program holds it, protected content, the output is gone),
+/// that happens only once a minute.
 const RETRY_MIN: Duration = Duration::from_millis(250);
-const RETRY_MAX: Duration = Duration::from_secs(3);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+/// Pause after the duplication ended with another error than a lost access.
+const RETRY_ERROR: Duration = Duration::from_secs(3);
+/// A duplication that worked this long was a success: the back-off starts over.
+const DUPLICATION_STABLE: Duration = Duration::from_secs(10);
 /// Wildcard counters only know the instances that existed when they were added.
 const PDH_REFRESH: Duration = Duration::from_secs(10);
 const PROCESS_RETRY: Duration = Duration::from_secs(10);
@@ -418,15 +424,32 @@ fn duplication_thread(index: u32, shared: &Shared) {
                     log::warn!("perf: desktop duplication of output {index} failed: {e}");
                     last_error = Some(e.code());
                 }
-                retry = (retry * 2).clamp(RETRY_MIN, RETRY_MAX);
+                retry = next_retry(retry, None);
                 continue;
             }
         };
         last_error = None;
         shared.set_counting(true);
+        let started = Instant::now();
         let lost = watch(&dup, &mut FrameClock::new(freq), shared);
         shared.set_counting(false);
-        retry = if lost { RETRY_MIN } else { RETRY_MAX };
+        retry = next_retry(retry, Some((started.elapsed(), lost)));
+    }
+}
+
+/// Pause before the next attempt to duplicate the output, after a pause of `prev` before this one. `worked`: how
+/// long the duplication ran and whether it ended by a lost access (a mode change, a UAC prompt: re-created soon);
+/// None if it could not be created. One that ends right after it was created (access lost again and again) counts
+/// as a failure: the pause keeps doubling, up to RETRY_MAX. (A sampler for another output has a thread of its own,
+/// which starts from the beginning.)
+fn next_retry(prev: Duration, worked: Option<(Duration, bool)>) -> Duration {
+    let first = match worked {
+        Some((_, false)) => RETRY_ERROR,
+        _ => RETRY_MIN,
+    };
+    match worked {
+        Some((ran, _)) if ran >= DUPLICATION_STABLE => first,
+        _ => (prev * 2).clamp(first, RETRY_MAX),
     }
 }
 
@@ -827,6 +850,26 @@ mod tests {
         // A 1.5 s hitch is still a frame time.
         assert_eq!(clock.frame(0x1_0000_0000 + 5 * FREQ + 15_000_000, 1, &mut out), 1);
         assert_eq!(out, vec![1500.0]);
+    }
+
+    #[test]
+    fn duplication_backs_off_while_it_keeps_failing() {
+        let ms = Duration::from_millis;
+        // Refused again and again: 0.25 s, 0.5 s, 1 s ... up to a minute, then once a minute.
+        let mut retry = Duration::ZERO;
+        let mut pauses = Vec::new();
+        for _ in 0..12 {
+            retry = next_retry(retry, None);
+            pauses.push(retry.as_millis());
+        }
+        assert_eq!(pauses, [250, 500, 1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000, 60000]);
+        // A duplication that worked a while starts over: soon after a lost access, a few seconds after another error.
+        assert_eq!(next_retry(RETRY_MAX, Some((Duration::from_secs(600), true))), RETRY_MIN);
+        assert_eq!(next_retry(RETRY_MAX, Some((DUPLICATION_STABLE, false))), RETRY_ERROR);
+        // One lost right after it was created is no success.
+        assert_eq!(next_retry(ms(250), Some((ms(50), true))), ms(500));
+        assert_eq!(next_retry(ms(250), Some((ms(50), false))), RETRY_ERROR);
+        assert_eq!(next_retry(Duration::from_secs(40), Some((ms(50), true))), RETRY_MAX);
     }
 
     #[test]

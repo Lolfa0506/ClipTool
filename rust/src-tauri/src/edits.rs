@@ -365,12 +365,29 @@ fn round_ms(t: f64) -> f64 {
     (t * 1000.0).round() / 1000.0
 }
 
+/// Where the input of segment `s` starts in the clip and how long it is, for ffmpeg ("-t" not for the `last`
+/// one: it goes to the end). The borders are rounded, not the lengths: rounded each by itself, a segment could end
+/// 1 ms before or after the next one starts, and a picture and 48 sound samples would be lost or there twice.
+fn seek_args(s: &Segment, last: bool) -> Vec<String> {
+    let (a, b) = (round_ms(s.start), round_ms(s.end));
+    let mut args = Vec::new();
+    if a > 0.0 {
+        args.extend(["-ss".into(), format!("{a:.3}")]);
+    }
+    if !last {
+        args.extend(["-t".into(), format!("{:.3}", b - a)]);
+    }
+    args
+}
+
 /// `s` in pieces of at most `size` pictures at the `times` (see `frame_times`), in the order they play, so the
 /// last one first, and the time of its last picture. `open`: it lasts to the end of the clip, whatever that
 /// is. The borders are between two pictures, so none is in two pieces or in none.
 fn pieces(s: &Segment, times: &[f64], size: usize, open: bool) -> (Vec<Piece>, f64) {
-    // What ffmpeg takes for "-ss start -t length": from the first picture on that is not before the start.
-    let (start, len) = (round_ms(s.start), round_ms(s.end - s.start));
+    // What ffmpeg takes for "-ss start -t length": from the first picture on that is not before the start. (The
+    // length as in `seek_args`, so backwards has the very pictures the segment has forwards.)
+    let start = round_ms(s.start);
+    let len = round_ms(s.end) - start;
     let Some(a) = times.iter().position(|t| *t >= -1e-6) else { return (Vec::new(), 0.0) };
     let n = times[a..].iter().take_while(|t| open || **t - times[a] < len - 1e-6).count();
     let count = n.div_ceil(size);
@@ -657,12 +674,7 @@ fn render_as(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, effec
         let threads = decoder_args(segs.len());
         for (i, s) in segs.iter().enumerate() {
             args.extend(threads.iter().cloned());
-            if s.start > 0.0005 {
-                args.extend(["-ss".into(), format!("{:.3}", s.start)]);
-            }
-            if i + 1 < segs.len() {
-                args.extend(["-t".into(), format!("{:.3}", s.end - s.start)]);
-            }
+            args.extend(seek_args(s, i + 1 == segs.len()));
             args.extend(input(src));
         }
         for (j, e) in effects.iter().filter(|e| matches!(e, Effect::Sticker { .. })).enumerate() {
@@ -923,6 +935,31 @@ mod tests {
         assert_eq!(piece_size(&video(3840, 2160, "60")), 20);
         assert_eq!(piece_size(&video(15360, 8640, "60")), 4);
         assert_eq!(piece_size(&video(0, 0, "x")), 30);
+    }
+
+    /// Every segment's input ends to the ms where the next one starts (no picture or sound lost or there twice),
+    /// and one that plays backwards takes as long a stretch as forwards.
+    #[test]
+    fn segments_meet_to_the_ms() {
+        let seg = |start, end| Segment { start, end, speed: 1.0, reverse: false, zoom: None };
+        let borders = [0.0, 1.2344, 2.3456, 3.0005, 4.99951, 5.1116, 6.0];
+        let segs: Vec<Segment> = borders.windows(2).map(|w| seg(w[0], w[1])).collect();
+        let ms = |args: &[String], flag: &str| {
+            args.iter().position(|a| a == flag).map(|i| (args[i + 1].parse::<f64>().unwrap() * 1000.0).round() as i64)
+        };
+        let mut at = 0;
+        for (i, s) in segs.iter().enumerate() {
+            let args = seek_args(s, i + 1 == segs.len());
+            assert_eq!(ms(&args, "-ss").unwrap_or(0), at, "segment {i} starts where the one before ends: {args:?}");
+            match ms(&args, "-t") {
+                Some(t) => at += t,
+                None => assert_eq!(i + 1, segs.len(), "only the last one goes to the end"),
+            }
+        }
+        assert_eq!(at, 5112);
+        // 1.234 to 2.346: a picture 1.1115 s after the first one is in it (rounded by itself, the length would be 1.111).
+        let (_, last) = pieces(&Segment { reverse: true, ..seg(1.2344, 2.3456) }, &[0.0, 0.5, 1.1115, 1.5], 50, false);
+        assert!((last - 1.1115).abs() < 1e-9, "{last}");
     }
 
     /// Backwards in pieces gives the same pictures, times and sound as all at once, also with odd times and

@@ -278,8 +278,9 @@ fn post(sub: &Sub, msg: &Message) -> Result<u16, String> {
             Ok(code)
         }
         // Without details: they go to the phone, which does not have to know what is reachable here.
-        Err(e) => {
-            log::warn!("push: {e}");
+        // (Nor the address in the log: it is the phone's own link at the push service.)
+        Err(ureq::Error::Transport(t)) => {
+            log::warn!("push: {}", t.kind());
             Err("not reachable".into())
         }
     }

@@ -97,9 +97,19 @@ pub(crate) fn wake(addr: SocketAddr, accept: &JoinHandle<()>, within: Duration) 
     true
 }
 
-/// Address of this PC in the home network: the one Windows would use to reach the internet.
+/// Address of this PC in the home network: the one Windows would use to reach the internet, unless that is
+/// the address of a VPN (the phone cannot reach it): then that of the network card (Wi-Fi or cable).
 /// (A UDP "connect" only picks the route, it sends nothing.)
 pub(crate) fn lan_ip() -> Option<IpAddr> {
+    let cards = card_ips();
+    let route = route_ip();
+    match route {
+        Some(IpAddr::V4(ip)) if cards.is_empty() || cards.contains(&ip) => route,
+        _ => cards.first().map(|ip| IpAddr::V4(*ip)).or(route),
+    }
+}
+
+fn route_ip() -> Option<IpAddr> {
     for target in ["8.8.8.8:53", "192.168.0.1:9", "10.0.0.1:9", "172.16.0.1:9"] {
         let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { continue };
         if sock.connect(target).is_err() {
@@ -113,6 +123,69 @@ pub(crate) fn lan_ip() -> Option<IpAddr> {
         }
     }
     None
+}
+
+/// Private IPv4 addresses of the network cards that are connected and have a gateway (Wi-Fi or cable, not a
+/// VPN or a virtual machine's switch), the one Windows prefers first.
+fn card_ips() -> Vec<std::net::Ipv4Addr> {
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    const ETHERNET: u32 = 6;
+    const WIFI: u32 = 71;
+    const VIRTUAL: [&str; 10] = ["virtual", "vpn", "tap-", "tap ", "wireguard", "hyper-v", "vmware", "vethernet", "tunnel", "nord"];
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 16 * 1024;
+    let mut buf: Vec<u64> = Vec::new(); // (8-byte aligned)
+    let mut ok = false;
+    for _ in 0..3 {
+        buf = vec![0u64; size as usize / 8 + 1];
+        let r = unsafe {
+            GetAdaptersAddresses(AF_INET.0 as u32, flags, None, Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH), &mut size)
+        };
+        if r == ERROR_SUCCESS.0 {
+            ok = true;
+            break;
+        }
+        if r != ERROR_BUFFER_OVERFLOW.0 {
+            break;
+        }
+    }
+    if !ok {
+        return Vec::new();
+    }
+    let mut found: Vec<(u32, std::net::Ipv4Addr)> = Vec::new();
+    let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !p.is_null() {
+        let a = unsafe { &*p };
+        p = a.Next;
+        let name = unsafe { a.Description.to_string() }.unwrap_or_default().to_lowercase();
+        if !(a.IfType == ETHERNET || a.IfType == WIFI) || a.OperStatus != IfOperStatusUp || a.FirstGatewayAddress.is_null()
+            || VIRTUAL.iter().any(|v| name.contains(v))
+        {
+            continue;
+        }
+        let mut u = a.FirstUnicastAddress;
+        while !u.is_null() {
+            let ua = unsafe { &*u };
+            u = ua.Next;
+            let sa = ua.Address.lpSockaddr;
+            if sa.is_null() || unsafe { (*sa).sa_family } != AF_INET {
+                continue;
+            }
+            let b = unsafe { (*(sa as *const SOCKADDR_IN)).sin_addr.S_un.S_un_b };
+            let ip = std::net::Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4);
+            if ip.is_private() {
+                found.push((a.Ipv4Metric, ip));
+            }
+        }
+    }
+    found.sort_by_key(|f| f.0);
+    found.into_iter().map(|f| f.1).collect()
 }
 
 pub(crate) fn token() -> Result<String, String> {

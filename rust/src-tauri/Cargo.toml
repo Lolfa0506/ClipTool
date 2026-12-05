@@ -34,6 +34,7 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 sha2 = "0.11"
 getrandom = "0.2"
 nnnoiseless = "0.5"
+png = "0.18"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 # The same versions Tauri's web view uses (page_active in main.rs).
 webview2-com = "0.39"
@@ -70,11 +71,16 @@ features = [
     "Win32_Storage_Packaging_Appx",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_UI_Shell_PropertiesSystem",
     "Storage",
     "Data_Xml_Dom",
     "Win32_System_Com",
     "Win32_System_SystemInformation",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Foundation",
     "Foundation_Collections",
     "Globalization",

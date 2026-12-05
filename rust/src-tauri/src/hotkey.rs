@@ -67,6 +67,13 @@ fn split(hotkey: &str) -> Result<(HOT_KEY_MODIFIERS, String), String> {
     Ok((mods, key.clone()))
 }
 
+/// What a hotkey is, however it is written ("Ctrl+Alt+F9" and "alt + ctrl+f9" are one): modifiers and key name.
+/// (Not the virtual key: "enter" and "numenter" have the same one, but are two keys, see the numpad hook.)
+pub fn identity(hotkey: &str) -> Option<(u32, String)> {
+    let (mods, key) = split(hotkey).ok()?;
+    Some((mods.0, if key == "printscreen" { "print".into() } else { key }))
+}
+
 /// "ctrl+alt+f8" -> (modifiers, virtual key). Also checks numpad names ("num1", "numadd", ...).
 pub fn parse(hotkey: &str) -> Result<(HOT_KEY_MODIFIERS, u32), String> {
     let (mods, key) = split(hotkey)?;
@@ -352,6 +359,15 @@ impl Drop for HotkeyListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_key_however_written() {
+        assert_eq!(identity("Ctrl+Alt+F9"), identity("alt + control+f9"));
+        assert_eq!(identity("alt+Print"), identity("ALT+printscreen"));
+        assert_ne!(identity("ctrl+alt+f9"), identity("ctrl+alt+f8"));
+        assert_ne!(identity("ctrl+enter"), identity("ctrl+numenter"));
+        assert_eq!(identity(""), None);
+    }
 
     #[test]
     fn f12_alone_belongs_to_windows() {

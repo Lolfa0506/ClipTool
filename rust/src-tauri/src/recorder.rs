@@ -314,6 +314,10 @@ impl CaptureWatch {
 /// So many more segments stay while a clip is being saved.
 const SPARE: usize = 15;
 
+/// Seconds of segments the disk buffer keeps on top of its length at most (see `cleanup_loop`: two more, those that
+/// stay while a clip is being saved, and one for the rounding).
+const DISK_EXTRA_S: u32 = (3 + SPARE as u32) * SEGMENT_S;
+
 const GONE_WINDOW: &str = "the window is gone";
 const NO_PICTURES: &str = "the screen brings no pictures";
 const OTHER_SIZE: &str = "the window has another size";
@@ -359,6 +363,15 @@ impl<'a> Busy<'a> {
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A clip that is about to be saved, counted until this goes (see `Recorder::begin_save`).
+pub struct Saving(Arc<Recorder>);
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        self.0.saving.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -556,6 +569,8 @@ pub struct Recorder {
     /// Chunks in memory (RAM buffer); None while the buffer is on the disk.
     mem: Arc<Mutex<Option<MemState>>>,
     ram_mode: AtomicBool,
+    /// Seconds the disk buffer of the running recording may keep at most: what fit on its drive at the start.
+    disk_seconds: AtomicU32,
     /// HDR tone mapping failed on this PC (libplacebo/Vulkan): record without it.
     hdr_failed: AtomicBool,
     /// The running recording converts HDR.
@@ -610,6 +625,7 @@ impl Recorder {
             markers: Mutex::new(Vec::new()),
             mem: Arc::new(Mutex::new(None)),
             ram_mode: AtomicBool::new(false),
+            disk_seconds: AtomicU32::new(u32::MAX),
             hdr_failed: AtomicBool::new(false),
             hdr_active: AtomicBool::new(false),
             session: Mutex::new(None),
@@ -658,15 +674,13 @@ impl Recorder {
     }
 
     // ------------------------------------------------------------- encoder
+    /// (Not longer than 10 s: a driver that hangs while it starts its encoder would hold up the start, and with it
+    /// stopping and quitting, for ever.)
     fn encoder_works(ffmpeg: &Path, enc: &str) -> bool {
-        hidden_command(ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=640x360:r=30:d=0.3",
-                   "-pix_fmt", "nv12", "-c:v", enc, "-f", "null", "-"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        let mut cmd = hidden_command(ffmpeg);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=640x360:r=30:d=0.3",
+                  "-pix_fmt", "nv12", "-c:v", enc, "-f", "null", "-"]);
+        run_for(&mut cmd, Duration::from_secs(10))
     }
 
     fn cache_file() -> PathBuf {
@@ -721,6 +735,13 @@ impl Recorder {
     fn remember_family(&self, family: &str) {
         let cfg = self.cfg();
         self.encoder_cache.lock().unwrap().insert((cfg.encoder.clone(), cfg.codec.clone()), family.into());
+    }
+
+    /// The family picked for the current encoder/codec settings, if one was. (Unlike `pick_encoder` it tests none:
+    /// that takes seconds.)
+    fn picked(&self) -> Option<String> {
+        let cfg = self.cfg();
+        self.encoder_cache.lock().unwrap().get(&(cfg.encoder.clone(), cfg.codec.clone())).cloned()
     }
 
     /// A new game: what did not work for the one before may work now.
@@ -884,7 +905,9 @@ impl Recorder {
             self.report_running(); // (somebody else was quicker; the status says "starting")
             return;
         }
-        if self.stops.load(Ordering::SeqCst) != stops {
+        // Every way out below takes seconds, and stopping waits for `inner` meanwhile: none after a stop.
+        let stopped = || self.stops.load(Ordering::SeqCst) != stops;
+        if stopped() {
             drop(inner);
             self.give_up(None);
             (self.on_status)("stopped", t("status_off"));
@@ -896,7 +919,7 @@ impl Recorder {
         let mut result = self.start_locked(&mut inner, true);
         let cfg = self.cfg();
         let much = !cfg.bitrate_auto && cfg.max_bitrate_mbps > SAFE_MBPS;
-        if result.is_err() && much {
+        if result.is_err() && much && !stopped() {
             // Not every encoder takes that much in every format and size.
             log::warn!("start failed, retrying with {SAFE_MBPS} Mbit/s");
             Self::cleanup(&mut inner);
@@ -906,20 +929,42 @@ impl Recorder {
                 self.rate_limit.store(MAX_MBPS, Ordering::SeqCst); // that was not the reason
             }
         }
-        if result.is_err() && self.hdr_active.load(Ordering::SeqCst) {
+        if result.is_err() && self.hdr_active.load(Ordering::SeqCst) && !stopped() {
             // libplacebo needs Vulkan; without it record without the HDR conversion.
             log::warn!("HDR tone mapping failed, recording without it");
             self.hdr_failed.store(true, Ordering::SeqCst);
             Self::cleanup(&mut inner);
             result = self.start_locked(&mut inner, true);
         }
-        if result.is_err() && self.current_window.lock().unwrap().is_some() {
+        let nvenc = || self.picked().as_deref() == Some("nvenc");
+        // (Not for a window that is gone meanwhile: the monitor would be recorded with the copy, which it may not need.)
+        let window = self.current_window.lock().unwrap().is_some_and(display::window_alive);
+        if result.is_err() && window && nvenc() && !stopped() {
+            // A window that was only just being made or sized at the first try: once more as it was. Only what
+            // fails twice speaks for the copy below, which is kept as long as ClipTool runs.
+            log::warn!("window capture failed, trying it once more");
+            Self::cleanup(&mut inner);
+            result = self.start_locked(&mut inner, true);
+        }
+        if result.is_err() && window && nvenc() && !stopped() {
+            // A laptop whose screen hangs on the other GPU (see below) records the game window, too, with a copy
+            // through RAM. Tried before the window is given up: the monitor would show everything on it, in every
+            // clip, as long as the game runs.
+            log::warn!("NVENC direct failed on the window, retrying with frame copy");
+            Self::cleanup(&mut inner);
+            self.remember_family("nvenc-dl");
+            result = self.start_locked(&mut inner, true);
+            if result.is_err() {
+                self.remember_family("nvenc"); // that was not the reason: the window is, for the steps below
+            }
+        }
+        if result.is_err() && self.current_window.lock().unwrap().is_some() && !stopped() {
             log::warn!("window capture failed, recording the monitor instead");
             *self.window_failed.lock().unwrap() = *self.current_window.lock().unwrap();
             Self::cleanup(&mut inner);
             result = self.start_locked(&mut inner, false);
         }
-        if result.is_err() && self.pick_encoder().map(|(f, _)| f == "nvenc").unwrap_or(false) {
+        if result.is_err() && nvenc() && !stopped() {
             // Typical for laptops: the screen hangs on the Intel/AMD iGPU, so NVENC cannot
             // take the frames directly. Retry with a copy through RAM and keep that choice.
             log::warn!("NVENC direct failed, retrying with frame copy");
@@ -927,18 +972,26 @@ impl Recorder {
             self.remember_family("nvenc-dl");
             result = self.start_locked(&mut inner, false);
         }
-        if result.is_err() && much {
+        if result.is_err() && much && !stopped() {
             // That and one of the reasons above.
             Self::cleanup(&mut inner);
             self.rate_limit.store(SAFE_MBPS, Ordering::SeqCst);
             result = self.start_locked(&mut inner, false);
         }
         if let Err(e) = result {
-            log::error!("start failed: {e}");
             Self::cleanup(&mut inner);
             // None of the ways out helped: none of them counts.
             self.encoder_cache.lock().unwrap().retain(|(encoder, _), f| !f.ends_with("-dl") && (encoder != "auto" || !Self::way_out(f)));
             (self.hdr_failed.store(hdr_failed, Ordering::SeqCst), *self.window_failed.lock().unwrap() = window_failed);
+            if stopped() {
+                // Stopped before every way was tried: nothing to report, and nothing says the encoders are broken.
+                log::warn!("start failed ({e}), stopped meanwhile");
+                drop(inner);
+                self.give_up(None);
+                (self.on_status)("stopped", t("status_off"));
+                return;
+            }
+            log::error!("start failed: {e}");
             self.forget_encoder(); // next start tests the encoders again
             drop(inner);
             self.give_up(Some(&e));
@@ -991,13 +1044,19 @@ impl Recorder {
         let dir = config::buffer_dir(); // (now: where it is may change meanwhile, in tests)
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(1500)); // a hotkey pressed right before
-            me.wait_saved(Duration::from_secs(120));
-            let inner = me.inner.lock().unwrap();
-            if me.running() || inner.child.is_some() || me.saving.load(Ordering::SeqCst) > 0 {
-                return;
+            // (A clip that takes longer, on a slow drive, is waited for again: the buffer may be half the memory.)
+            loop {
+                me.wait_saved(Duration::from_secs(120));
+                let inner = me.inner.lock().unwrap();
+                if me.running() || inner.child.is_some() {
+                    return; // recording again: the buffer is that one's
+                }
+                if me.saving.load(Ordering::SeqCst) == 0 {
+                    *me.mem.lock().unwrap() = None;
+                    Self::remove_buffer(&dir);
+                    return;
+                }
             }
-            *me.mem.lock().unwrap() = None;
-            Self::remove_buffer(&dir);
         });
     }
 
@@ -1010,6 +1069,13 @@ impl Recorder {
         if dir.exists() {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// A clip is about to be saved in a thread of its own: counted from now on, not only once that thread has begun.
+    /// Whoever stops the recording right after (the end of a game, quitting) waits for it (`wait_saved`).
+    pub fn begin_save(self: &Arc<Self>) -> Saving {
+        self.saving.fetch_add(1, Ordering::SeqCst);
+        Saving(self.clone())
     }
 
     /// Wait until no clip is being saved, at most `max`.
@@ -1144,9 +1210,20 @@ impl Recorder {
                    if self.hdr_active.load(Ordering::SeqCst) { ", HDR" } else { "" },
                    if ram { "memory" } else { "files" },
                    if stream.is_some() { ", streaming" } else { "" });
+        let mut fits = u32::MAX;
         if !ram {
             std::fs::create_dir_all(&buf).map_err(|e| e.to_string())?;
+            // The buffer must not fill its drive: ffmpeg would end, and the recording start again and fill it again. It
+            // keeps only what fits beside a reserve, the chunks `cleanup_loop` keeps on top of its length included.
+            if let Some(free) = buffer::free_space(&buf) {
+                fits = buffer::disk_seconds(DISK_EXTRA_S, bitrate, free);
+                if fits < cfg.buffer_seconds {
+                    log::warn!("only {fits} s of the buffer fit on its drive ({} MB free), keeping that much instead of {} s",
+                               free >> 20, cfg.buffer_seconds);
+                }
+            }
         }
+        self.disk_seconds.store(fits, Ordering::SeqCst);
 
         let use_audio = audio::enabled(&cfg);
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
@@ -1682,7 +1759,9 @@ impl Recorder {
             }
             let segs = self.hand_over(false);
             let spare = if self.saving.load(Ordering::SeqCst) > 0 { SPARE } else { 0 };
-            let keep = (self.cfg().buffer_seconds as f64 / SEGMENT_S as f64).ceil() as usize + 2 + spare;
+            // (Not more than fit on the drive: see start_locked.)
+            let seconds = self.cfg().buffer_seconds.min(self.disk_seconds.load(Ordering::SeqCst));
+            let keep = (seconds as f64 / SEGMENT_S as f64).ceil() as usize + 2 + spare;
             if segs.len() > keep {
                 let protected = self.protected.lock().unwrap().clone();
                 let emitted = self.last_emitted.lock().unwrap().unwrap_or(0);
@@ -2238,8 +2317,9 @@ impl Recorder {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let taken = Reserved::new(&self.reserved, &dir, &format!("{name}_{stamp}"), "png");
         let out = taken.0.clone();
+        // (A minimized window brings no picture: ffmpeg would wait for one until its time is up. The monitor at once.)
         let window = if cfg.capture_window {
-            self.window_override.lock().unwrap().filter(|h| display::window_alive(*h))
+            self.window_override.lock().unwrap().filter(|h| display::window_alive(*h) && !display::minimized(*h))
         } else {
             None
         };
@@ -2257,7 +2337,7 @@ impl Recorder {
             cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", &src,
                       "-vf", "hwdownload,format=bgra", "-frames:v", "1"])
                 .arg(&out);
-            // (A minimized window brings no picture: then the monitor.)
+            // (A window that brings no picture all the same: then the monitor.)
             if run_for(&mut cmd, Duration::from_secs(6)) && out.exists() {
                 log::info!("screenshot saved: {}", out.display());
                 return Ok(out);
@@ -2440,6 +2520,25 @@ mod marker_tests {
         assert_eq!(w.judge(Some(1), c, d + Duration::from_secs(3600), None), Some("the PC was asleep"));
         let mut w = CaptureWatch::new(None, None);
         assert_eq!((w.judge(Some(1), a, b, None), w.judge(Some(1), a + Duration::from_secs(20), b, None)), (None, Some("the PC was asleep")));
+    }
+
+    /// A clip is counted from before the thread that saves it starts: a stop right after waits for it.
+    #[test]
+    fn a_clip_counts_before_its_thread_starts() {
+        let r = Recorder::new(Arc::new(Mutex::new(Config::default())), Arc::new(|_: &str, _: &str| {}));
+        let saving = r.begin_save();
+        let inner = Busy::new(&r.saving); // (save_clip counts it once more meanwhile)
+        drop(inner);
+        assert_eq!(r.saving.load(Ordering::SeqCst), 1);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(saving);
+        });
+        let at = Instant::now();
+        r.wait_saved(Duration::from_secs(10));
+        assert!(at.elapsed() >= Duration::from_millis(250), "waited for it");
+        assert_eq!(r.saving.load(Ordering::SeqCst), 0);
+        t.join().unwrap();
     }
 
     #[test]

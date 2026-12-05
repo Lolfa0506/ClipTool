@@ -52,12 +52,14 @@ const STR = {
     nav_clips: "Clips", nav_settings: "Einstellungen",
     st_running: "Aufnahme läuft", st_starting: "Startet …", st_error: "Fehler", st_off: "Aufnahme aus",
     st_hint_off: "Starte die Aufnahme, damit {hk} Clips speichern kann.",
+    st_hint_off_nokey: "Starte die Aufnahme, damit du Clips speichern kannst.",
     st_hint_auto: "Startet von selbst, sobald ein Spiel läuft.",
     btn_save: "Clip speichern", btn_saving: "Speichere …", btn_start: "Aufnahme starten", btn_stop: "Stoppen",
     chip_secs: "letzte {s} s", clips_count: "{n} Clips · {size}", clips_count_one: "1 Clip · {size}",
     search: "Suchen", all_games: "Alle Spiele", other_game: "Sonstige", open_folder: "Clip-Ordner öffnen",
     empty_title: "Noch keine Clips",
     empty_hint: "Starte ein Spiel und drück {hk}, um die letzten {s} Sekunden zu speichern.",
+    empty_hint_nokey: "Starte ein Spiel und klick auf „Clip speichern“, um die letzten {s} Sekunden zu speichern.",
     today: "Heute, {t}", yesterday: "Gestern, {t}",
     menu_play: "Abspielen", menu_copy: "Kopieren (für Discord)", menu_reveal: "Im Ordner zeigen",
     tip_back: "Zurück (Esc)", tip_copy: "Kopieren – in Discord mit Strg+V einfügen",
@@ -71,7 +73,12 @@ const STR = {
     saved_all: "", unsaved: "Ungespeicherte Änderungen", revert: "Verwerfen", apply: "Übernehmen",
     settings_saved: "Einstellungen gespeichert",
     g_general: "Allgemein", g_capture: "Clips", g_video: "Video", g_audio: "Audio",
-    s_theme: "Design", theme_system: "Wie Windows", theme_dark: "Dunkel", theme_light: "Hell", theme_oled: "OLED", theme_nord: "Nord",
+    s_theme: "Farbschema", theme_system: "Wie Windows", theme_dark: "Dunkel", theme_light: "Hell", theme_oled: "OLED", theme_nord: "Nord",
+    g_design: "Design", s_accent: "Akzentfarbe", h_accent: "Farbe von Knöpfen, Reglern und Markierungen",
+    accent_theme: "Wie das Farbschema", accent_custom: "Eigene Farbe wählen",
+    s_bg: "Hintergrundbild", h_bg: "Ein eigenes Bild hinter ClipTool, z. B. ein Screenshot aus deinem Lieblingsspiel (PNG, JPG, WebP, GIF oder BMP)",
+    bg_pick: "Bild wählen …", bg_change: "Anderes Bild …", bg_remove: "Entfernen", bg_none: "Kein Bild", bg_invalid: "Dieses Bild lässt sich nicht öffnen.", bg_too_big: "Das Bild ist zu groß (höchstens 40 MB).", file_too_big: "Die Datei ist zu groß (höchstens {mb} MB).",
+    s_bg_dim: "Bild abschwächen", h_bg_dim: "Je mehr, desto ruhiger und besser lesbar", s_bg_blur: "Unschärfe", h_bg_blur: "Weichzeichnen, damit Text darauf klar bleibt",
     s_lang: "Sprache", lang_auto: "Wie Windows",
     s_autogame: "Spiele automatisch erkennen", h_autogame: "Aufnahme startet mit dem Spiel und stoppt, wenn es beendet wird",
     s_start: "Beim Öffnen aufnehmen", h_start: "Aufnahme startet direkt mit ClipTool",
@@ -114,12 +121,14 @@ const STR = {
     nav_clips: "Clips", nav_settings: "Settings",
     st_running: "Recording", st_starting: "Starting …", st_error: "Error", st_off: "Recording off",
     st_hint_off: "Start recording so {hk} can save clips.",
+    st_hint_off_nokey: "Start recording so you can save clips.",
     st_hint_auto: "Starts on its own when a game runs.",
     btn_save: "Save clip", btn_saving: "Saving …", btn_start: "Start recording", btn_stop: "Stop",
     chip_secs: "last {s} s", clips_count: "{n} clips · {size}", clips_count_one: "1 clip · {size}",
     search: "Search", all_games: "All games", other_game: "Other", open_folder: "Open clip folder",
     empty_title: "No clips yet",
     empty_hint: "Start a game and press {hk} to save the last {s} seconds.",
+    empty_hint_nokey: "Start a game and click “Save clip” to save the last {s} seconds.",
     today: "Today, {t}", yesterday: "Yesterday, {t}",
     menu_play: "Play", menu_copy: "Copy (for Discord)", menu_reveal: "Show in folder",
     tip_back: "Back (Esc)", tip_copy: "Copy – paste into Discord with Ctrl+V",
@@ -133,7 +142,12 @@ const STR = {
     saved_all: "", unsaved: "Unsaved changes", revert: "Discard", apply: "Apply",
     settings_saved: "Settings saved",
     g_general: "General", g_capture: "Clips", g_video: "Video", g_audio: "Audio",
-    s_theme: "Theme", theme_system: "Match Windows", theme_dark: "Dark", theme_light: "Light", theme_oled: "OLED", theme_nord: "Nord",
+    s_theme: "Color scheme", theme_system: "Match Windows", theme_dark: "Dark", theme_light: "Light", theme_oled: "OLED", theme_nord: "Nord",
+    g_design: "Design", s_accent: "Accent color", h_accent: "Color of buttons, sliders and highlights",
+    accent_theme: "Like the color scheme", accent_custom: "Pick your own color",
+    s_bg: "Background picture", h_bg: "A picture of your own behind ClipTool, a screenshot of your favourite game, say (PNG, JPG, WebP, GIF or BMP)",
+    bg_pick: "Choose picture …", bg_change: "Other picture …", bg_remove: "Remove", bg_none: "No picture", bg_invalid: "That picture cannot be opened.", bg_too_big: "The picture is too big (40 MB at most).", file_too_big: "The file is too big ({mb} MB at most).",
+    s_bg_dim: "Fade picture", h_bg_dim: "The more, the calmer and easier to read", s_bg_blur: "Blur", h_bg_blur: "Softens the picture so text on it stays clear",
     s_lang: "Language", lang_auto: "Match Windows",
     s_autogame: "Detect games automatically", h_autogame: "Recording starts with the game and stops when it closes",
     s_start: "Record when the app opens", h_start: "Recording starts together with ClipTool",
@@ -395,6 +409,28 @@ function applyTheme(name) {
 }
 systemDark.addEventListener("change", () => state.info && applyTheme(state.info.theme));
 
+/** Accent colors to pick from (the first one is that of the dark themes). */
+const ACCENTS = ["#ff5266", "#ff7a1a", "#ffc53d", "#3ccf91", "#2dd4bf", "#4c8dff", "#8b5cf6", "#ec4899"];
+/** The design that is saved (see applyDesign in theme.js), or null before the settings are known. */
+function savedDesign() {
+  const c = state.cfg, file = state.info && state.info.background_file;
+  if (!c) return null;
+  return { accent: c.accent_color || "", bg: c.background && file ? fileUrl(file) : "", dim: c.background_dim ?? 55, blur: c.background_blur ?? 0 };
+}
+let designStored = "";
+/** Show the saved design (unless one is previewed in the settings); theme.js shows it at the next start before the first picture. */
+function showSavedDesign() {
+  if (state.previewDesign) return;
+  const d = savedDesign();
+  if (!d) return;
+  applyDesign(d);
+  const key = JSON.stringify(d);
+  if (key !== designStored) {
+    designStored = key;
+    try { localStorage.setItem("design", key); } catch {}
+  }
+}
+
 // ------------------------------------------------------------------ helpers
 const fmtTime = (s) => { s = Math.max(0, Math.floor(s || 0)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 // Non-breaking spaces keep "Alt + F8" on one line.
@@ -418,7 +454,8 @@ function niceDate(unix) {
   const d = new Date(unix * 1000), now = new Date();
   const hm = format("time").format(d);
   const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
-  const diff = (day(now) - day(d)) / 86400000;
+  // (Rounded: the day the clocks change has 23 or 25 hours.)
+  const diff = Math.round((day(now) - day(d)) / 86400000);
   if (diff === 0) return t("today", { t: hm });
   if (diff === 1) return t("yesterday", { t: hm });
   return `${format("day").format(d)}, ${hm}`;
@@ -610,7 +647,8 @@ function renderStatus() {
     const msg = esc(i.message + (i.hdr ? " · HDR" : ""));
     setHtml(detail, i.game ? `<b>${esc(i.game)}</b><span>${msg}</span>` : `<span>${msg}</span>`);
   } else if (i.state === "stopped") {
-    setHtml(detail, esc(state.cfg && state.cfg.auto_game ? t("st_hint_auto") : t("st_hint_off", { hk: fmtHotkey(i.hotkey) })));
+    setHtml(detail, esc(state.cfg && state.cfg.auto_game ? t("st_hint_auto")
+      : i.hotkey ? t("st_hint_off", { hk: fmtHotkey(i.hotkey) }) : t("st_hint_off_nokey")));
   } else setHtml(detail, esc(i.message));
   setTitle(detail, i.state === "running" ? i.message : "");
 
@@ -621,10 +659,12 @@ function renderStatus() {
   $("#stop-btn").classList.toggle("hidden", !active);
   $("#buffer").classList.toggle("hidden", !running);
   setWidth($("#buffer-fill"), `${(100 * i.buffered) / Math.max(1, i.buffer_total)}%`);
-  setText($("#hotkey-chip"), fmtHotkey(i.hotkey));
+  // (No key for clips: Backspace in its field takes it away. Then only the button saves them.)
+  setText($("#hotkey-chip"), i.hotkey ? fmtHotkey(i.hotkey) : "");
+  $("#hotkey-chip").classList.toggle("hidden", !i.hotkey);
   setText($("#hotkey-error"), i.hotkey_error || "");
   setTitle($("#hotkey-error"), i.hotkey_error || "");
-  setTitle($("#hotkey-chip"), `${fmtHotkey(i.hotkey)} · ${t("chip_secs", { s: i.clip_seconds })}`);
+  setTitle($("#hotkey-chip"), i.hotkey ? `${fmtHotkey(i.hotkey)} · ${t("chip_secs", { s: i.clip_seconds })}` : "");
   setTitle($("#buffer"), i.buffer_ram ? t("buffer_ram_tip", { mb: fmtInt(i.buffer_mb) }) : "");
   renderEmpty();
   renderUpdate();
@@ -746,6 +786,7 @@ const refreshInfo = oneAtATime(async () => {
   state.info = await invoke("get_info");
   // While a theme is only previewed in the settings, keep showing the preview.
   applyTheme(state.previewTheme || state.info.theme);
+  showSavedDesign();
   if (state.info.lang !== state.lang) {
     state.lang = state.info.lang;
     applyStaticTexts();
@@ -1009,6 +1050,8 @@ async function toggleFavorite(c) {
   if (state.favOnly) renderGrid();
   await invoke("set_favorite", { path: c.path, on: c.favorite });
   state.clipsSeen = null; // (the list as it was read no longer says what is shown: the next one counts)
+  // (A list that was being read meanwhile may have put the star back: read it again.)
+  loadClips().catch(() => {});
 }
 
 function toggleCheck(c) {
@@ -1175,7 +1218,8 @@ function renderEmpty() {
   box.classList.toggle("hidden", !state.loaded || state.shown > 0);
   if (!i || box.classList.contains("hidden")) return;
   setText($("#empty-title"), t(none ? "empty_title" : "nomatch_title"));
-  setText($("#empty-hint"), none ? t("empty_hint", { hk: fmtHotkey(i.hotkey), s: i.clip_seconds }) : t("nomatch_hint"));
+  setText($("#empty-hint"), !none ? t("nomatch_hint")
+    : i.hotkey ? t("empty_hint", { hk: fmtHotkey(i.hotkey), s: i.clip_seconds }) : t("empty_hint_nokey", { s: i.clip_seconds }));
   setText($("#empty .empty-icon i"), none ? "\uE714" : "\uE721");
   $("#empty-reset").classList.toggle("hidden", none);
 }
@@ -1320,7 +1364,10 @@ addEventListener("keydown", (e) => {
   } else if (k === "escape" && state.view === "clips" && state.checked.size) $("#sel-clear").click();
   if (k === "delete" && state.view === "clips" && state.checked.size && e.target.tagName !== "INPUT") $("#sel-delete").click();
 }, true);
-document.addEventListener("contextmenu", (e) => { if (!e.target.closest(".clip")) e.preventDefault(); });
+// (Text fields keep theirs: paste a webhook or stream key with the mouse.)
+document.addEventListener("contextmenu", (e) => {
+  if (!e.target.closest(".clip, textarea, input:not([type=range]):not([type=checkbox]):not([type=radio]):not([type=color]):not([type=file])")) e.preventDefault();
+});
 
 async function clipAction(act, path) {
   stopHover();
@@ -1881,6 +1928,8 @@ $("#fx-srt-file").onchange = async (e) => {
   const file = e.target.files[0];
   e.target.value = "";
   if (!file) return;
+  // (A subtitle file is small: anything this big was picked by mistake, and would be read whole.)
+  if (file.size > 10e6) return toast(t("file_too_big", { mb: 10 }), { error: true });
   const subs = parseSrt(decodeText(await file.arrayBuffer())).filter((s) => s.start < tl.dur)
     .map((s) => ({ ...s, end: Math.min(s.end, tl.dur) }));
   if (!subs.length) return toast(t("fx_srt_none"));
@@ -2188,6 +2237,11 @@ let devices = null; // [outputs, inputs]
 let monitors = [];
 /** A watermark picture that was picked but not applied yet: { file, url }. */
 let pickedMark = null;
+/** Own design in the form: accent color ("" = the theme's), the stored background picture (name, path) and one that
+ *  was picked but not applied yet ({ file, url }, or "remove"). */
+let accentValue = "";
+let bgName = "", bgPath = "";
+let pickedBg = null;
 
 function row(label, hint, ctl, id = "") {
   return `<div class="srow"${id ? ` id="${id}"` : ""}><div class="label">${esc(label)}${hint ? `<div class="hint"${id ? ` id="${id}-hint"` : ""}>${esc(hint)}</div>` : ""}</div><div class="ctl">${ctl}</div></div>`;
@@ -2222,20 +2276,50 @@ function fmtDb(v) {
   return `${r > 0 ? "+" : ""}${format("db").format(r)} dB`;
 }
 /** The marks of the meters' scale (dB). Green up to -20 dB, yellow up to -9 dB, red above (as in OBS). */
-const DB_MARKS = [0, -6, -12, -18, -24, -30, -36, -42, -48, -54, -60];
-/** One channel strip of the mixer: state, name, dB, fader with stereo meter and scale, button for in or out of the clip. */
-function mixerStrip(kind, name, fader, attrs = "", tip = name) {
-  return `<div class="mx-strip" data-kind="${kind}"${attrs}><div class="mx-state"></div>` +
-    `<div class="mx-name" title="${esc(tip)}">${esc(name)}</div><div class="mx-db"></div>` +
-    `<div class="mx-body"><input type="range" class="mx-fader" min="0" max="${FADER}" step="1" ${fader} aria-label="${esc(t("mx_volume_of", { n: name }))}">` +
+const DB_MARKS = [0, -10, -20, -30, -40, -50, -60];
+/** Icons of the apps (exe file -> data URL, see app_icons); apps without one get a letter in a color of their own. */
+const appIcons = new Map();
+const iconHue = (name) => [...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 17);
+function stripIcon(kind, name, exes) {
+  if (kind === "game") return "<i>&#xE7FC;</i>";
+  if (kind === "mic") return "<i>&#xE720;</i>";
+  const url = exes.map((e) => appIcons.get(e)).find(Boolean);
+  return url ? `<img src="${esc(url)}" alt="">` : `<b style="--hue:${iconHue(name)}">${esc(([...name.trim()][0] || "?").toUpperCase())}</b>`;
+}
+/** One channel strip of the mixer: icon, name and dB; scale, stereo meter and fader; button for in or out of the clip. */
+function mixerStrip(kind, name, fader, attrs = "", tip = name, exes = []) {
+  return `<div class="mx-strip" data-kind="${kind}"${attrs}><div class="mx-head">` +
+    `<div class="mx-icon" aria-hidden="true">${stripIcon(kind, name, exes)}</div>` +
+    `<div class="mx-name" title="${esc(tip)}">${esc(name)}</div><div class="mx-db"></div></div>` +
+    `<div class="mx-body"><div class="mx-scale" aria-hidden="true">${DB_MARKS.map((d) => `<span style="top:${(-d / 60) * 100}%">${d}</span>`).join("")}</div>` +
     `<div class="mx-meter" aria-hidden="true">${'<div class="mx-bar"><i></i><b></b></div>'.repeat(2)}</div>` +
-    `<div class="mx-scale" aria-hidden="true">${DB_MARKS.map((d) => `<span style="top:${(-d / 60) * 100}%">${d}</span>`).join("")}</div></div>` +
-    `<button class="mx-mute" type="button"></button></div>`;
+    `<div class="mx-groove"><input type="range" class="mx-fader" min="0" max="${FADER}" step="1" ${fader} aria-label="${esc(t("mx_volume_of", { n: name }))}"></div></div>` +
+    `<button class="mx-mute" type="button"><i></i><span class="mx-state"></span></button></div>`;
 }
 /** The mixer: game and microphone (their faders are game_volume and mic_volume), then the apps (fillSoundApps). */
-const mixer = () => `<div class="mixer" id="mixer"><div class="mx-strips">` +
-  mixerStrip("game", t("mx_game"), 'id="game_volume"') + mixerStrip("mic", t("s_mic"), 'id="mic_volume"') +
-  `<div class="mx-sep"></div><div id="mx-apps"></div></div><div class="mx-note hidden" id="mx-note"></div></div>`;
+const mixer = () => `<div class="mixer" id="mixer"><div class="mx-console">` +
+  `<div class="mx-group"><div class="mx-cap">${esc(t("mx_cap_main"))}</div><div class="mx-row">` +
+  mixerStrip("game", t("mx_game"), 'id="game_volume"') + mixerStrip("mic", t("s_mic"), 'id="mic_volume"') + `</div></div>` +
+  `<div class="mx-group mx-apps-group"><div class="mx-cap">${esc(t("mx_cap_apps"))}</div><div class="mx-row" id="mx-apps"></div></div>` +
+  `</div><div class="mx-note hidden" id="mx-note"></div></div>`;
+/** Exe files whose icon was asked for and is on its way or came. */
+const iconsAsked = new Set();
+/** Ask for the icons of the apps the mixer shows that it has none of yet, and put them in. */
+async function loadAppIcons() {
+  const strips = $$("#mx-apps .mx-strip");
+  const exes = [...new Set(strips.flatMap((s) => s.dataset.exes.split("|")))].filter((e) => !appIcons.has(e) && !iconsAsked.has(e));
+  if (!exes.length) return;
+  exes.forEach((e) => iconsAsked.add(e));
+  let got = {};
+  try { got = (await invoke("app_icons", { exes })) || {}; } catch { got = {}; }
+  for (const [e, url] of Object.entries(got)) if (url) appIcons.set(e, url);
+  for (const s of $$("#mx-apps .mx-strip")) {
+    const exs = s.dataset.exes.split("|");
+    if (exs.some((e) => got[e])) s.querySelector(".mx-icon").innerHTML = stripIcon("app", s.querySelector(".mx-name").textContent, exs);
+  }
+  // (Programs that did not run are asked for again when the mixer is filled anew.)
+  for (const e of exes) if (!got[e]) iconsAsked.delete(e);
+}
 /** The strips of the apps, `chosen` (exe files) in the clip. `keep`: fader positions that were moved and not applied stay. */
 function fillSoundApps(chosen, keep = false) {
   const box = $("#mx-apps");
@@ -2251,12 +2335,30 @@ function fillSoundApps(chosen, keep = false) {
   const volume = (exes) => { const e = exes.find((x) => Number.isFinite(vols[x])); return e ? vols[e] : 1; };
   const add = groups.filter((g) => !shown(g));
   box.innerHTML = groups.filter(shown).map(([name, exes]) =>
-    mixerStrip("app", name, `value="${volToFader(volume(exes))}"`, ` data-exes="${esc(exes.join("|"))}"`, exes.join(", "))).join("") +
+    mixerStrip("app", name, `value="${volToFader(volume(exes))}"`, ` data-exes="${esc(exes.join("|"))}"`, exes.join(", "), exes)).join("") +
     (add.length ? `<label class="mx-add" title="${esc(t("mx_add"))}"><i>&#xE710;</i><span>${esc(t("mx_add"))}</span>` +
       `<select id="mx-add-select" aria-label="${esc(t("mx_add"))}"><option value="">${esc(t("mx_add"))}</option>` +
       add.map(([name, exes]) => `<option value="${esc(exes.join("|"))}">${esc(name)}</option>`).join("") + `</select></label>` : "");
   for (const s of box.querySelectorAll(".mx-strip")) s.classList.toggle("on", s.dataset.exes.split("|").some((e) => on.has(e)));
   mixerState();
+  watchMixerFit();
+  loadAppIcons();
+}
+/** Whether the strips fit or scroll (CSS: `.mx-console.overflow`). Looked at again when the console changes size, e.g.
+ * when the settings page is shown: hidden, it has none. (Function declarations only: the settings may be filled before
+ * the lines here ran.) */
+function markOverflow(c) {
+  c.classList.toggle("overflow", c.scrollWidth > c.clientWidth + 1);
+}
+function watchMixerFit() {
+  const w = watchMixerFit, c = $("#mixer .mx-console");
+  w.observer ||= new ResizeObserver((entries) => { for (const e of entries) markOverflow(e.target); });
+  if (c !== w.el) {
+    if (w.el) w.observer.unobserve(w.el); // (the settings page was made anew)
+    if (c) w.observer.observe(c);
+    w.el = c;
+  }
+  if (c) markOverflow(c);
 }
 /** The exe files of the apps in the clip. */
 const chosenSoundApps = () => $$("#mx-apps .mx-strip.on").flatMap((s) => s.dataset.exes.split("|"));
@@ -2281,7 +2383,7 @@ function mixerState() {
     s.classList.toggle("off", !usable);
     setText(s.querySelector(".mx-state"), t(inClip ? "mx_in" : "mx_out"));
     b.disabled = f.disabled = !usable;
-    setHtml(b, `<i>${inClip ? "&#xE767;" : "&#xE74F;"}</i>`);
+    setHtml(b.querySelector("i"), inClip ? "&#xE767;" : "&#xE74F;");
     setTitle(b, usable ? t(on ? "mx_take_out" : "mx_take_in") : "");
     b.setAttribute("aria-label", t(on ? "mx_take_out" : "mx_take_in"));
     b.setAttribute("aria-pressed", String(!on));
@@ -2300,7 +2402,8 @@ async function pollLevels() {
   let lv = null;
   try { lv = await invoke("audio_levels"); } catch { /* (silence) */ }
   showLevels(lv);
-  setTimeout(pollLevels, 60);
+  // (Slower while another window is in front, a game say: every ask goes through Windows' sound sessions.)
+  setTimeout(pollLevels, document.hasFocus() ? 60 : 400);
 }
 function showLevels(lv) {
   const now = performance.now();
@@ -2400,6 +2503,18 @@ function themePicker() {
   }).join("")}</div>`;
 }
 
+function accentPicker() {
+  return `<div class="accents"><button class="acc-opt acc-theme" data-accent="" title="${esc(t("accent_theme"))}" aria-label="${esc(t("accent_theme"))}"><span></span></button>` +
+    ACCENTS.map((c) => `<button class="acc-opt" data-accent="${c}" style="--sw:${c}" aria-label="${c}"><span></span></button>`).join("") +
+    `<label class="acc-opt acc-custom" title="${esc(t("accent_custom"))}"><input type="color" id="accent-custom" aria-label="${esc(t("accent_custom"))}"><span><i>&#xE790;</i></span></label></div>`;
+}
+function backgroundPicker() {
+  return `<div class="bg-pick"><div id="bg-preview" class="bg-preview"><span>${esc(t("bg_none"))}</span></div>` +
+    `<div class="bg-btns"><button id="bg-choose" class="ghost"><i>&#xEB9F;</i><span></span></button>` +
+    `<button id="bg-remove" class="ghost"><i>&#xE74D;</i>${esc(t("bg_remove"))}</button></div>` +
+    `<input type="file" id="bg-file" class="hidden" accept=".png,.jpg,.jpeg,.jfif,.webp,.bmp,.gif,.avif"></div>`;
+}
+
 /** (Re)build the settings form in the current language. */
 function buildSettings() {
   cancelCapture();
@@ -2417,8 +2532,14 @@ function buildSettings() {
     `<button class="snav" data-sec="${id}" title="${esc(t("sec_" + id))}"><i>${icon}</i><span>${esc(t("sec_" + id))}</span></button>`).join("");
   $$("#set-nav .snav").forEach((b) => (b.onclick = () => showSection(b.dataset.sec)));
   $("#settings-groups").innerHTML = section("general",
-    group(t("g_general"), [
+    group(t("g_design"), [
       row(t("s_theme"), "", themePicker()),
+      row(t("s_accent"), t("h_accent"), accentPicker(), "accent-row"),
+      row(t("s_bg"), t("h_bg"), backgroundPicker(), "bg-row"),
+      row(t("s_bg_dim"), t("h_bg_dim"), `<span class="muted" id="background_dim-label"></span><input type="range" id="background_dim" min="0" max="95" step="5">`, "bg-dim-row"),
+      row(t("s_bg_blur"), t("h_bg_blur"), `<span class="muted" id="background_blur-label"></span><input type="range" id="background_blur" min="0" max="40" step="2">`, "bg-blur-row"),
+    ]) +
+    group(t("g_general"), [
       row(t("s_lang"), "", sel("language", [["auto", t("lang_auto")], ["de", "Deutsch"], ["en", "English"]], "narrow")),
       row(t("s_autogame"), t("h_autogame"), sw("auto_game")),
       row(t("s_start"), t("h_start"), sw("start_buffer_on_launch")),
@@ -2539,6 +2660,7 @@ function buildSettings() {
     const f = e.target.files[0];
     e.target.value = "";
     if (!f) return;
+    if (f.size > UPLOAD_MAX.store_watermark) return toast(t("file_too_big", { mb: 20 }), { error: true });
     // It is stored with "Apply": until then "Discard" goes back to the picture before.
     const url = await new Promise((res) => { const r = new FileReader(); r.onload = r.onerror = () => res(r.result); r.readAsDataURL(f); });
     if (!url) return;
@@ -2637,6 +2759,65 @@ function buildSettings() {
     markTheme();
     setDirty(true);
   }));
+  $$(".acc-opt[data-accent]").forEach((b) => (b.onclick = () => { accentValue = b.dataset.accent; previewDesign(); setDirty(true); }));
+  $("#accent-custom").addEventListener("input", (e) => { accentValue = e.target.value.toLowerCase(); previewDesign(); });
+  $("#bg-choose").onclick = () => $("#bg-file").click();
+  $("#bg-file").onchange = async (e) => {
+    const f = e.target.files[0];
+    e.target.value = "";
+    if (!f) return;
+    if (f.size > 40e6) return toast(t("bg_too_big"), { error: true });
+    // Stored with "Apply": until then "Discard" goes back to the picture before. (The preview is made smaller first: a
+    // picture of many megabytes as it is would make every move of the sliders slow.)
+    const url = await previewPicture(f);
+    if (!url) return toast(t("bg_invalid"), { error: true });
+    pickedBg = { file: f, url };
+    previewDesign();
+    setDirty(true);
+  };
+  $("#bg-remove").onclick = () => { pickedBg = "remove"; previewDesign(); setDirty(true); };
+  for (const id of ["background_dim", "background_blur"]) $(`#${id}`).addEventListener("input", previewDesign);
+}
+/** A picture as a small JPEG data URL (at most 2560 px wide), or as it is if that fails; null: not a picture. */
+async function previewPicture(file) {
+  try {
+    const bmp = await createImageBitmap(file);
+    const k = Math.min(1, 2560 / bmp.width, 2560 / bmp.height);
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(bmp.width * k));
+    c.height = Math.max(1, Math.round(bmp.height * k));
+    c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+    bmp.close();
+    return c.toDataURL("image/jpeg", 0.88);
+  } catch {
+    return null;
+  }
+}
+/** The design as set in the form (shown at once, saved with "Apply"). */
+function formDesign() {
+  const bg = pickedBg === "remove" ? "" : pickedBg ? pickedBg.url : bgName && bgPath ? fileUrl(bgPath) : "";
+  return { accent: accentValue, bg, dim: +$("#background_dim").value, blur: +$("#background_blur").value };
+}
+function previewDesign() {
+  state.previewDesign = formDesign();
+  applyDesign(state.previewDesign);
+  markDesign();
+}
+function markDesign() {
+  const custom = !!accentValue && !ACCENTS.includes(accentValue);
+  $$(".acc-opt[data-accent]").forEach((b) => b.classList.toggle("active", b.dataset.accent === accentValue));
+  const c = $(".acc-custom");
+  c.classList.toggle("active", custom);
+  if (custom) c.style.setProperty("--sw", accentValue); else c.style.removeProperty("--sw");
+  $("#accent-custom").value = accentValue || "#ff5266";
+  const d = formDesign();
+  const prev = $("#bg-preview");
+  prev.style.backgroundImage = d.bg ? `url("${d.bg}")` : "";
+  prev.classList.toggle("empty", !d.bg);
+  $("#bg-choose span").textContent = t(d.bg ? "bg_change" : "bg_pick");
+  $("#bg-remove").classList.toggle("hidden", !d.bg);
+  $("#bg-dim-row").classList.toggle("hidden", !d.bg);
+  $("#bg-blur-row").classList.toggle("hidden", !d.bg);
 }
 /** Show one page of the settings (and end a search in them). */
 function showSection(id) {
@@ -2734,6 +2915,15 @@ function fillSettings() {
   state.previewTheme = null;
   applyTheme(themeValue);
   markTheme();
+  accentValue = c.accent_color || "";
+  bgName = c.background || "";
+  bgPath = (state.info && state.info.background_file) || "";
+  pickedBg = null;
+  $("#background_dim").value = c.background_dim ?? 55;
+  $("#background_blur").value = c.background_blur ?? 0;
+  state.previewDesign = null;
+  showSavedDesign();
+  markDesign();
   updateLabels();
   setDirty(false);
 }
@@ -2762,6 +2952,8 @@ function updateLabels() {
   $("#sound_volume").disabled = $("#sound-test").disabled = !$("#sound_feedback").checked;
   $("#montage_music_volume-label").textContent = `${$("#montage_music_volume").value} %`;
   $("#montage_game_volume-label").textContent = `${$("#montage_game_volume").value} %`;
+  $("#background_dim-label").textContent = `${$("#background_dim").value} %`;
+  $("#background_blur-label").textContent = `${$("#background_blur").value} px`;
   const wmOn = $("#watermark").checked, wmImage = $("#watermark_kind").value === "image";
   $("#wm-text-row").classList.toggle("hidden", wmImage);
   $("#wm-image-row").classList.toggle("hidden", !wmImage);
@@ -2895,6 +3087,10 @@ function collect() {
     ...state.cfg,
     language: $("#language").value,
     theme: themeValue,
+    accent_color: accentValue,
+    background: bgName,
+    background_dim: n("background_dim"),
+    background_blur: n("background_blur"),
     auto_game: $("#auto_game").checked,
     hotkey: hotkeys.hotkey,
     hotkey_long: hotkeys.hotkey_long,
@@ -3008,6 +3204,16 @@ async function applySettings() {
       if (p == null) return;
       if (state.info) state.info.watermark_file = p;
     }
+    if (pickedBg === "remove") {
+      bgName = bgPath = "";
+      pickedBg = null;
+    } else if (pickedBg) {
+      const r = await uploadFile("store_background", pickedBg.file);
+      if (r == null) return;
+      [bgName, bgPath] = r;
+      pickedBg = null; // (stored: a second "Apply" after an error sends it again only by name)
+    }
+    cfg.background = bgName;
     await run("apply_settings", { cfg, autostart });
   } catch { return; }
   state.cfg = await invoke("get_config");
@@ -3139,8 +3345,16 @@ function wireMusic(p, get, set, onError = null) {
 
 /** Send a picked file to Rust as raw bytes (its name in a header). Returns the result or null.
  *  Errors go to `onError(text)` if given, else into a dialog. */
+/** The most each command takes (as in main.rs). Asked before the file is read: it is read whole into memory. */
+const UPLOAD_MAX = { store_sticker: 20e6, store_sound: 50e6, store_music: 200e6, store_watermark: 20e6, store_background: 40e6 };
 async function uploadFile(cmd, file, onError = null) {
   if (onError) onError("");
+  if (file.size > (UPLOAD_MAX[cmd] ?? Infinity)) {
+    const m = t("file_too_big", { mb: Math.round(UPLOAD_MAX[cmd] / 1e6) });
+    if (onError) onError(m);
+    else toast(m, { error: true });
+    return null;
+  }
   const job = working(t("upload_busy"));
   try {
     return await holdPage(async () => {
@@ -3431,8 +3645,8 @@ Object.assign(STR.de, {
   g_mixer: "Mixer", s_mixer: "Apps im Clip und Lautstärke",
   h_mixer: "Mit den Reglern stellst du ein, wie laut Spiel, Mikrofon und jede App im Clip sind. Der Lautsprecher-Knopf nimmt eine Quelle ganz heraus. Ohne erkanntes Spiel ist alles drin, was du hörst.",
   h_mixer_all: "Bei „Alles, was du hörst“ ist jede App im Clip, so laut wie das Spiel.",
-  mx_game: "Spiel", mx_in: "Im Clip", mx_out: "Nicht im Clip", mx_take_out: "Aus dem Clip nehmen", mx_take_in: "In den Clip nehmen",
-  mx_add: "App hinzufügen", mx_volume_of: "Lautstärke: {n}", mx_reset: "Doppelklick: zurück auf 0 dB",
+  mx_game: "Spiel", mx_in: "Im Clip", mx_out: "Stumm", mx_take_out: "Aus dem Clip nehmen", mx_take_in: "In den Clip nehmen",
+  mx_add: "App hinzufügen", mx_cap_main: "Spiel und Mikrofon", mx_cap_apps: "Apps", mx_volume_of: "Lautstärke: {n}", mx_reset: "Doppelklick: zurück auf 0 dB",
   mx_note: "Den Pegel des Mikrofons zeigt der Mixer, während ClipTool aufnimmt.",
   as_apps: "Spiel und ausgewählte Apps", as_system: "Alles, was du hörst",
   s_denoise: "Rauschfilter", h_denoise: "Filtert Lüfter, Tastatur und Rauschen aus dem Mikrofon",
@@ -3488,8 +3702,8 @@ Object.assign(STR.en, {
   g_mixer: "Mixer", s_mixer: "Apps in the clip and volume",
   h_mixer: "The faders set how loud the game, the microphone and each app are in the clip. The speaker button takes a source out completely. Without a detected game, everything you hear is in it.",
   h_mixer_all: "With “Everything you hear”, every app is in the clip, as loud as the game.",
-  mx_game: "Game", mx_in: "In clip", mx_out: "Not in clip", mx_take_out: "Take out of the clip", mx_take_in: "Put into the clip",
-  mx_add: "Add app", mx_volume_of: "Volume: {n}", mx_reset: "Double-click: back to 0 dB",
+  mx_game: "Game", mx_in: "In clip", mx_out: "Muted", mx_take_out: "Take out of the clip", mx_take_in: "Put into the clip",
+  mx_add: "Add app", mx_cap_main: "Game and microphone", mx_cap_apps: "Apps", mx_volume_of: "Volume: {n}", mx_reset: "Double-click: back to 0 dB",
   mx_note: "The mixer shows the microphone's level while ClipTool records.",
   as_apps: "Game and chosen apps", as_system: "Everything you hear",
   s_denoise: "Noise filter", h_denoise: "Filters fans, keyboard and hiss out of the microphone",

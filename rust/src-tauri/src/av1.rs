@@ -366,6 +366,7 @@ pub fn index_args(space: Option<u64>) -> Vec<String> {
 pub fn run_with(cmd: &mut std::process::Command, feed: impl FnOnce(std::process::ChildStdin) -> io::Result<()>) -> Result<(bool, String), String> {
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     crate::util::kill_with_app(&child);
+    let _calm = crate::util::calm_on_game(cmd, &child);
     let err = child.stderr.take();
     let err = std::thread::spawn(move || {
         let mut s = Vec::new();

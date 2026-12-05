@@ -201,6 +201,31 @@ pub fn estimate_bytes(seconds: u32, bitrate_mbps: u32) -> u64 {
     per_s * seconds as u64 * 115 / 100
 }
 
+/// Space a buffer on the disk leaves free on its drive: for Windows, the game and the clips.
+pub const DISK_RESERVE: u64 = 3 << 30;
+/// So many seconds a buffer on the disk keeps however full its drive is: fewer would be no buffer at all.
+pub const MIN_DISK_SECONDS: u32 = 30;
+
+/// How many seconds a buffer on the disk may keep at `bitrate_mbps` with `free` bytes free on its drive: as many
+/// as fit beside `DISK_RESERVE`, with `extra` seconds of chunks kept on top of them.
+pub fn disk_seconds(extra: u32, bitrate_mbps: u32, free: u64) -> u32 {
+    let room = free.saturating_sub(DISK_RESERVE);
+    let per_s = estimate_bytes(1, bitrate_mbps) + 1; // (rounded up)
+    let fit = (room / per_s).saturating_sub(extra as u64);
+    fit.clamp(MIN_DISK_SECONDS as u64, u32::MAX as u64) as u32
+}
+
+/// Bytes this program may still write on the drive of the folder `dir` (None if Windows does not say).
+pub fn free_space(dir: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free), None, None) }.ok()?;
+    Some(free)
+}
+
 /// Physical memory of this PC in bytes (0 if unknown).
 pub fn total_ram() -> u64 {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -256,6 +281,23 @@ mod tests {
             r.push(Chunk { num: n, start: SystemTime::now(), data: Arc::new(vec![0; 10]) });
         }
         assert_eq!(r.chunks.len(), 2);
+    }
+
+    #[test]
+    fn disk_buffer_fits_its_drive() {
+        // A big drive: far more than the longest buffer (30 min at 200 Mbit/s are about 52 GB).
+        assert!(disk_seconds(36, 200, 1 << 40) > 1800);
+        // Room for 10 min and the extra chunks at 100 Mbit/s beside the reserve: 10 min, not more.
+        let free = DISK_RESERVE + estimate_bytes(600 + 36, 100);
+        assert!((599..=600).contains(&disk_seconds(36, 100, free)), "{}", disk_seconds(36, 100, free));
+        // What is kept never needs more than that.
+        let secs = disk_seconds(36, 100, free);
+        assert!(estimate_bytes(secs + 36, 100) <= free - DISK_RESERVE);
+        // A drive that is nearly full: the least there is, not none.
+        assert_eq!(disk_seconds(36, 100, DISK_RESERVE / 2), MIN_DISK_SECONDS);
+        assert_eq!(disk_seconds(36, 100, 0), MIN_DISK_SECONDS);
+        // Windows says how much is free on the drive of a folder.
+        assert!(free_space(&std::env::temp_dir()).is_some_and(|f| f > 0));
     }
 
     /// Real stream from ffmpeg, fed in odd-sized pieces: one chunk per keyframe (every 2 s), and

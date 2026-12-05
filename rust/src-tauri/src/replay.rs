@@ -153,6 +153,8 @@ pub fn begin() -> bool {
     !PREPARING.swap(true, Ordering::SeqCst)
 }
 
+/// Only once the replay is shown (`show`) or given up (`hide`): both count the replays on, and until then the timer of an
+/// older one may remove the window as soon as this is false.
 pub fn done() {
     PREPARING.store(false, Ordering::SeqCst);
 }

@@ -20,7 +20,10 @@ use crate::phone::{esc, lan_ip, qr_svg, read_request, respond};
 
 /// Fixed ports, first free one wins, so the link stays the same across restarts.
 const PORTS: std::ops::RangeInclusive<u16> = 47820..=47829;
-const MAX_CONNECTIONS: usize = 8;
+/// Connections at once, and of one device: one device on the network that holds its connections open without a
+/// request (it has no token) must not leave none for the phone and the relay (tunnel.rs).
+const MAX_CONNECTIONS: usize = 24;
+const PER_DEVICE: usize = 6;
 /// At most this many actions per second (per server).
 const ACTIONS_PER_SEC: usize = 4;
 /// The same action again within this time is a double tap: it runs only once.
@@ -614,7 +617,7 @@ fn serve(listener: TcpListener, shared: Arc<Shared>) {
                 if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
                     continue;
                 }
-                let Some(place) = peers.take(peer.ip(), MAX_CONNECTIONS - 2) else { continue };
+                let Some(place) = peers.take(peer.ip(), PER_DEVICE) else { continue };
                 active.fetch_add(1, Ordering::SeqCst);
                 let (s, a) = (shared.clone(), active.clone());
                 let spawned = std::thread::Builder::new().name("remote-conn".into()).spawn(move || {

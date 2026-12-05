@@ -11,7 +11,9 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORI
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsZoomed, GWL_STYLE, WS_CAPTION,
+};
 use windows::core::PWSTR;
 
 use crate::util::safe_filename;
@@ -90,7 +92,7 @@ const LAUNCHER_DIRS: &[&str] = &[
     "\\gog galaxy\\games\\", "\\ea games\\", "\\ubisoft game launcher\\games\\", "\\battle.net\\games\\",
 ];
 
-fn exe_path(pid: u32) -> Option<String> {
+pub fn exe_path(pid: u32) -> Option<String> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 1024];
@@ -123,9 +125,24 @@ fn fills_monitor(hwnd: HWND) -> bool {
         if !GetMonitorInfoW(mon, &mut mi).as_bool() {
             return false;
         }
-        let m = mi.rcMonitor;
-        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+        // (WS_CAPTION is two bits: WS_BORDER alone is a thin line, no title bar.)
+        let caption = (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0) == WS_CAPTION.0;
+        covers_monitor(r, mi.rcMonitor, IsZoomed(hwnd).as_bool(), caption)
     }
+}
+
+/// Whether a window (`window`: its rectangle on the screen) covers its whole monitor as a fullscreen or borderless
+/// game does.
+fn covers_monitor(window: RECT, monitor: RECT, maximized: bool, caption: bool) -> bool {
+    // A maximized program with a title bar is no fullscreen game: on a monitor without a taskbar (a second screen, a
+    // taskbar that hides itself) its frame hangs a few pixels over every edge, so its rectangle covers the monitor
+    // as well. Games in borderless or exclusive fullscreen have no title bar; the ones that maximize such a window
+    // (or keep the maximized state from before) still count.
+    if maximized && caption {
+        return false;
+    }
+    let (r, m) = (window, monitor);
+    r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
 }
 
 /// Title of a window (of another program: Windows answers without asking it).
@@ -215,5 +232,22 @@ mod tests {
         let jd = r"c:\users\x\appdata\local\jdownloader 2.0\jre\bin\javaw.exe";
         assert!(!is_minecraft("CodeBrowser: project", jdk, false) && !is_minecraft("JDownloader 2", jd, false) && !is_minecraft("", jdk, false));
         assert_eq!(KNOWN.iter().find(|(k, _)| *k == "javaw").map(|(_, n)| *n), Some("Minecraft"));
+    }
+
+    #[test]
+    fn a_maximized_program_is_no_fullscreen_game() {
+        let rect = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let (main, second) = (rect(0, 0, 1920, 1080), rect(1920, 0, 4480, 1440));
+        // Borderless and exclusive fullscreen, on either monitor, also a captionless window that is maximized.
+        assert!(covers_monitor(main, main, false, false) && covers_monitor(second, second, false, false));
+        assert!(covers_monitor(main, main, true, false));
+        // A fullscreen game that kept its title bar style (the picture covers it), and one sized a bit larger.
+        assert!(covers_monitor(main, main, false, true) && covers_monitor(rect(-8, -31, 1928, 1088), main, false, true));
+        // Maximized programs: their frame hangs over the edges of a monitor without a taskbar.
+        assert!(!covers_monitor(rect(1912, -8, 4488, 1448), second, true, true));
+        assert!(!covers_monitor(rect(-8, -8, 1928, 1088), main, true, true));
+        // With a taskbar, and a game in a window.
+        assert!(!covers_monitor(rect(-8, -8, 1928, 1040), main, true, true));
+        assert!(!covers_monitor(rect(100, 100, 1380, 820), main, false, true) && !covers_monitor(rect(0, 0, 1280, 720), main, false, false));
     }
 }

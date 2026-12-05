@@ -1,6 +1,9 @@
 //! Monitors as ffmpeg's ddagrab sees them (DXGI outputs of the first graphics adapter)
 //! and the automatic bitrate.
 
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use serde::Serialize;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
@@ -45,8 +48,37 @@ pub fn outputs() -> Vec<Output> {
 
 /// ddagrab index of the monitor that shows `hwnd`.
 pub fn output_for_window(hwnd: isize) -> Option<u32> {
-    let mon = unsafe { MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST) };
-    outputs().into_iter().find(|o| o.monitor == mon.0 as isize).map(|o| o.index)
+    let mon = unsafe { MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST) }.0 as isize;
+    let now = Instant::now();
+    let last = *LAST_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = last.filter(|f| f.holds(hwnd, mon, now)) {
+        return found.index;
+    }
+    let index = outputs().into_iter().find(|o| o.monitor == mon).map(|o| o.index);
+    *LAST_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(FoundOutput { hwnd, monitor: mon, index, at: now });
+    index
+}
+
+/// What `output_for_window` found last. The game watch asks every 2 s for the whole game, and reading the outputs
+/// creates a DXGI factory each time (on some drivers a small hitch in the game's frame times): while the window
+/// stays on its monitor, the answer from before is given.
+static LAST_OUTPUT: Mutex<Option<FoundOutput>> = Mutex::new(None);
+/// Monitors can be added, removed or rearranged while the window stays where it is (the same monitor then may
+/// have another output index): the outputs are read again after this long.
+const OUTPUT_FRESH: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug)]
+struct FoundOutput {
+    hwnd: isize,
+    monitor: isize,
+    index: Option<u32>,
+    at: Instant,
+}
+
+impl FoundOutput {
+    fn holds(&self, hwnd: isize, monitor: isize, now: Instant) -> bool {
+        self.hwnd == hwnd && self.monitor == monitor && now.saturating_duration_since(self.at) < OUTPUT_FRESH
+    }
 }
 
 pub fn primary_output() -> Option<u32> {
@@ -141,5 +173,22 @@ pub fn is_hdr(index: u32) -> bool {
         let Ok(out) = adapter.EnumOutputs(index) else { return false };
         let Ok(o6) = out.cast::<IDXGIOutput6>() else { return false };
         o6.GetDesc1().map(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020).unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_output_is_read_again_only_on_another_monitor_or_after_a_while() {
+        let t0 = Instant::now();
+        let found = FoundOutput { hwnd: 100, monitor: 7, index: Some(1), at: t0 };
+        assert!(found.holds(100, 7, t0) && found.holds(100, 7, t0 + Duration::from_secs(29)));
+        // The window moved to another monitor, it is another window, or the monitors may have changed meanwhile.
+        assert!(!found.holds(100, 8, t0 + Duration::from_secs(2)) && !found.holds(200, 7, t0 + Duration::from_secs(2)));
+        assert!(!found.holds(100, 7, t0 + OUTPUT_FRESH));
+        // (Also when nothing was found: a monitor on another graphics adapter.)
+        assert!(FoundOutput { index: None, ..found }.holds(100, 7, t0 + Duration::from_secs(2)));
     }
 }
