@@ -1,6 +1,6 @@
 [package]
 name = "cliptool"
-version = "2.19.0"
+version = "2.19.1"
 description = "ClipTool - Replay-Buffer Clipping für Games"
 edition = "2021"
 
