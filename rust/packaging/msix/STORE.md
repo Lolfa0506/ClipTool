@@ -57,7 +57,8 @@ ClipTool erkennt deine Spiele und nimmt im Hintergrund auf, auf der Grafikkarte 
 • Marker-Hotkey: Stellen während des Spielens markieren und im Player direkt hinspringen
 • Highlights: ClipTool findet laute Momente und schlägt sie als Clip vor – in jedem Spiel
 • Sofort-Replay über dem Spiel und ganze Sessions aufnehmen
-• Mixer mit Regler und Pegelanzeige: Du bestimmst, welche Apps im Clip zu hören sind und wie laut – neben dem Spiel etwa Discord, Spotify oder der Browser, jede Quelle auf Wunsch als eigene Tonspur
+• Mixer wie am Mischpult, mit Fadern und Pegelanzeige: Du bestimmst, welche Apps im Clip zu hören sind und wie laut – neben dem Spiel etwa Discord, Spotify oder der Browser, jede Quelle auf Wunsch als eigene Tonspur
+• Eigenes Design: fünf Farbschemas, eigene Akzentfarbe und ein eigenes Hintergrundbild, zum Beispiel ein Screenshot aus deinem Lieblingsspiel
 • Zuschneiden, Zeitlupe, Zoom, Text und automatische Untertitel (Spracherkennung auf deinem PC)
 • Export für Discord (unter 10 MB), TikTok und YouTube Shorts (9:16), GIF – auf Wunsch mit Wasserzeichen
 • Montagen mit Übergängen und Musik, Rückblick nach jedem Spiel, jeden Montag ein Best-of der Woche
@@ -79,7 +80,8 @@ ClipTool detects your games and records in the background, on the graphics card 
 • Marker hotkey: mark moments while you play and jump straight to them in the player
 • Highlights: ClipTool finds loud moments and suggests them as clips – in every game
 • Instant replay over the game and whole-session recording
-• A mixer with faders and level meters: you choose which apps are heard in the clip and how loud – besides the game, Discord, Spotify or your browser, say – each source on its own track if you like
+• A mixer like a mixing desk, with faders and level meters: you choose which apps are heard in the clip and how loud – besides the game, Discord, Spotify or your browser, say – each source on its own track if you like
+• Your own look: five themes, your own accent color and a background picture of your own, a screenshot of your favourite game, say
 • Trim, slow motion, zoom, text and automatic subtitles (speech recognition on your PC)
 • Export for Discord (below 10 MB), TikTok and YouTube Shorts (9:16), GIF – with a watermark if you like
 • Montages with transitions and music, a recap after every game, a best-of of the week every Monday
