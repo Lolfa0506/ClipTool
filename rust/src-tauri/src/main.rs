@@ -1438,6 +1438,9 @@ fn recorder_event(app: &AppHandle, e: recorder::RecEvent) {
             notify(app, t("stream_title"), &tf("stream_failed", &[("e", &e)]));
             let _ = app.emit("stream-error", e);
         }
+        recorder::RecEvent::CpuEncoder { wanted, fps } => {
+            notify(app, t("cpu_encoder_title"), &tf("cpu_encoder", &[("fps", &fps.to_string()), ("want", &wanted.to_string())]));
+        }
     }
 }
 

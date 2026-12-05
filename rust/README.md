@@ -9,6 +9,11 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.19.1
+
+- **Kein Standbild mehr ohne Encoder der Grafikkarte** (`recorder::recording_fps`): Funktioniert bei „Encoder: Automatisch“ keiner der Grafikkarte (NVENC, AMF, Quick Sync), kodiert der Prozessor. Er nimmt jetzt mit höchstens 60 FPS auf, auch wenn mehr eingestellt sind. Bei 240 FPS kam libx264 neben dem Spiel nicht hinterher: hohe CPU- und RAM-Last, und die Clips bestanden fast nur aus Kopien desselben Bildes. ClipTool sagt das einmal pro Start („Aufnahme mit dem Prozessor“), der Status zeigt die echte Bildrate. Wer den Prozessor selbst wählt, behält seine Bildrate.
+- **Warum ein Encoder nicht geht, steht im Log** (`run_with_reason`): was FFmpeg beim Test sagt, z. B. ein zu alter Grafiktreiber für NVENC. Der gewählte Encoder steht als `encoder: …` im Log.
+
 ## Neu in 2.19
 
 - **Eigenes Design** (`ui/theme.js` `applyDesign`, Einstellungen → Allgemein → Design): Akzentfarbe (die des Farbschemas, acht vorgegebene oder eine freie, `accent_color`) und ein eigenes Hintergrundbild (`background`) mit „Bild abschwächen“ (0–95 %, `background_dim`) und „Unschärfe“ (0–40 px, `background_blur`). Das Bild wird mit FFmpeg auf höchstens 2560 px als JPEG gespeichert (`store_background`, `background-<ms>.jpg` im lokalen Ordner); Bilder, die keine Einstellung mehr nutzt, entfernt „Übernehmen“ und der Start (`cleanup_backgrounds`). Das Design steht auch im localStorage der Seite, damit es schon vor dem ersten Bild da ist.

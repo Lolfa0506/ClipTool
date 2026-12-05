@@ -35,11 +35,32 @@ pub enum RecEvent {
     StreamFailed(String),
     /// The clip folder cannot be used: the clip is in this one.
     OtherFolder(PathBuf),
+    /// No encoder of the graphics card works: the processor encodes, at `fps` pictures per second instead
+    /// of `wanted` (see `recording_fps`).
+    CpuEncoder { wanted: u32, fps: u32 },
 }
 pub type EventFn = Arc<dyn Fn(RecEvent) + Send + Sync>;
 
 /// Session files being finished right now (quitting waits for them).
 static FINISHING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The most pictures per second when the processor encodes because no encoder of the graphics card works
+/// (encoder "auto"). At 240 FPS libx264 took the processor from the game, could not keep up, and the clips
+/// were full of copies of the same picture.
+const CPU_FPS: u32 = 60;
+
+/// The user was told once (per run of ClipTool) that the processor records with fewer pictures.
+static CPU_TOLD: AtomicBool = AtomicBool::new(false);
+
+/// The frame rate to record at: `fps` as set, unless the processor encodes because no encoder of the
+/// graphics card worked (`encoder` "auto", `family` "cpu"). A processor chosen by the user keeps it.
+fn recording_fps(encoder: &str, family: &str, fps: u32) -> u32 {
+    if encoder == "auto" && family == "cpu" {
+        fps.min(CPU_FPS)
+    } else {
+        fps
+    }
+}
 
 /// What went wrong with the stream, from ffmpeg's log line.
 fn stream_reason(line: &str) -> String {
@@ -525,6 +546,8 @@ pub struct Recorder {
     protected: Mutex<HashSet<u64>>,
     encoder_cache: Mutex<HashMap<(String, String), String>>,
     pub encoder_name: Mutex<String>,
+    /// Pictures per second of the running recording (see `recording_fps`).
+    fps_now: AtomicU32,
     ffmpeg: Mutex<Option<PathBuf>>,
     /// Monitor chosen by game detection (used when monitor_auto is on).
     pub monitor_override: Mutex<Option<u32>>,
@@ -602,6 +625,7 @@ impl Recorder {
             protected: Mutex::new(HashSet::new()),
             encoder_cache: Mutex::new(HashMap::new()),
             encoder_name: Mutex::new(String::new()),
+            fps_now: AtomicU32::new(0),
             ffmpeg: Mutex::new(None),
             monitor_override: Mutex::new(None),
             current_monitor: Mutex::new(None),
@@ -674,13 +698,14 @@ impl Recorder {
     }
 
     // ------------------------------------------------------------- encoder
+    /// Whether `enc` works on this PC, else what ffmpeg said (for the log: an old driver, no encoder at all).
     /// (Not longer than 10 s: a driver that hangs while it starts its encoder would hold up the start, and with it
     /// stopping and quitting, for ever.)
-    fn encoder_works(ffmpeg: &Path, enc: &str) -> bool {
+    fn encoder_works(ffmpeg: &Path, enc: &str) -> Result<(), String> {
         let mut cmd = hidden_command(ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=640x360:r=30:d=0.3",
                   "-pix_fmt", "nv12", "-c:v", enc, "-f", "null", "-"]);
-        run_for(&mut cmd, Duration::from_secs(10))
+        run_with_reason(&mut cmd, Duration::from_secs(10))
     }
 
     fn cache_file() -> PathBuf {
@@ -700,23 +725,31 @@ impl Recorder {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        // Tests: only these families of "auto" are there (CLIPTOOL_TEST_ENCODERS=cpu: a PC without a graphics card
+        // that encodes).
+        let only = crate::util::test_env("CLIPTOOL_TEST_ENCODERS");
         // (What was only a way out counts until ClipTool ends: the graphics card may just have been busy.)
-        if let Some(fam) = saved.get(&disk_key).filter(|f| cfg.encoder != "auto" || !Self::way_out(f)) {
+        if let Some(fam) = saved.get(&disk_key).filter(|f| only.is_none() && (cfg.encoder != "auto" || !Self::way_out(f))) {
             self.encoder_cache.lock().unwrap().insert(key, fam.clone());
             return Ok((fam.clone(), encoder_for(fam, &cfg.codec).into()));
         }
         let order: Vec<&str> =
             if cfg.encoder == "auto" { vec!["nvenc", "amf", "qsv", "cpu"] } else { vec![cfg.encoder.as_str()] };
+        let order = order.into_iter().filter(|f| cfg.encoder != "auto" || only.as_deref().is_none_or(|o| o.split(',').any(|x| x == *f)));
         for fam in order {
             let enc = encoder_for(fam, &cfg.codec);
-            if Self::encoder_works(&ffmpeg, enc) {
-                self.encoder_cache.lock().unwrap().insert(key, fam.to_string());
-                if !Self::way_out(fam) {
-                    saved.insert(disk_key, fam.to_string());
-                    let _ = std::fs::create_dir_all(config::local_dir());
-                    let _ = crate::util::write_atomic(&Self::cache_file(), serde_json::to_string(&saved).unwrap_or_default().as_bytes());
+            match Self::encoder_works(&ffmpeg, enc) {
+                Ok(()) => {
+                    self.encoder_cache.lock().unwrap().insert(key, fam.to_string());
+                    if !Self::way_out(fam) {
+                        saved.insert(disk_key, fam.to_string());
+                        let _ = std::fs::create_dir_all(config::local_dir());
+                        let _ = crate::util::write_atomic(&Self::cache_file(), serde_json::to_string(&saved).unwrap_or_default().as_bytes());
+                    }
+                    log::info!("encoder: {enc}");
+                    return Ok((fam.to_string(), enc.to_string()));
                 }
-                return Ok((fam.to_string(), enc.to_string()));
+                Err(why) => log::warn!("encoder {enc} does not work here: {why}"),
             }
         }
         Err(if cfg.encoder == "auto" {
@@ -1125,7 +1158,11 @@ impl Recorder {
 
     fn report_running(&self) {
         let where_ = if self.in_ram() { t("buffer_ram") } else { t("buffer_disk") };
-        (self.on_status)("running", &format!("{} FPS · {} · {where_}", self.cfg().fps, self.encoder_name.lock().unwrap()));
+        let fps = match self.fps_now.load(Ordering::SeqCst) {
+            0 => self.cfg().fps,
+            f => f,
+        };
+        (self.on_status)("running", &format!("{fps} FPS · {} · {where_}", self.encoder_name.lock().unwrap()));
     }
 
     /// Test source instead of the screen (CLIPTOOL_TEST_SOURCE=1, "hdr" for 10-bit HDR10 frames, "late" for
@@ -1143,7 +1180,20 @@ impl Recorder {
         let ffmpeg = self.ensure_ffmpeg()?;
         let (fam, enc) = self.pick_encoder()?;
         *self.encoder_name.lock().unwrap() = enc.clone();
-        let cfg = self.cfg();
+        let mut cfg = self.cfg();
+        let wanted = cfg.fps;
+        cfg.fps = recording_fps(&cfg.encoder, &fam, wanted);
+        self.fps_now.store(cfg.fps, Ordering::SeqCst);
+        if cfg.fps != wanted {
+            log::warn!("no encoder of the graphics card works: {} FPS instead of {wanted} with {enc}", cfg.fps);
+            if !CPU_TOLD.swap(true, Ordering::SeqCst) {
+                // In its own thread: telling the user may wait for the main thread, which may wait for the recording.
+                let (f, fps) = (self.events.lock().unwrap().clone(), cfg.fps);
+                if let Some(f) = f {
+                    std::thread::spawn(move || f(RecEvent::CpuEncoder { wanted, fps }));
+                }
+            }
+        }
         let buf = config::buffer_dir();
         {
             // Chunk numbers start again with the new recording: old markers no longer fit, and a clip chosen
@@ -2380,6 +2430,48 @@ fn run_for(cmd: &mut std::process::Command, max: Duration) -> bool {
     }
 }
 
+/// Like `run_for`, with why it did not work: what the program wrote to stderr (its lines joined, the first
+/// 400 characters: ffmpeg names the cause first, its last line only says that it could not open the encoder),
+/// the exit code, or that it took too long.
+fn run_with_reason(cmd: &mut std::process::Command, max: Duration) -> Result<(), String> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    kill_with_app(&child);
+    // (Read in a thread of its own: a full pipe would hold the program up.)
+    let reader = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            // (Not read_to_string: Windows' own messages in it need not be UTF-8, and then it would give nothing.)
+            let mut bytes = Vec::new();
+            let _ = err.read_to_end(&mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    });
+    let said = |reader: Option<JoinHandle<String>>| {
+        let text = reader.and_then(|r| r.join().ok()).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        (!lines.is_empty()).then(|| lines.join(" | ").chars().take(400).collect::<String>())
+    };
+    let until = Instant::now() + max;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(said(reader).unwrap_or_else(|| format!("exit code {}", status.code().unwrap_or(-1))));
+            }
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("no answer within {} s", max.as_secs()));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        }
+    }
+}
+
 /// Clip times of the markers that fall into chunks first..=last (the chunks of a clip).
 pub fn marker_times(markers: &[(u64, f64)], first: u64, last: u64) -> Vec<f64> {
     let mut v: Vec<f64> = markers
@@ -2401,6 +2493,38 @@ mod marker_tests {
         let t0 = Instant::now();
         let mut p = Pace::new(t0);
         (0..secs * 2).map(|i| (i + 1) as f64 * 0.5).find(|t| p.lost(chunk(*t), t0 + Duration::from_secs_f64(*t)))
+    }
+
+    #[test]
+    fn processor_records_fewer_pictures() {
+        // No encoder of the graphics card: the processor at most at 60 FPS.
+        assert_eq!(recording_fps("auto", "cpu", 240), CPU_FPS);
+        assert_eq!(recording_fps("auto", "cpu", 144), CPU_FPS);
+        assert_eq!(recording_fps("auto", "cpu", 30), 30, "fewer stay");
+        assert_eq!(recording_fps("auto", "cpu", 60), 60);
+        // The processor chosen by the user, and every graphics card, keep what is set.
+        assert_eq!(recording_fps("cpu", "cpu", 240), 240);
+        for fam in ["nvenc", "nvenc-dl", "amf", "qsv"] {
+            assert_eq!(recording_fps("auto", fam, 240), 240, "{fam}");
+        }
+    }
+
+    #[test]
+    fn encoder_test_says_why() {
+        let Ok(ff) = find_ffmpeg("") else { return };
+        assert_eq!(Recorder::encoder_works(&ff, "libx264"), Ok(()));
+        let why = Recorder::encoder_works(&ff, "h264_nothing").unwrap_err();
+        assert!(why.contains("h264_nothing"), "names the encoder: {why}");
+        // A program that cannot start, and one that writes nothing.
+        assert!(run_with_reason(&mut std::process::Command::new("C:\\no\\such\\program.exe"), Duration::from_secs(5)).is_err());
+        let mut quiet = hidden_command("cmd");
+        quiet.args(["/c", "exit", "3"]);
+        assert_eq!(run_with_reason(&mut quiet, Duration::from_secs(5)), Err("exit code 3".into()));
+        let mut slow = hidden_command("ping");
+        slow.args(["-n", "30", "127.0.0.1"]);
+        let t0 = Instant::now();
+        assert_eq!(run_with_reason(&mut slow, Duration::from_secs(1)), Err("no answer within 1 s".into()));
+        assert!(t0.elapsed() < Duration::from_secs(10), "ended in time");
     }
 
     #[test]
