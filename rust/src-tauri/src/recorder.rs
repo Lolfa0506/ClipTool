@@ -32,6 +32,10 @@ pub type StatusFn = Arc<dyn Fn(&str, &str) + Send + Sync>; // (state, message) s
 pub enum RecEvent {
     SessionSaved(PathBuf),
     SessionFailed(String),
+    /// The session ended by itself, for this reason (its drive nearly full, or gone): what there is, is being saved.
+    SessionEnded(String),
+    /// No room on the drive for the MP4 of a session, which needs `need` bytes free: its raw file stays, at `path`.
+    SessionRaw { path: PathBuf, need: u64 },
     StreamFailed(String),
     /// The clip folder cannot be used: the clip is in this one.
     OtherFolder(PathBuf),
@@ -347,6 +351,60 @@ const NOT_YET_THAT_SIZE: &str = "the window has another size than at the start";
 /// Part of the name of a session's raw file, with the number of the part behind it.
 const SESSION: &str = "_session";
 
+/// A session records only while its drive keeps this much free beside the `written` bytes of its raw file: the MP4
+/// made of it at the end needs as much again, and Windows and the game need room meanwhile.
+fn session_has_room(free: u64, written: u64) -> bool {
+    free >= written.saturating_add(buffer::DISK_RESERVE)
+}
+
+/// A session starts only with room for this much of it.
+const SESSION_MIN: u64 = 1 << 30;
+
+/// Free space the MP4 of a session's raw file of `bytes` needs: as much again, its index, and some to spare.
+fn room_to_finish(bytes: u64) -> u64 {
+    bytes.saturating_add(1 << 30)
+}
+
+/// Why a session's raw file is not written on (only in the log).
+const NO_ROOM: &str = "the drive has no room for more of the session";
+
+/// Bytes the MP4s of sessions being made right now may still write: the room checks count them as taken.
+static FINISHING_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of one such MP4, counted in FINISHING_BYTES while this lives.
+struct Pending(u64);
+
+impl Pending {
+    /// Counts `n`; and how many were counted before (those of the others).
+    fn count(n: u64) -> (Pending, u64) {
+        let others = FINISHING_BYTES.fetch_add(n, Ordering::SeqCst);
+        (Pending(n), others)
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        FINISHING_BYTES.fetch_sub(self.0, Ordering::SeqCst);
+    }
+}
+
+/// Bytes free on the drive of `dir`, as far as a session may use them: without those that MP4s being made need
+/// (tests pretend a number with CLIPTOOL_TEST_FREE).
+fn session_free(dir: &Path) -> Option<u64> {
+    free_on(dir).map(|free| free.saturating_sub(FINISHING_BYTES.load(Ordering::SeqCst)))
+}
+
+/// Bytes free on the drive of `dir`. (A folder that is not there yet: the drive it will be on. A share wants the
+/// separator at the end.)
+fn free_on(dir: &Path) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(n) = std::env::var("CLIPTOOL_TEST_FREE").ok().and_then(|v| v.parse().ok()) {
+        return Some(n);
+    }
+    let there = dir.ancestors().find(|d| d.is_dir())?;
+    buffer::free_space(&there.join(""))
+}
+
 /// The name of a new file that nobody else takes until this goes: the file itself is there only later.
 struct Reserved<'a>(PathBuf, &'a Mutex<HashSet<PathBuf>>);
 
@@ -456,9 +514,12 @@ impl Part {
     /// How many chunks may wait to be written, and how long one waits for its place.
     const WAITING: usize = 8;
     const PATIENCE: Duration = Duration::from_millis(1500);
+    /// How often the writer looks whether the drive still has room for the session (see `session_has_room`).
+    const LOOK_EVERY: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
 
     /// The writer makes the folder and the file, too: a drive that has to wake up first must not hold up
-    /// the recording, which hands the first chunk over. If that fails, the writes fail.
+    /// the recording, which hands the first chunk over. If that fails, the writes fail. They fail as well
+    /// (ErrorKind::StorageFull) once the drive has no room left for the MP4 of what is written.
     fn create(ts: PathBuf, header: &[u8], first: u64, markers: Vec<f64>) -> std::io::Result<Part> {
         let (tx, rx) = sync_channel::<Arc<Vec<u8>>>(Self::WAITING);
         let (path, header) = (ts.clone(), header.to_vec());
@@ -468,8 +529,21 @@ impl Part {
             }
             let mut file = std::fs::File::create(&path)?;
             file.write_all(&header)?;
+            let mut written = header.len() as u64;
+            let mut looked: Option<Instant> = None;
             while let Ok(data) = rx.recv() {
+                // (Here, not where the chunks come from: a drive that is slow to answer must not hold up the recording.
+                // Not before the first chunk: a part without one could not become an MP4. The start of the session
+                // looked already, and one chunk more fits into the reserve.)
+                if written > header.len() as u64 && looked.is_none_or(|t| t.elapsed() >= Self::LOOK_EVERY) {
+                    looked = Some(Instant::now());
+                    let more = written + data.len() as u64;
+                    if path.parent().and_then(session_free).is_some_and(|free| !session_has_room(free, more)) {
+                        return Err(std::io::Error::new(std::io::ErrorKind::StorageFull, NO_ROOM));
+                    }
+                }
                 file.write_all(&data)?;
+                written += data.len() as u64;
             }
             file.flush()
         })?;
@@ -2092,6 +2166,13 @@ impl Recorder {
         if !self.running() {
             return Err(t("no_clip").into());
         }
+        // (Before the locks: a drive that has to wake up first takes a moment to answer.)
+        let dir = PathBuf::from(&self.cfg().output_dir);
+        if let Some(free) = session_free(&dir).filter(|&free| !session_has_room(free, SESSION_MIN)) {
+            let gb = format!("{:.1}", free as f64 / 1e9);
+            let gb = if crate::i18n::current() == "de" { gb.replace('.', ",") } else { gb };
+            return Err(tf("session_start_no_room", &[("gb", &gb)]));
+        }
         // (`handing` first, as hand_over takes them: none of its hand-overs comes between the session and
         // `last_emitted`, so no segment goes in twice.)
         let _one = self.handing.lock().unwrap();
@@ -2172,7 +2253,7 @@ impl Recorder {
                 // The drive is full, gone or too slow: what there is becomes the file, and the user hears of it.
                 log::error!("the session cannot be written, it ends here");
                 let me = self.clone();
-                std::thread::spawn(move || me.end_session_part(false));
+                std::thread::spawn(move || me.close_session_part(false, true));
             }
         }
     }
@@ -2180,6 +2261,11 @@ impl Recorder {
     /// Close the current part (it becomes an MP4 in the background). `goes_on`: the recording
     /// restarts and the session continues in a new part.
     fn end_session_part(self: &Arc<Self>, goes_on: bool) {
+        self.close_session_part(goes_on, false);
+    }
+
+    /// `end_session_part`; `cut`: the drive took no more of it (full, gone or too slow), the user hears why.
+    fn close_session_part(self: &Arc<Self>, goes_on: bool, cut: bool) {
         let mut s = self.session.lock().unwrap();
         let Some(sess) = s.as_mut() else { return };
         let part = sess.current.take();
@@ -2203,22 +2289,45 @@ impl Recorder {
                     log::error!("session write: {e}");
                     RecEvent::SessionFailed(e.to_string())
                 }
+                // The session ended by itself (its drive nearly full, or gone): the user hears why, and gets what there
+                // is. (With `goes_on` it ended not: a new part begins, and looks again.)
                 Some(e) => {
-                    let _ = me.finish_session(&ts, &format!("{name}_{stamp}"), no, secs, markers);
                     log::error!("session write: {e}");
-                    RecEvent::SessionFailed(e.to_string())
+                    if !goes_on {
+                        let full = e.kind() == std::io::ErrorKind::StorageFull;
+                        me.event(RecEvent::SessionEnded(if full { t("session_no_room").to_string() } else { e.to_string() }));
+                    }
+                    me.finish_session(&ts, &format!("{name}_{stamp}"), no, secs, markers)
                 }
-                None => me.finish_session(&ts, &format!("{name}_{stamp}"), no, secs, markers),
+                None => {
+                    // (Written all the same, but too slowly: the recording did not wait for the drive.)
+                    if cut {
+                        me.event(RecEvent::SessionEnded(t("session_too_slow").to_string()));
+                    }
+                    me.finish_session(&ts, &format!("{name}_{stamp}"), no, secs, markers)
+                }
             };
             FINISHING.fetch_sub(1, Ordering::SeqCst);
             me.event(ev);
         });
     }
 
-    /// The raw file `ts` of a session as MP4 next to it.
+    /// The raw file `ts` of a session as MP4 next to it (without room for that: the raw file under a name of its own).
     fn finish_session(&self, ts: &Path, base: &str, part: u32, secs: f64, mut markers: Vec<f64>) -> RecEvent {
         let dir = ts.parent().map(Path::to_path_buf).unwrap_or_default();
         let base = if part > 1 { format!("{base}_Session_{}{part}", t("part_suffix")) } else { format!("{base}_Session") };
+        // No room for the MP4, which needs as much again: it is not even tried (that would fill the drive, and fail).
+        // The raw file stays, under a name of its own: it plays in most players, and is not tried again at the next start.
+        // (Counted before the look: two sessions made into MP4s at the same time see each other.)
+        let size = ts.metadata().map(|m| m.len()).unwrap_or(0);
+        let need = room_to_finish(size);
+        let (_pending, others) = Pending::count(size);
+        if free_on(&dir).is_some_and(|free| free.saturating_sub(others) < need) {
+            let raw = Reserved::new(&self.reserved, &dir, &base, "ts");
+            let path = if std::fs::rename(ts, &raw.0).is_ok() { raw.0.clone() } else { ts.to_path_buf() };
+            log::warn!("no room for the MP4 of the session ({} MB needed), kept {}", need >> 20, path.display());
+            return RecEvent::SessionRaw { path, need };
+        }
         let name = Reserved::new(&self.reserved, &dir, &base, "mp4");
         let out = name.0.clone();
         let done = self.ensure_ffmpeg().and_then(|ffmpeg| {
@@ -2298,7 +2407,7 @@ impl Recorder {
             log::info!("finishing the session {}", ts.display());
             // (How long it is, is not known: enough space for the index of two hours.)
             let ev = self.finish_session(&ts, &base, no, 7200.0, Vec::new());
-            if matches!(ev, RecEvent::SessionSaved(_)) {
+            if matches!(ev, RecEvent::SessionSaved(_) | RecEvent::SessionRaw { .. }) {
                 self.event(ev);
             }
         }
@@ -2784,12 +2893,13 @@ mod marker_tests {
 
     impl Env {
         fn set(root: &Path) -> Env {
-            let names = ["LOCALAPPDATA", "APPDATA", "CLIPTOOL_TEST_SOURCE", "CLIPTOOL_TEST_AUDIO"];
+            let names = ["LOCALAPPDATA", "APPDATA", "CLIPTOOL_TEST_SOURCE", "CLIPTOOL_TEST_AUDIO", "CLIPTOOL_TEST_FREE"];
             let old = Env(names.iter().map(|n| (*n, std::env::var_os(n))).collect());
             std::env::set_var("LOCALAPPDATA", root.join("local"));
             std::env::set_var("APPDATA", root.join("roaming"));
             std::env::set_var("CLIPTOOL_TEST_SOURCE", "1");
             std::env::set_var("CLIPTOOL_TEST_AUDIO", "1");
+            std::env::set_var("CLIPTOOL_TEST_FREE", (1u64 << 40).to_string()); // (sessions do not depend on the real drive)
             old
         }
     }
@@ -2997,5 +3107,137 @@ mod marker_tests {
         }
         drop(env);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_session_leaves_room_for_its_mp4() {
+        let reserve = buffer::DISK_RESERVE;
+        assert!(session_has_room(reserve + 5, 5) && !session_has_room(reserve + 4, 5));
+        assert_eq!(room_to_finish(10), 10 + (1 << 30));
+        // Where a session stops, there is room to finish it.
+        for written in [0, 1 << 20, 7 << 30, 60 << 30] {
+            assert!(written + reserve >= room_to_finish(written));
+        }
+        // A session begins only with room for some of it.
+        assert!(!session_has_room(reserve, SESSION_MIN) && session_has_room(reserve + SESSION_MIN, SESSION_MIN));
+    }
+
+    /// A session whose drive is nearly full ends while its MP4 can still be made, and the user hears why. Without room
+    /// for the MP4, the raw file stays under a name of its own. And without room for some of it, no session begins.
+    #[test]
+    fn session_ends_before_its_drive_is_full() {
+        let Ok(ff) = find_ffmpeg("") else { return };
+        let _one = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("cliptool-session-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let env = Env::set(&root);
+        let clips = root.join("clips");
+        // (The processor encodes: a game on the graphics card must not hold up the chunks this waits for.)
+        let cfg = Config {
+            codec: "h264".into(), encoder: "cpu".into(), output_dir: clips.to_string_lossy().into_owned(), buffer_mode: "ram".into(),
+            fps: 30, buffer_seconds: 30, mic: true, game_audio: true, ffmpeg_path: ff.to_string_lossy().into_owned(), ..Config::default()
+        };
+        let rec = Recorder::new(Arc::new(Mutex::new(cfg)), Arc::new(|_: &str, _: &str| {}));
+        let events: Arc<Mutex<Vec<String>>> = Arc::default();
+        let ev = events.clone();
+        rec.set_events(Arc::new(move |e| ev.lock().unwrap().push(match e {
+            RecEvent::SessionSaved(p) => format!("saved {}", p.display()),
+            RecEvent::SessionEnded(why) => format!("ended {why}"),
+            RecEvent::SessionRaw { path, need } => format!("raw {need} {}", path.display()),
+            RecEvent::SessionFailed(e) => format!("failed {e}"),
+            _ => "other".into(),
+        })));
+        let wait = |n: usize| {
+            for _ in 0..160 {
+                if events.lock().unwrap().len() >= n {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            std::mem::take(&mut *events.lock().unwrap())
+        };
+        let big = (1u64 << 40).to_string();
+        std::env::set_var("CLIPTOOL_TEST_FREE", &big);
+        rec.start();
+        assert!(rec.running(), "{}", Recorder::last_ffmpeg_error());
+        std::thread::sleep(Duration::from_millis(1500));
+        // Room for the MP4 still, but no more for the session.
+        rec.start_session().unwrap();
+        std::thread::sleep(Duration::from_secs(5));
+        std::env::set_var("CLIPTOOL_TEST_FREE", (buffer::DISK_RESERVE + 1000).to_string());
+        let got = wait(2);
+        assert!(got.len() == 2 && got[0] == format!("ended {}", t("session_no_room")) && got[1].starts_with("saved "), "{got:?}");
+        assert!(rec.session_info().is_none() && rec.running(), "the session is over, the recording goes on");
+        let mp4 = PathBuf::from(got[1].strip_prefix("saved ").unwrap());
+        assert!(crate::media::probe_duration(&ff, &mp4).unwrap() >= 2.0, "{}", mp4.display());
+        // Not even room for the MP4: the raw file stays, where one sees it, and plays.
+        std::env::set_var("CLIPTOOL_TEST_FREE", &big);
+        rec.start_session().unwrap();
+        std::thread::sleep(Duration::from_secs(4));
+        std::env::set_var("CLIPTOOL_TEST_FREE", "0");
+        let got = wait(2);
+        assert!(got.len() == 2 && got[0].starts_with("ended ") && got[1].starts_with("raw "), "{got:?}");
+        let mut words = got[1].splitn(3, ' ').skip(1);
+        let (need, raw) = (words.next().unwrap().parse::<u64>().unwrap(), PathBuf::from(words.next().unwrap()));
+        let name = raw.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(raw.exists() && !name.starts_with('.') && name.ends_with("_Session.ts"), "{name}");
+        assert_eq!(need, room_to_finish(raw.metadata().unwrap().len()));
+        assert!(crate::media::probe_duration(&ff, &raw).unwrap() >= 1.0, "it plays");
+        let hidden = std::fs::read_dir(&clips).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.') && n.ends_with(".ts")).collect::<Vec<_>>();
+        assert!(hidden.is_empty(), "{hidden:?}");
+        // Without room for some of it, no session begins.
+        std::env::set_var("CLIPTOOL_TEST_FREE", buffer::DISK_RESERVE.to_string());
+        assert!(rec.start_session().is_err() && rec.session_info().is_none());
+        rec.stop();
+        drop(env);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// At the start, the raw file of a session without room for its MP4 stays, where one sees it: the user hears of it
+    /// once, and it is not tried again.
+    #[test]
+    fn unfinished_session_without_room_stays() {
+        let _one = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("cliptool-session-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let env = Env::set(&root);
+        let dir = root.join("clips");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ts = dir.join(format!(".Game_2026-12-06_10-00-00{SESSION}1.ts"));
+        std::fs::write(&ts, vec![0u8; 200_000]).unwrap();
+        let cfg = Config { output_dir: dir.to_string_lossy().into_owned(), ..Config::default() };
+        let rec = Recorder::new(Arc::new(Mutex::new(cfg)), Arc::new(|_: &str, _: &str| {}));
+        let events: Arc<Mutex<Vec<(PathBuf, u64)>>> = Arc::default();
+        let ev = events.clone();
+        rec.set_events(Arc::new(move |e| if let RecEvent::SessionRaw { path, need } = e { ev.lock().unwrap().push((path, need)) }));
+        std::env::set_var("CLIPTOOL_TEST_FREE", (1u64 << 30).to_string());
+        let later = SystemTime::now() + Duration::from_secs(60);
+        rec.recover_sessions(&dir, later);
+        let kept = dir.join("Game_2026-12-06_10-00-00_Session.ts");
+        assert_eq!(*events.lock().unwrap(), [(kept.clone(), room_to_finish(200_000))]);
+        assert!(kept.exists() && !ts.exists());
+        rec.recover_sessions(&dir, later);
+        assert_eq!(events.lock().unwrap().len(), 1, "once");
+        // Room for it alone, but not beside the MP4 of another session being made right now: it stays as well.
+        let ts2 = dir.join(format!(".Other_2026-12-06_11-00-00{SESSION}1.ts"));
+        std::fs::write(&ts2, vec![0u8; 200_000]).unwrap();
+        std::env::set_var("CLIPTOOL_TEST_FREE", (room_to_finish(200_000) + 100_000).to_string());
+        let other = Pending::count(150_000).0;
+        rec.recover_sessions(&dir, later);
+        drop(other);
+        assert!(dir.join("Other_2026-12-06_11-00-00_Session.ts").exists() && !ts2.exists());
+        assert_eq!(events.lock().unwrap().len(), 2);
+        drop(env);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A clip folder that is not there yet: the free space of the drive it will be on.
+    #[test]
+    fn free_space_of_a_folder_still_to_come() {
+        let _one = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("CLIPTOOL_TEST_FREE");
+        let missing = std::env::temp_dir().join(format!("cliptool-not-there-{}", std::process::id())).join("deeper");
+        assert!(!missing.exists() && free_on(&missing).is_some_and(|free| free > 0));
     }
 }

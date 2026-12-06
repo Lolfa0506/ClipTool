@@ -208,4 +208,13 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("fx_too_long", "Das sind zu viele Effekte auf einmal. Bitte in zwei Schritten speichern.",
      "These are too many effects at once. Please save them in two steps."),
     ("model_loading", "Das Sprachmodell wird gerade schon geladen.", "The speech model is already being downloaded."),
+    // 2.19
+    ("session_no_room", "das Laufwerk der Clips ist fast voll", "the drive of the clips is nearly full"),
+    ("session_too_slow", "das Laufwerk der Clips kam nicht mehr mit", "the drive of the clips could not keep up"),
+    ("session_ended", "Die Session endet hier ({e}). Was bis jetzt aufgenommen ist, wird gespeichert.",
+     "The session ends here ({e}). What was recorded so far is being saved."),
+    ("session_raw", "Für das MP4 der Session fehlt der Platz: Es braucht {gb} GB frei. Die Aufnahme bleibt als TS-Datei (spielt z. B. in VLC): {path}",
+     "There is no room for the MP4 of the session: it needs {gb} GB free. The recording stays a TS file (plays in VLC, say): {path}"),
+    ("session_start_no_room", "Für eine Session ist auf dem Laufwerk der Clips zu wenig Platz frei ({gb} GB).",
+     "There is too little room on the drive of the clips for a session ({gb} GB free)."),
 ];

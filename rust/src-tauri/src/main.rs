@@ -1431,6 +1431,14 @@ fn recorder_event(app: &AppHandle, e: recorder::RecEvent) {
             notify(app, t("session_title"), &tf("session_failed", &[("e", &e)]));
             let _ = app.emit("session", false);
         }
+        recorder::RecEvent::SessionEnded(why) => {
+            notify(app, t("session_title"), &tf("session_ended", &[("e", &why)]));
+            let _ = app.emit("session", false);
+        }
+        recorder::RecEvent::SessionRaw { path, need } => {
+            let gb = need.div_ceil(1_000_000_000).to_string();
+            notify(app, t("session_title"), &tf("session_raw", &[("gb", &gb), ("path", &path.to_string_lossy())]));
+        }
         recorder::RecEvent::OtherFolder(p) => {
             notify(app, t("saved_title"), &tf("folder_fallback", &[("d", &p.to_string_lossy())]));
         }
