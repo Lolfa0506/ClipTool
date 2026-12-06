@@ -9,6 +9,13 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.19.3
+
+- **Sessions füllen die Platte nicht mehr** (`recorder::Part`, `session_has_room`): Eine Session schreibt nur weiter, solange auf dem Laufwerk der Clips neben ihrer Rohdatei noch 3 GiB frei sind (`buffer::DISK_RESERVE`). Dann endet sie mit der Meldung „Die Session endet hier (das Laufwerk der Clips ist fast voll)“, und das MP4 wird wie sonst gespeichert. Vorher schrieb sie, bis die Platte voll war. Das MP4 braucht aber noch einmal so viel Platz und scheiterte dann; übrig blieben versteckte Rohdateien mit Dutzenden GB.
+- **Ohne Platz für das MP4 bleibt die Rohdatei, sichtbar** (`finish_session`): Fehlt der Platz (Größe der Rohdatei plus 1 GiB), versucht ClipTool die Umwandlung gar nicht erst. Die Rohdatei heißt dann wie das MP4, nur mit `.ts` (spielt z. B. in VLC), und eine Meldung sagt, wie viel Platz nötig ist und wo sie liegt. Beim Start wird sie nicht mehr jedes Mal neu versucht; jeder Versuch füllte die Platte kurz bis auf 0 Byte.
+- **Keine Session ohne Platz:** Sind auf dem Laufwerk der Clips weniger als 4 GiB frei, beginnt keine Session, und ClipTool sagt das. Alle Prüfungen zählen den Platz mit, den MP4s gerade entstehender Sessions noch brauchen (`FINISHING_BYTES`), etwa nach einem Neustart der Aufnahme mitten in einer Session.
+- **Endet eine Session von selbst, sagt ClipTool warum:** Laufwerk fast voll, weg oder zu langsam; danach kommt wie sonst „Session gespeichert“. Vorher hieß es bei einem Schreibfehler „ließ sich nicht fertig speichern“ mit dem Fehlertext statt eines Pfads, auch wenn das MP4 gespeichert wurde, und bei einem zu langsamen Laufwerk kam gar kein Grund.
+
 ## Neu in 2.19.2
 
 - **Ruhigeres Protokoll bei gesperrtem Mikrofon** (`audio::open_device`): Lässt Windows ClipTool nicht ans Mikrofon, versucht ClipTool es weiter alle 20 s, schreibt aber nicht mehr jedes Mal „audio buffer of 100 ms … with the default one“ ins Log (vorher gut 180 Zeilen pro Stunde). Diese Zeile kommt nur noch, wenn der Standardpuffer geht; der Fehler selbst steht einmal drin.
