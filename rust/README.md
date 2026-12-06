@@ -9,6 +9,11 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.19.2
+
+- **Ruhigeres Protokoll bei gesperrtem Mikrofon** (`audio::open_device`): Lässt Windows ClipTool nicht ans Mikrofon, versucht ClipTool es weiter alle 20 s, schreibt aber nicht mehr jedes Mal „audio buffer of 100 ms … with the default one“ ins Log (vorher gut 180 Zeilen pro Stunde). Diese Zeile kommt nur noch, wenn der Standardpuffer geht; der Fehler selbst steht einmal drin.
+- **Neustarts nennen ihren Grund:** Startet die Aufnahme neu, weil Einstellungen geändert wurden, steht „settings changed, restarting recording“ im Log. Wird ein Neustart aufgeschoben, weil der letzte erst Sekunden her ist, heißt es nicht mehr fälschlich „too many restarts“.
+
 ## Neu in 2.19.1
 
 - **Kein Standbild mehr ohne Encoder der Grafikkarte** (`recorder::recording_fps`): Funktioniert bei „Encoder: Automatisch“ keiner der Grafikkarte (NVENC, AMF, Quick Sync), kodiert der Prozessor. Er nimmt jetzt mit höchstens 60 FPS auf, auch wenn mehr eingestellt sind. Bei 240 FPS kam libx264 neben dem Spiel nicht hinterher: hohe CPU- und RAM-Last, und die Clips bestanden fast nur aus Kopien desselben Bildes. ClipTool sagt das einmal pro Start („Aufnahme mit dem Prozessor“), der Status zeigt die echte Bildrate. Wer den Prozessor selbst wählt, behält seine Bildrate.
