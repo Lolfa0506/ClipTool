@@ -3434,6 +3434,7 @@ fn apply_settings(app: AppHandle, cfg: Config, autostart: bool) -> Result<(), St
         }
     }
     if (too_big || old.needs_restart(&new)) && (st.recorder.running() || starting) {
+        log::info!("settings changed, restarting recording");
         set_status(&app, "starting", t("status_restarting"));
         let rec = st.recorder.clone();
         std::thread::spawn(move || {

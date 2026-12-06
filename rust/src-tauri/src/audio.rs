@@ -528,12 +528,16 @@ fn open_device(device: &Device, name: String, loopback: bool, kind: Kind, denois
     }
     // Room for 100 ms in Windows' buffer: with the default one (about 20 ms) sound is lost whenever a game keeps
     // the PC so busy that this thread comes that late. (It still gets the sound every 10 ms.)
-    let stream = build(cpal::BufferSize::Fixed(rate / 10))
-        .or_else(|e| {
-            log::info!("audio buffer of 100 ms: {e}; with the default one");
-            build(cpal::BufferSize::Default)
-        })
-        .map_err(|e| e.to_string())?;
+    let stream = match build(cpal::BufferSize::Fixed(rate / 10)) {
+        Ok(s) => s,
+        Err(first) => {
+            // (Said only if the default one works: a device that cannot be opened at all, a microphone that Windows
+            // keeps from ClipTool say, is tried again every RETRY and reported once.)
+            let s = build(cpal::BufferSize::Default).map_err(|e| e.to_string())?;
+            log::info!("audio buffer of 100 ms: {first}; with the default one");
+            s
+        }
+    };
     stream.play().map_err(|e| e.to_string())?;
     log::info!("audio source {kind:?}: {name} ({channels} ch, {rate} Hz){}", if denoise.is_some() { ", noise suppression" } else { "" });
     Ok(Source {

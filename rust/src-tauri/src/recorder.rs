@@ -1545,7 +1545,8 @@ impl Recorder {
                     return;
                 }
                 if rest.is_none() {
-                    log::warn!("too many restarts, the recording goes on as it is for a while");
+                    log::warn!("{}, the recording goes on as it is for a while",
+                               if few { "too many restarts" } else { "it started again only a moment ago" });
                 }
                 rest = Some(Instant::now());
             }
