@@ -9,6 +9,13 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.19.4
+
+- **Aufnahme mit NVIDIA auch bei älterem Treiber** (`ffmpeg.ps1`): ClipTool liefert FFmpeg 8.1.1 mit statt 9.1. Die FFmpeg-Builds von gyan.dev seit Juni 2026 (8.1.2, 9.x) brauchen für NVENC den NVIDIA-Treiber 610 oder neuer. Mit einem älteren Treiber nahm ClipTool still mit dem Prozessor auf, und Clips aus VALORANT ruckelten (etwa 28 statt 60 Bilder pro Sekunde, Lücken bis 0,6 s). 8.1.1 braucht nur Treiber 570; ab 610 hätten GeForce GTX 900 und 1000 (Treiber nur bis 580) NVENC nie nutzen können. `build.ps1`, `msix.ps1` und der Release-Workflow holen es über `ffmpeg.ps1` (GitHub, GyanD/codexffmpeg) und prüfen die Prüfsumme.
+- **Was 8.1.1 nicht kann, macht ClipTool anders:** Bewegte WebP-Bilder (Sticker, Wasserzeichen, Hintergrund) wandelt die Seite vor dem Hochladen in ein PNG ihres ersten Bildes (`stillPicture`); mehr behielt ClipTool davon nie. Der Zoom-Puls in Montagen legt das größere Bild per `overlay` mittig über das Bild (`zoom_pulses`); `crop` schnitt mit 8.1.1 von der oberen linken Ecke aus.
+- **Hinweis bei zu altem Treiber** (`nvidia_driver_needed`): Lehnt NVENC den Treiber ab, sagt die Meldung „Aufnahme mit dem Prozessor“, dass der NVIDIA-Treiber zu alt ist und welche Version nötig ist. Auch das Log nennt sie.
+- **Leichter, wenn der Prozessor einspringen muss** (`recording_size`, `video_args`): Funktioniert kein Encoder der Grafikkarte, nimmt ClipTool Spielfenster mit höchstens 1080 Zeilen auf (auf der Grafikkarte verkleinert) und mit einer schnelleren Voreinstellung (x264 `superfast` statt `veryfast`, bei „Leistung“ `ultrafast`). So bleibt mehr Prozessor für das Spiel. Wer in den Einstellungen selbst den Prozessor wählt, bekommt alles wie bisher.
+
 ## Neu in 2.19.3
 
 - **Sessions füllen die Platte nicht mehr** (`recorder::Part`, `session_has_room`): Eine Session schreibt nur weiter, solange auf dem Laufwerk der Clips neben ihrer Rohdatei noch 3 GiB frei sind (`buffer::DISK_RESERVE`). Dann endet sie mit der Meldung „Die Session endet hier (das Laufwerk der Clips ist fast voll)“, und das MP4 wird wie sonst gespeichert. Vorher schrieb sie, bis die Platte voll war. Das MP4 braucht aber noch einmal so viel Platz und scheiterte dann; übrig blieben versteckte Rohdateien mit Dutzenden GB.
@@ -277,6 +284,8 @@ App und Installer bauen:
 ```
 
 Ergebnis: `rust\dist\ClipTool-Setup-2.0.0.exe`. Die App selbst liegt in `rust\src-tauri\target\release\cliptool.exe` und sucht FFmpeg im Unterordner `ffmpeg\` neben der Exe, dann im PATH und bei winget.
+
+Das FFmpeg von winget dient nur Tests und Entwicklung. Installer und Store-Paket bekommen das FFmpeg aus `rust\ffmpeg.ps1` (8.1.1, geprüft per SHA-256; dort steht auch, warum diese Version).
 
 ## Neue Version veröffentlichen (Update für alle)
 
