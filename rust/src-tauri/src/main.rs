@@ -260,11 +260,27 @@ fn make_window(app: &AppHandle) {
     std::thread::spawn(move || {
         if let Err(e) = build_window(&app) {
             log::error!("window: {e}");
+            tell_no_window(&e.to_string());
             let _ = app.clone().run_on_main_thread(move || {
                 WINDOW.store(NONE, Ordering::SeqCst);
                 SHOW_WHEN_READY.store(false, Ordering::SeqCst);
             });
         }
+    });
+}
+
+/// The window cannot be made: almost always the WebView2 Runtime is missing or broken (an old or stripped Windows). Said
+/// once, in a box of Windows' own (the page is what is missing), instead of ClipTool ending without a word.
+fn tell_no_window(e: &str) {
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if TOLD.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let text: Vec<u16> = tf("no_window", &[("e", e)]).encode_utf16().chain([0]).collect();
+    let title: Vec<u16> = "ClipTool".encode_utf16().chain([0]).collect();
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+        MessageBoxW(None, windows::core::PCWSTR(text.as_ptr()), windows::core::PCWSTR(title.as_ptr()), MB_OK | MB_ICONWARNING);
     });
 }
 
@@ -277,6 +293,16 @@ fn build_window(app: &AppHandle) -> tauri::Result<()> {
     win.theme = theme_of(&cfg.theme);
     win.background_color = Some(window_color(&cfg.theme));
     win.additional_browser_args = browser_args();
+    // Not bigger than the screen (a laptop with 1366x768, or 125 % on it: 1280x800, at least 980x640, did not fit). With
+    // room for the title bar and the frame. (A place from before is put right below.)
+    if let Ok(Some(m)) = app.primary_monitor() {
+        let (s, area) = (m.scale_factor(), m.work_area().size);
+        let (w, h) = (area.width as f64 / s - 16.0, area.height as f64 / s - 40.0);
+        if w > 300.0 && h > 200.0 {
+            (win.width, win.height) = (win.width.min(w), win.height.min(h));
+            (win.min_width, win.min_height) = (win.min_width.map(|v| v.min(w)), win.min_height.map(|v| v.min(h)));
+        }
+    }
     PAGE_BUSY.store(false, Ordering::SeqCst);
     PAGE_ACTIVE.store(true, Ordering::SeqCst);
     WINDOWS.fetch_add(1, Ordering::SeqCst);
@@ -788,7 +814,7 @@ fn game_watch(app: AppHandle) {
                 } else if running && !starting && {
                     // Record the game window itself, or follow the game to its monitor. (An HDR screen is
                     // recorded as a whole.)
-                    let window_ok = cfg.capture_window && display::window_alive(g.hwnd)
+                    let window_ok = cfg.capture_window && display::window_capture_works() && display::window_alive(g.hwnd)
                         && *st.recorder.window_failed.lock().unwrap() != Some(g.hwnd)
                         && !st.recorder.hdr_active.load(Ordering::SeqCst);
                     // With the game's sound only: that of this game.
@@ -1430,6 +1456,17 @@ fn recorder_event(app: &AppHandle, e: recorder::RecEvent) {
         recorder::RecEvent::SessionFailed(e) => {
             notify(app, t("session_title"), &tf("session_failed", &[("e", &e)]));
             let _ = app.emit("session", false);
+        }
+        // A part of a session that goes on: the list shows it, the user hears of the session when it ends. (A part that
+        // could not be made into an MP4 is kept as it is, and said once; the session goes on.)
+        recorder::RecEvent::SessionPart(Ok(_)) => {
+            let _ = app.emit("clips-changed", ());
+        }
+        recorder::RecEvent::SessionPart(Err(e)) => {
+            if !e.is_empty() {
+                notify(app, t("session_title"), &tf("session_failed", &[("e", &e)]));
+            }
+            let _ = app.emit("clips-changed", ());
         }
         recorder::RecEvent::SessionEnded(why) => {
             notify(app, t("session_title"), &tf("session_ended", &[("e", &why)]));
@@ -3101,8 +3138,15 @@ fn toggle_recording_flow(app: &AppHandle) {
             rec.stop();
         });
     } else {
-        // By hand: it does not end with the game, and it is looked after like one that started by itself.
-        st.auto_started.store(false, Ordering::SeqCst);
+        // By hand: it does not end with the game, and it is looked after like one that started by itself. Unless it
+        // stands in for the start with the game, which failed: then it ends with the game as that one would have (the
+        // friend of a user went on recording the whole monitor after the game).
+        // (One lock at a time.)
+        let auto_game = st.cfg.lock().unwrap().auto_game;
+        let game = st.game.lock().unwrap().is_some();
+        let failed = st.status.lock().unwrap().0 == "error";
+        let stands_in = auto_game && game && failed;
+        st.auto_started.store(stands_in, Ordering::SeqCst);
         *st.suppress_pid.lock().unwrap() = None;
         start_recording(app);
     }
@@ -3110,6 +3154,7 @@ fn toggle_recording_flow(app: &AppHandle) {
 
 fn save_clip_flow(app: AppHandle, seconds: Option<u32>, label: Option<String>) {
     if !state(&app).recorder.running() {
+        log::info!("no clip: nothing is being recorded");
         let cfg = state(&app).cfg.lock().unwrap().clone();
         if cfg.sound_feedback {
             sound::play(Sound::Failed, cfg.sound_volume);
@@ -3553,6 +3598,8 @@ async fn clip_meta(app: AppHandle, path: String) -> Result<ClipMeta, String> {
 fn clip_action(app: AppHandle, action: String, path: String) -> Result<(), String> {
     match action.as_str() {
         "reveal" => util::show_in_explorer(&clip_path(&app, &path)?),
+        // In the player Windows has for it (a clip ClipTool's page cannot play, see "cannot_play").
+        "open" => util::shell_open(&clip_path(&app, &path)?),
         "copy" => {
             util::copy_file_to_clipboard(&clip_path(&app, &path)?)?;
             notify(&app, "ClipTool", t("copied"));
@@ -3589,8 +3636,19 @@ fn clip_action(app: AppHandle, action: String, path: String) -> Result<(), Strin
 /// Several clips on the clipboard as files, in one go (paste into Discord, Explorer, ...).
 #[tauri::command(async)]
 fn copy_clips(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
-    let list = paths.iter().map(|p| clip_path(&app, p)).collect::<Result<Vec<PathBuf>, String>>()?;
+    // (One that is gone meanwhile, deleted in Explorer or by the cleanup, does not keep the others from the clipboard.)
+    let list: Vec<PathBuf> = paths.iter().filter_map(|p| clip_path(&app, p).ok()).collect();
+    if list.is_empty() {
+        return Err(t("file_missing").into());
+    }
     util::copy_files_to_clipboard(&list.iter().map(PathBuf::as_path).collect::<Vec<_>>())
+}
+
+/// Text on the clipboard (the links of several clips): the page itself may not write there when its window is in
+/// the background, which it often is after minutes of uploads.
+#[tauri::command(async)]
+fn copy_text(text: String) -> Result<(), String> {
+    util::copy_text_to_clipboard(&text)
 }
 
 /// Several clips into the recycle bin, in one go.
@@ -3861,7 +3919,13 @@ fn main() {
             if !std::env::args().any(|a| a == "--minimized") {
                 SHOW_WHEN_READY.store(true, Ordering::SeqCst);
                 WINDOW.store(MAKING, Ordering::SeqCst);
-                build_window(&handle)?;
+                // (Not the end of ClipTool: without the window it records all the same, from the tray.)
+                if let Err(e) = build_window(&handle) {
+                    log::error!("window: {e}");
+                    WINDOW.store(NONE, Ordering::SeqCst);
+                    SHOW_WHEN_READY.store(false, Ordering::SeqCst);
+                    tell_no_window(&e.to_string());
+                }
             }
             build_tray(&handle)?;
             register_hotkey(&handle, true);
@@ -3985,7 +4049,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_info, get_config, get_encoder, list_devices, playing_apps, audio_levels, get_autostart, apply_settings, toggle_recording,
-            save_clip, hotkey_capture, list_clips, clip_meta, clip_action, copy_clips, delete_clips, rename_clip, trim_clip,
+            save_clip, hotkey_capture, list_clips, clip_meta, clip_action, copy_clips, copy_text, delete_clips, rename_clip, trim_clip,
             preview_monitor, quit_app, list_monitors, check_update, install_update, export_clip, make_montage,
             share_discord, set_favorite, set_tags, cleanup_now, take_screenshot, render_edit, make_bestof,
             phone_share, phone_stop, upload_prepare, add_marker, find_highlights, get_stats, audio_tracks,

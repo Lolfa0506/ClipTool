@@ -139,27 +139,37 @@ pub(crate) fn probe(ffmpeg: &Path, path: &Path) -> Result<Probe, String> {
 /// Threads for an encoder on the processor while a game runs: a quarter of them, at least two. Even at the lowest
 /// priority, one on every core slowed the game, and a recording on the processor fell behind while a clip was exported
 /// (the log of a user). None: no game, as many as ffmpeg likes.
-pub(crate) fn game_threads(game: bool, threads: usize) -> Option<String> {
-    game.then(|| (threads / 4).max(2).to_string())
+pub(crate) fn game_threads(game: bool, threads: usize) -> Option<usize> {
+    game.then(|| (threads / 4).max(2))
+}
+
+/// `game_threads` for this PC, now.
+pub(crate) fn game_threads_now() -> Option<usize> {
+    game_threads(crate::util::GAME_RUNS.load(std::sync::atomic::Ordering::SeqCst), crate::recorder::cpu_threads())
 }
 
 /// `args` with `-threads n` after every encoder on the processor (see `game_threads`).
-fn calm_encoders(args: &[String], threads: Option<String>) -> Vec<String> {
+fn calm_encoders(args: &[String], threads: Option<usize>) -> Vec<String> {
     let Some(n) = threads else { return args.to_vec() };
     let mut out = Vec::with_capacity(args.len() + 2);
     for (i, a) in args.iter().enumerate() {
         out.push(a.clone());
         if i > 0 && args[i - 1] == "-c:v" && a == "libx264" {
-            out.extend(s(&["-threads", &n]));
+            out.extend(s(&["-threads", &n.to_string()]));
         }
     }
     out
 }
 
+/// `args` as they are run now: beside a game, fewer threads for an encoder on the processor (every run that
+/// encodes a clip goes through here: exports, cuts, edits).
+pub(crate) fn calm(args: &[String]) -> Vec<String> {
+    calm_encoders(args, game_threads_now())
+}
+
 pub(crate) fn run_in(ffmpeg: &Path, args: &[String], cwd: Option<&Path>) -> Result<(), String> {
     let mut cmd = background_command(ffmpeg);
-    let game = crate::util::GAME_RUNS.load(std::sync::atomic::Ordering::SeqCst);
-    cmd.args(calm_encoders(args, game_threads(game, crate::recorder::cpu_threads())));
+    cmd.args(calm(args));
     if let Some(d) = cwd {
         cmd.current_dir(d);
     }
@@ -784,17 +794,17 @@ mod tests {
     #[test]
     fn fewer_threads_beside_a_game() {
         assert_eq!(game_threads(false, 16), None);
-        assert_eq!(game_threads(true, 4).as_deref(), Some("2"));
-        assert_eq!(game_threads(true, 8).as_deref(), Some("2"));
-        assert_eq!(game_threads(true, 16).as_deref(), Some("4"));
-        assert_eq!(game_threads(true, 32).as_deref(), Some("8"));
+        assert_eq!(game_threads(true, 4), Some(2));
+        assert_eq!(game_threads(true, 8), Some(2));
+        assert_eq!(game_threads(true, 16), Some(4));
+        assert_eq!(game_threads(true, 32), Some(8));
         let args = s(&["-i", "a.mp4", "-c:v", "libx264", "-preset", "medium", "-c:a", "aac", "out.mp4"]);
         assert_eq!(calm_encoders(&args, None), args);
-        assert_eq!(calm_encoders(&args, Some("2".into())).join(" "), "-i a.mp4 -c:v libx264 -threads 2 -preset medium -c:a aac out.mp4");
+        assert_eq!(calm_encoders(&args, Some(2)).join(" "), "-i a.mp4 -c:v libx264 -threads 2 -preset medium -c:a aac out.mp4");
         // The graphics card and copies keep theirs.
         for enc in ["h264_nvenc", "h264_amf", "copy"] {
             let args = s(&["-i", "a.mp4", "-c:v", enc, "out.mp4"]);
-            assert_eq!(calm_encoders(&args, Some("2".into())), args, "{enc}");
+            assert_eq!(calm_encoders(&args, Some(2)), args, "{enc}");
         }
     }
 

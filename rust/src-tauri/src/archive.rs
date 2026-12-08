@@ -400,6 +400,10 @@ pub fn try_run(ffmpeg: &Path, quality: u32, list: Vec<PathBuf>, stop: &AtomicBoo
             break;
         }
         progress(i, list.len(), saved, n);
+        // Gone since the list was made (the cleanup took it, or the user deleted it): nothing to do, and no failure.
+        if !p.exists() {
+            continue;
+        }
         // (Their names before the size changes.)
         let kept = caches(p);
         match convert(ffmpeg, &enc, quality, p, stop) {

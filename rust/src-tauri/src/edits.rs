@@ -706,7 +706,7 @@ fn render_as(ffmpeg: &Path, video_args: &[String], src: &Path, dst: &Path, effec
         if args.iter().map(|a| a.encode_utf16().count() + 3).sum::<usize>() > MAX_COMMAND {
             return Err(t("fx_too_long").into());
         }
-        let out = output(background_command(ffmpeg).args(&args).current_dir(work))?;
+        let out = output(background_command(ffmpeg).args(crate::exports::calm(&args)).current_dir(work))?;
         if out.status.success() {
             Ok(())
         } else {

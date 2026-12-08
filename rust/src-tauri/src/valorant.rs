@@ -723,6 +723,8 @@ fn last_mode(f: &mut std::fs::File) -> Option<String> {
 fn round_watch(active: ActiveFn, window: WindowFn) {
     let mut pos: u64 = 0;
     let mut follows = false;
+    // The game mode last written to our log: a match start names it several times.
+    let mut told_mode = String::new();
     loop {
         std::thread::sleep(Duration::from_millis(500));
         if window().is_none() {
@@ -755,11 +757,16 @@ fn round_watch(active: ActiveFn, window: WindowFn) {
             pos += raw.len() as u64;
             let line = String::from_utf8_lossy(&raw);
             if let Some(mode) = mode_of(&line) {
-                log::info!("valorant: game mode {mode}");
+                if mode != told_mode {
+                    log::info!("valorant: game mode {mode}");
+                    told_mode = mode.to_string();
+                }
                 BOMB_MODE.store(mode == "Bomb", Ordering::SeqCst);
             }
-            // The last round of a match is logged as the end of the match, not of the round.
-            if line.contains("OnRoundEnded") || line.contains("Match Ended:") {
+            // The last round of a match is logged as the end of the match, not of the round. (Twice in the same moment,
+            // in two lines of the game's log: one end.)
+            let again = ROUND_END.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+            if (line.contains("OnRoundEnded") || line.contains("Match Ended:")) && !again {
                 ROUND.fetch_add(1, Ordering::SeqCst);
                 *ROUND_END.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 if active() {

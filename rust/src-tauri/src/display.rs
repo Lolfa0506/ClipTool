@@ -97,6 +97,13 @@ pub fn auto_bitrate(fps: u32, width: u32, height: u32) -> u32 {
     ((mbit / 5.0).round() * 5.0).clamp(10.0, 200.0) as u32
 }
 
+/// Can this Windows record a single window (Windows.Graphics.Capture for a window, as ffmpeg's gfxcapture needs it:
+/// Windows 10 1903, build 18362)? Older ones record the monitor at once, instead of failing at every start first.
+pub fn window_capture_works() -> bool {
+    static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WORKS.get_or_init(|| crate::proc_audio::windows_build().is_none_or(|b| b >= 18362))
+}
+
 pub fn window_alive(hwnd: isize) -> bool {
     unsafe { IsWindow(HWND(hwnd as *mut _)).as_bool() }
 }

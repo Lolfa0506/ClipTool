@@ -61,10 +61,11 @@ fn encode(ffmpeg: &Path, family: &str, gpu: bool, src: &Path, dst: &Path) -> std
         // Picture and the first sound track (the mix, when a clip has several).
         .args(["-map", "0:v:0", "-map", "0:a:0?", "-vf", "scale=-2:'min(720,ih)',format=yuv420p"])
         .args(video_args(family))
-        // (Beside a game fewer threads, see `game_threads`; the last -threads counts.)
-        .args(crate::exports::game_threads(crate::util::GAME_RUNS.load(std::sync::atomic::Ordering::SeqCst), crate::recorder::cpu_threads())
+        // (Beside a game fewer threads, see `game_threads`, and never more than the 4 without one; the last -threads
+        // counts.)
+        .args(crate::exports::game_threads_now()
             .filter(|_| video_args(family).contains(&"libx264"))
-            .map(|n| vec!["-threads".to_string(), n])
+            .map(|n| vec!["-threads".to_string(), n.min(4).to_string()])
             .unwrap_or_default())
         .args(["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-movflags", "+faststart", "-f", "mp4"])
         .arg(dst);

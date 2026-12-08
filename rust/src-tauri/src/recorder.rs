@@ -32,6 +32,9 @@ pub type StatusFn = Arc<dyn Fn(&str, &str) + Send + Sync>; // (state, message) s
 pub enum RecEvent {
     SessionSaved(PathBuf),
     SessionFailed(String),
+    /// A part of a session that goes on (the recording started again): saved at `0`, or the reason it failed. The user
+    /// hears of the session when it ends, not of every part (a game that paused often made dozens of them).
+    SessionPart(Result<PathBuf, String>),
     /// The session ended by itself, for this reason (its drive nearly full, or gone): what there is, is being saved.
     SessionEnded(String),
     /// No room on the drive for the MP4 of a session, which needs `need` bytes free: its raw file stays, at `path`.
@@ -78,6 +81,13 @@ fn way_out_cpu(encoder: &str, family: &str) -> bool {
     family == "cpu" && encoder != "cpu"
 }
 
+/// The encoder for the setting `encoder`, `family` and `codec`: as a way out the processor always takes H.264. HEVC and
+/// AV1 take it many times as long there (a codec the graphics card cannot do, AV1 on a GTX 10 or HEVC on an old Intel
+/// graphics, went to libsvtav1 or libx265). The clips find their codec in the stream: nothing else needs to know.
+fn recording_encoder(encoder: &str, family: &str, codec: &str) -> &'static str {
+    if way_out_cpu(encoder, family) { "libx264" } else { encoder_for(family, codec) }
+}
+
 /// The user was told once (per run of ClipTool) that the processor records with fewer pictures.
 static CPU_TOLD: AtomicBool = AtomicBool::new(false);
 
@@ -99,15 +109,30 @@ fn recording_fps(encoder: &str, family: &str, fps: u32, threads: usize) -> u32 {
 }
 
 /// Size of the pictures `(w, h)` to record: as they are, unless the processor encodes as a way out (as in
-/// `recording_fps`) and they have more lines than it takes (`cpu_limits`). Then that many lines, of the same shape
-/// (an even width).
+/// `recording_fps`) and their short side is longer than it takes (`cpu_limits`: lines of a picture lying on its
+/// side, so a monitor turned upright is not made tiny). Then that long, of the same shape (even sizes).
 fn recording_size(encoder: &str, family: &str, (w, h): (u32, u32), threads: usize) -> (u32, u32) {
     let lines = cpu_limits(threads).1;
-    if !way_out_cpu(encoder, family) || h <= lines {
+    if !way_out_cpu(encoder, family) || w.min(h) <= lines {
         return (w, h);
     }
-    let w = ((w as u64 * lines as u64 + h as u64 / 2) / h as u64) as u32;
-    (w - w % 2, lines)
+    let other = |long: u32, short: u32| {
+        let v = ((long as u64 * lines as u64 + short as u64 / 2) / short as u64) as u32;
+        v - v % 2
+    };
+    if h <= w { (other(w, h), lines) } else { (lines, other(h, w)) }
+}
+
+/// The log of the ffmpeg before stays as "ffmpeg.1.log" (that one as "ffmpeg.2.log") when ffmpeg said more in it than
+/// how it was started: a restart must not wipe the warnings of a recording that lagged (the log of a user had only the
+/// last start left).
+fn keep_ffmpeg_log(log: &Path) {
+    let said = std::fs::read_to_string(log).is_ok_and(|s| s.lines().skip(1).any(|l| !l.trim().is_empty()));
+    if said {
+        let old = |n: u32| log.with_file_name(format!("ffmpeg.{n}.log"));
+        let _ = std::fs::rename(old(1), old(2));
+        let _ = std::fs::rename(log, old(1));
+    }
 }
 
 /// NVENC failed (ffmpeg's messages `why`) because the NVIDIA driver is older than the NVENC of this ffmpeg needs:
@@ -235,6 +260,10 @@ struct Pace {
     back: Option<(Instant, f64)>,
     /// The first chunk took so long (nothing to see yet) that sound and picture do not fit together.
     late: bool,
+    /// Why `lost` said to start again, for the log.
+    why: String,
+    /// `lost` said so because it caught up too slowly, not because it stood still.
+    catching: bool,
 }
 
 impl Pace {
@@ -250,7 +279,7 @@ impl Pace {
     const MAX: f64 = 20.0;
 
     fn new(now: Instant) -> Self {
-        Pace { start: now, first: None, newest: (0, now), back: None, late: false }
+        Pace { start: now, first: None, newest: (0, now), back: None, late: false, why: String::new(), catching: false }
     }
 
     /// `newest`: number of the chunk being written. True: start again.
@@ -259,7 +288,11 @@ impl Pace {
         let Some((first, t0)) = self.first else {
             self.first = Some((n, now));
             self.newest = (n, now);
-            self.late = now.duration_since(self.start).as_secs_f64() > Self::LATE;
+            let wait = now.duration_since(self.start).as_secs_f64();
+            self.late = wait > Self::LATE;
+            if self.late {
+                self.why = format!("the first picture came {wait:.0} s after the start");
+            }
             return self.late;
         };
         let secs = |from: Instant| now.duration_since(from).as_secs_f64();
@@ -285,7 +318,12 @@ impl Pace {
             return false;
         }
         let speed = (at - behind) / secs(since);
-        speed <= 0.0 || behind / speed > Self::MAX
+        let lost = speed <= 0.0 || behind / speed > Self::MAX;
+        self.catching = lost && speed > 0.0;
+        if lost {
+            self.why = format!("after a pause of the pictures {behind:.0} s behind, catching up {speed:.2} s a second");
+        }
+        lost
     }
 }
 
@@ -417,6 +455,11 @@ const NOT_YET_THAT_SIZE: &str = "the window has another size than at the start";
 
 /// Part of the name of a session's raw file, with the number of the part behind it.
 const SESSION: &str = "_session";
+/// A raw session file smaller than this has nothing in it worth keeping (a part that ended at once).
+const SESSION_EMPTY: u64 = 100_000;
+/// Bitstream filter that leaves out AAC packets of 7 bytes or fewer: an ADTS header without sound, cut off when ffmpeg
+/// ended (see `finish_session`). (The comma is escaped: it would separate two filters.)
+const DROP_EMPTY_AAC: &str = "noise=drop=lte(size\\,7)";
 
 /// A session records only while its drive keeps this much free beside the `written` bytes of its raw file: the MP4
 /// made of it at the end needs as much again, and Windows and the game need room meanwhile.
@@ -687,6 +730,8 @@ struct Inner {
     reader: Option<JoinHandle<()>>,
     /// Reads ffmpeg's messages.
     messages: Option<JoinHandle<()>>,
+    /// When ffmpeg was started: `Pace` counts from there, not from the end of the wait in `start_locked`.
+    spawned: Option<Instant>,
 }
 
 pub struct Recorder {
@@ -871,7 +916,7 @@ impl Recorder {
         let cfg = self.cfg();
         let key = (cfg.encoder.clone(), cfg.codec.clone());
         if let Some(fam) = self.encoder_cache.lock().unwrap().get(&key) {
-            return Ok((fam.clone(), encoder_for(fam, &cfg.codec).into()));
+            return Ok((fam.clone(), recording_encoder(&cfg.encoder, fam, &cfg.codec).into()));
         }
         let disk_key = format!("{}|{}|{}", ffmpeg.display(), cfg.encoder, cfg.codec);
         let mut saved: HashMap<String, String> = std::fs::read_to_string(Self::cache_file())
@@ -884,15 +929,24 @@ impl Recorder {
         // (What was only a way out counts until ClipTool ends: the graphics card may just have been busy.)
         if let Some(fam) = saved.get(&disk_key).filter(|f| only.is_none() && (cfg.encoder != "auto" || !Self::way_out(f))) {
             self.encoder_cache.lock().unwrap().insert(key, fam.clone());
-            return Ok((fam.clone(), encoder_for(fam, &cfg.codec).into()));
+            return Ok((fam.clone(), recording_encoder(&cfg.encoder, fam, &cfg.codec).into()));
         }
         // A chosen encoder first; if it does not work here (no such graphics card, a driver too old), the others as
         // with "auto": a recording that never starts is worse than one with another encoder. (The friend of a user
         // had chosen NVENC with a driver too old for it, and nothing was recorded for an hour and a half.)
         let order = encoder_order(&cfg.encoder, only.as_deref());
         let mut driver = None;
+        // ffmpeg.exe is big and compressed on the disk: on a slow drive, or while a virus scanner looks at it for the
+        // first time, loading it alone may take longer than a test may. Once loaded, it stays in memory.
+        static LOADED: AtomicBool = AtomicBool::new(false);
+        if !LOADED.swap(true, Ordering::SeqCst) {
+            let _ = run_with_reason(hidden_command(&ffmpeg).args(["-hide_banner", "-version"]), Duration::from_secs(60));
+        }
+        // A family before the one that works gave no answer in time: it may only have been slow, so the choice is not
+        // kept on the disk (the next start of ClipTool tests again), or a laptop would keep the weaker one for ever.
+        let mut slow = false;
         for fam in order {
-            let enc = encoder_for(fam, &cfg.codec);
+            let enc = recording_encoder(&cfg.encoder, fam, &cfg.codec);
             match Self::encoder_works(&ffmpeg, enc) {
                 Ok(()) => {
                     *NVIDIA_DRIVER_NEEDED.lock().unwrap() = driver;
@@ -902,7 +956,7 @@ impl Recorder {
                         log::warn!("the chosen encoder {} does not work here, recording with {enc}", encoder_for(&cfg.encoder, &cfg.codec));
                     }
                     // (Not one that only stands in for the chosen one: the next start of ClipTool tries that again.)
-                    if !Self::way_out(fam) && !fallback {
+                    if !Self::way_out(fam) && !fallback && !slow {
                         saved.insert(disk_key, fam.to_string());
                         let _ = std::fs::create_dir_all(config::local_dir());
                         let _ = crate::util::write_atomic(&Self::cache_file(), serde_json::to_string(&saved).unwrap_or_default().as_bytes());
@@ -914,6 +968,7 @@ impl Recorder {
                     if fam == "nvenc" {
                         driver = nvidia_driver_needed(&why);
                     }
+                    slow |= why.starts_with("no answer within");
                     log::warn!("encoder {enc} does not work here: {why}");
                 }
             }
@@ -945,6 +1000,9 @@ impl Recorder {
     pub fn forget_failures(&self) {
         self.hdr_failed.store(false, Ordering::SeqCst);
         *self.window_failed.lock().unwrap() = None;
+        // An encoder that only stood in for the chosen one: the chosen one is tried again. It may just have been
+        // busy (all NVENC sessions taken by another program, a driver slow to answer while a game starts).
+        self.encoder_cache.lock().unwrap().retain(|(encoder, _), f| encoder == "auto" || f.trim_end_matches("-dl") == encoder);
     }
 
     /// Drop cached encoder choices (e.g. after the graphics card changed). The test of all encoders takes
@@ -966,7 +1024,8 @@ impl Recorder {
     fn video_filter(fam: &str, frames: Frames, shrink: Option<(u32, u32)>) -> Option<String> {
         let scale = shrink.map(|(w, h)| format!(",scale={w}:{h}:flags=bilinear")).unwrap_or_default();
         match frames {
-            Frames::Hdr => Some(format!("hwdownload,format=x2bgr10le,{HDR_TONEMAP}{scale}")),
+            // (libplacebo makes the smaller picture itself, on the graphics card: not the processor from a 4K one.)
+            Frames::Hdr => Some(format!("hwdownload,format=x2bgr10le,{HDR_TONEMAP}{}", shrink.map(|(w, h)| format!(":w={w}:h={h}")).unwrap_or_default())),
             Frames::SoftHdr => Some(HDR_TONEMAP.into()),
             Frames::Soft => (fam != "nvenc").then(|| "format=nv12".into()),
             // (One step: swscale makes the smaller picture in the encoder's format straight away.)
@@ -1128,6 +1187,20 @@ impl Recorder {
             (self.on_status)("stopped", t("status_off"));
             return;
         }
+        // No encoder at all, not even the processor's: every way out below would only test them all again, up to 10 s
+        // each, and blame the window for it (seen in the log of a user).
+        if let Err(e) = self.pick_encoder() {
+            drop(inner);
+            if stopped() {
+                self.give_up(None);
+                (self.on_status)("stopped", t("status_off"));
+            } else {
+                log::error!("start failed: {e}");
+                self.give_up(Some(&e));
+                (self.on_status)("error", &e);
+            }
+            return;
+        }
         self.stopping.store(false, Ordering::SeqCst);
         self.rate_limit.store(MAX_MBPS, Ordering::SeqCst);
         let (hdr_failed, window_failed) = (self.hdr_failed.load(Ordering::SeqCst), *self.window_failed.lock().unwrap());
@@ -1154,9 +1227,10 @@ impl Recorder {
         let nvenc = || self.picked().as_deref() == Some("nvenc");
         // (Not for a window that is gone meanwhile: the monitor would be recorded with the copy, which it may not need.)
         let window = self.current_window.lock().unwrap().is_some_and(display::window_alive);
-        if result.is_err() && window && nvenc() && !stopped() {
-            // A window that was only just being made or sized at the first try: once more as it was. Only what
-            // fails twice speaks for the copy below, which is kept as long as ClipTool runs.
+        if result.is_err() && window && !stopped() {
+            // A window that was only just being made or sized at the first try (ETS2 was 116x0 when it was found):
+            // once more as it was, whatever the encoder. Only what fails twice speaks for the copy below, which is kept
+            // as long as ClipTool runs, or for the monitor.
             log::warn!("window capture failed, trying it once more");
             Self::cleanup(&mut inner);
             result = self.start_locked(&mut inner, true);
@@ -1409,7 +1483,7 @@ impl Recorder {
         // HDR screen: the monitor in 10 bit, tone mapped (window capture has no HDR10 path).
         let hdr = cfg.hdr_tonemap && !self.hdr_failed.load(Ordering::SeqCst) && display::is_hdr(monitor);
         // Only the game window (Windows Graphics Capture): notifications and other windows stay out.
-        let window = if allow_window && cfg.capture_window && !hdr {
+        let window = if allow_window && cfg.capture_window && !hdr && display::window_capture_works() {
             self.window_override.lock().unwrap().filter(|h| display::window_alive(*h))
         } else {
             None
@@ -1581,6 +1655,7 @@ impl Recorder {
         }
 
         std::fs::create_dir_all(config::app_dir()).map_err(|e| e.to_string())?;
+        keep_ffmpeg_log(&config::ffmpeg_log());
         let mut logf = std::fs::File::create(config::ffmpeg_log()).map_err(|e| e.to_string())?;
         let shown: Vec<String> = args.iter().map(|a| match &stream {
             Some(st) if a.contains(&st.url) => "[stream]".to_string(), // the key stays out of the logs
@@ -1636,14 +1711,23 @@ impl Recorder {
             inner.mixer = Some(AudioMixer::start(&cfg, pid, sink));
         }
         inner.child = Some(child);
+        inner.spawned = Some(Instant::now());
 
-        // Fail fast if ffmpeg dies right away (wrong monitor, encoder error, ...).
+        // Fail fast if ffmpeg dies right away (wrong monitor, encoder error, ...). On a slow PC (a hard disk, a virus
+        // scanner looking at ffmpeg) that may take longer: until the first chunk is there, up to 6 s, an end still
+        // counts as a start that failed, and the ways out of `begin` are tried (not an error seconds later).
+        let started = Instant::now();
         std::thread::sleep(Duration::from_millis(1500));
-        if let Some(Ok(Some(_))) = inner.child.as_mut().map(|c| c.try_wait()) {
-            inner.messages.take().map(|m| m.join()); // all it said is in the log
-            return Err(tf("ffmpeg_died", &[("e", &Self::last_ffmpeg_error())]));
+        loop {
+            if let Some(Ok(Some(_))) = inner.child.as_mut().map(|c| c.try_wait()) {
+                inner.messages.take().map(|m| m.join()); // all it said is in the log
+                return Err(tf("ffmpeg_died", &[("e", &Self::last_ffmpeg_error())]));
+            }
+            if self.newest_chunk().is_some() || started.elapsed() >= Duration::from_secs(6) || self.stopping.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        Ok(())
     }
 
     /// How many chunks and bytes the buffer in memory holds.
@@ -1719,7 +1803,9 @@ impl Recorder {
     }
 
     fn watch(self: Arc<Self>, gen: u64) {
-        let mut pace = Pace::new(Instant::now());
+        // (From the start of ffmpeg: `start_locked` may have waited for the first chunk, which is what `late` looks at.)
+        let spawned = self.inner.lock().unwrap().spawned;
+        let mut pace = Pace::new(spawned.unwrap_or_else(Instant::now));
         let mut rest = None::<Instant>;
         // Minimized when the recording started: ffmpeg took the size of the minimized window.
         let shrunk = if self.started_minimized.load(Ordering::SeqCst) { *self.current_window.lock().unwrap() } else { None };
@@ -1739,16 +1825,20 @@ impl Recorder {
             if (back || lost || broken.is_some()) && self.saving.load(Ordering::SeqCst) == 0 {
                 // Without any picture there is nothing to lose, and the size of the start is put right once: these
                 // are only not done in a row. The others at most now and then.
+                // (A recording that catches up, only slowly, after the game showed nothing for a while (a loading
+                // screen, a cutscene): every restart empties the buffer and begins a new part of a session. One of a
+                // user started again 138 times in an afternoon.)
                 let few = match broken {
                     Some(GONE_WINDOW | NO_PICTURES | NOT_YET_THAT_SIZE) => false,
                     Some(_) => true,
-                    None => pace.late,
+                    None => pace.late || pace.catching,
                 };
                 // (Nothing ever came: not every few seconds.)
                 let apart = if broken == Some(NO_PICTURES) && newest.is_none() { 60 } else { 15 };
                 if back || self.may_restart(few, apart) {
                     self.save_pending();
-                    log::info!("{}, restarting recording", if back { "the window is there again" } else { broken.unwrap_or("nothing to record for a while") });
+                    let why = if pace.why.is_empty() { String::new() } else { format!(" ({})", pace.why) };
+                    log::info!("{}, restarting recording", if back { "the window is there again".to_string() } else if let Some(b) = broken { b.to_string() } else { format!("nothing to record for a while{why}") });
                     self.heal(gen);
                     return;
                 }
@@ -2442,7 +2532,11 @@ impl Recorder {
                 }
             };
             FINISHING.fetch_sub(1, Ordering::SeqCst);
-            me.event(ev);
+            me.event(match ev {
+                RecEvent::SessionSaved(p) if goes_on => RecEvent::SessionPart(Ok(p)),
+                RecEvent::SessionFailed(e) if goes_on => RecEvent::SessionPart(Err(e)),
+                ev => ev,
+            });
         });
     }
 
@@ -2473,12 +2567,19 @@ impl Recorder {
                 }
                 let hevc = av1::picture_type(&src) == Some(av1::HEVC_TYPE);
                 let mut last_err = String::new();
-                for index in [Some(index), None] {
+                // The last way: without packets of sound that are nothing but their header. ffmpeg ends in the middle
+                // of writing when a recording stops, and the MP4 muxer refused the whole session for such a packet
+                // ("Input packet too small"; seen in a test, it may cut any session). Only then: an ffmpeg chosen by
+                // the user may be older than this filter (5.1).
+                for (index, headers_only) in [(Some(index), false), (None, false), (None, true)] {
                     let mut cmd = background_command(&ffmpeg);
                     cmd.args(["-hide_banner", "-loglevel", "error", "-y"]).args(buffer::TS_INPUT).arg("-i").arg(ts)
                         .args(["-map", "0:v", "-map", "0:a?", "-c", "copy"]);
                     if hevc {
                         cmd.args(["-tag:v", "hvc1"]); // (see join)
+                    }
+                    if headers_only {
+                        cmd.args(["-bsf:a", DROP_EMPTY_AAC]);
                     }
                     cmd.args(av1::index_args(index)).arg(tmp);
                     match crate::util::run(&mut cmd) {
@@ -2501,10 +2602,19 @@ impl Recorder {
                 log::info!("session saved: {}", out.display());
                 RecEvent::SessionSaved(out)
             }
+            Err(e) if size < SESSION_EMPTY => {
+                // Nothing in it (the recording started again at once): nothing to keep either.
+                let _ = std::fs::remove_file(ts);
+                log::info!("session part {part} was empty ({e}), removed");
+                RecEvent::SessionPart(Err(String::new()))
+            }
             Err(e) => {
-                // Keep the raw file: it plays in most players and nothing is lost.
-                log::error!("session remux failed ({e}), kept {}", ts.display());
-                RecEvent::SessionFailed(ts.display().to_string())
+                // Keep the raw file: it plays in most players and nothing is lost. Under a name of its own, which is
+                // not tried again at the next start (one that cannot be made into an MP4 was, at every start).
+                let raw = Reserved::new(&self.reserved, &dir, &base, "ts");
+                let path = if std::fs::rename(ts, &raw.0).is_ok() { raw.0.clone() } else { ts.to_path_buf() };
+                log::error!("session remux failed ({e}), kept {}", path.display());
+                RecEvent::SessionFailed(path.display().to_string())
             }
         }
     }
@@ -2534,7 +2644,7 @@ impl Recorder {
                 continue;
             }
             let size = ts.metadata().map(|m| m.len()).unwrap_or(0);
-            if size < 100_000 {
+            if size < SESSION_EMPTY {
                 let _ = std::fs::remove_file(&ts); // nothing was recorded yet
                 continue;
             }
@@ -2612,7 +2722,7 @@ impl Recorder {
         let taken = Reserved::new(&self.reserved, &dir, &format!("{name}_{stamp}"), "png");
         let out = taken.0.clone();
         // (A minimized window brings no picture: ffmpeg would wait for one until its time is up. The monitor at once.)
-        let window = if cfg.capture_window {
+        let window = if cfg.capture_window && display::window_capture_works() {
             self.window_override.lock().unwrap().filter(|h| display::window_alive(*h) && !display::minimized(*h))
         } else {
             None
@@ -2784,11 +2894,32 @@ mod marker_tests {
         assert_eq!(recording_size("auto", "cpu", (2560, 1440), 4), (1280, 720));
         assert_eq!(recording_size("auto", "cpu", (1280, 720), 4), (1280, 720));
         assert_eq!(recording_size("auto", "cpu", (1366, 768), 4), (1280, 720), "rounded, even");
+        // A monitor or window standing upright: its short side counts, it is not made tiny.
+        assert_eq!(recording_size("auto", "cpu", (1080, 1920), 8), (720, 1280));
+        assert_eq!(recording_size("auto", "cpu", (1440, 2560), 16), (1080, 1920));
+        assert_eq!(recording_size("auto", "cpu", (1081, 1921), 8), (720, 1278), "rounded, even");
+        assert_eq!(recording_size("auto", "cpu", (720, 1280), 4), (720, 1280), "fewer stay");
+        assert_eq!(recording_size("auto", "cpu", (1500, 1500), 8), (720, 720));
         // The processor chosen by the user, and every graphics card, keep what there is.
         assert_eq!(recording_size("cpu", "cpu", (2560, 1440), 4), (2560, 1440));
         for fam in ["nvenc", "nvenc-dl", "amf", "qsv"] {
             assert_eq!(recording_size("auto", fam, (2560, 1440), 4), (2560, 1440), "{fam}");
         }
+    }
+
+    #[test]
+    fn processor_as_way_out_records_h264() {
+        for codec in ["h264", "hevc", "av1"] {
+            assert_eq!(recording_encoder("auto", "cpu", codec), "libx264", "{codec}");
+            assert_eq!(recording_encoder("nvenc", "cpu", codec), "libx264", "{codec}");
+        }
+        // Chosen by the user: what was chosen.
+        assert_eq!(recording_encoder("cpu", "cpu", "hevc"), "libx265");
+        assert_eq!(recording_encoder("cpu", "cpu", "av1"), "libsvtav1");
+        // The graphics card: the codec of the setting.
+        assert_eq!(recording_encoder("auto", "nvenc", "av1"), "av1_nvenc");
+        assert_eq!(recording_encoder("auto", "nvenc-dl", "hevc"), "hevc_nvenc");
+        assert_eq!(recording_encoder("nvenc", "qsv", "hevc"), "hevc_qsv");
     }
 
     #[test]
@@ -2813,8 +2944,33 @@ mod marker_tests {
         };
         assert_eq!(vf(Frames::D3d11, Some((1280, 720))), "hwdownload,format=bgra,scale=1280:720:flags=bilinear,format=nv12");
         assert_eq!(vf(Frames::D3d11, None), "hwdownload,format=bgra,format=nv12");
-        assert!(vf(Frames::Hdr, Some((1920, 1080))).ends_with(",scale=1920:1080:flags=bilinear"));
-        assert!(!vf(Frames::Hdr, None).contains("scale="));
+        // HDR: libplacebo makes it smaller on the graphics card, nothing is scaled after it.
+        assert!(vf(Frames::Hdr, Some((1920, 1080))).ends_with(":format=yuv420p:w=1920:h=1080"));
+        assert!(!vf(Frames::Hdr, Some((1920, 1080))).contains("scale="));
+        assert!(vf(Frames::Hdr, None).ends_with(":format=yuv420p"));
+    }
+
+    #[test]
+    fn ffmpeg_log_with_warnings_is_kept() {
+        let d = std::env::temp_dir().join(format!("cliptool-fflog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let log = d.join("ffmpeg.log");
+        let read = |n: &str| std::fs::read_to_string(d.join(n)).ok();
+        // Only how it was started: nothing to keep.
+        std::fs::write(&log, "ffmpeg -i x\n\n").unwrap();
+        keep_ffmpeg_log(&log);
+        assert!(read("ffmpeg.1.log").is_none() && log.exists());
+        // Warnings: kept, and the one before them one further.
+        std::fs::write(&log, "ffmpeg -i a\n\nMore than 1000 frames duplicated\n").unwrap();
+        keep_ffmpeg_log(&log);
+        assert!(read("ffmpeg.1.log").unwrap().contains("-i a") && !log.exists());
+        std::fs::write(&log, "ffmpeg -i b\n\nerror\n").unwrap();
+        keep_ffmpeg_log(&log);
+        assert!(read("ffmpeg.1.log").unwrap().contains("-i b") && read("ffmpeg.2.log").unwrap().contains("-i a"));
+        // None there yet.
+        keep_ffmpeg_log(&d.join("none.log"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -3327,6 +3483,8 @@ mod marker_tests {
             rec.start();
             assert!(rec.running(), "{mode}: {}", Recorder::last_ffmpeg_error());
             assert_eq!(rec.in_ram(), mode == "ram");
+            // (The processor as a way out records H.264 whatever the setting, see `recording_encoder`.)
+            let codec = if rec.picked().as_deref() == Some("cpu") { "h264" } else { codec };
             std::thread::sleep(Duration::from_millis(1500));
             rec.start_session().unwrap();
             std::thread::sleep(Duration::from_secs(5));
@@ -3485,6 +3643,65 @@ mod marker_tests {
         drop(other);
         assert!(dir.join("Other_2026-12-06_11-00-00_Session.ts").exists() && !ts2.exists());
         assert_eq!(events.lock().unwrap().len(), 2);
+        drop(env);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The end of a session that was cut while ffmpeg wrote a packet of sound: only its ADTS header made it. The MP4 is
+    /// made all the same (it was not: "Input packet too small"). Skipped without ffmpeg.
+    #[test]
+    fn session_with_a_cut_sound_packet() {
+        let Ok(ff) = find_ffmpeg("") else { return };
+        let _one = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("cliptool-session-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let env = Env::set(&root);
+        let dir = root.join("clips");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ts = dir.join(format!(".Game_2026-12-09_10-00-00{SESSION}1.ts"));
+        let made = hidden_command(&ff)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=2"])
+            .args(["-f", "lavfi", "-i", "sine=d=2:sample_rate=48000", "-c:v", "libx264", "-b:v", "2M", "-c:a", "aac"])
+            .args(["-mpegts_start_pid", "256", "-f", "mpegts"])
+            .arg(&ts)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        // One TS packet more, on the PID of the sound (256 + 1): a PES with an ADTS header and nothing after it.
+        let pts: u64 = 90_000 * 3;
+        let mut pes: Vec<u8> = vec![0, 0, 1, 0xC0, 0, 15, 0x80, 0x80, 5];
+        pes.extend([
+            0x21 | ((pts >> 29) & 0x0E) as u8,
+            (pts >> 22) as u8,
+            0x01 | ((pts >> 14) & 0xFE) as u8,
+            (pts >> 7) as u8,
+            0x01 | ((pts << 1) & 0xFE) as u8,
+        ]);
+        pes.extend([0xFF, 0xF1, 0x4C, 0x40, 0x00, 0xFF, 0xFC]); // (AAC LC, 48 kHz, mono, a frame of 7 bytes)
+        let stuffing = 188 - 5 - pes.len();
+        let mut packet: Vec<u8> = vec![0x47, 0x41, 0x01, 0x3F, stuffing as u8, 0x00];
+        packet.extend(vec![0xFFu8; stuffing - 1]);
+        packet.extend(pes);
+        assert_eq!(packet.len(), 188);
+        let mut data = std::fs::read(&ts).unwrap();
+        assert!(data.len() as u64 >= SESSION_EMPTY);
+        data.extend(packet);
+        std::fs::write(&ts, data).unwrap();
+        let cfg = Config {
+            output_dir: dir.to_string_lossy().into_owned(), ffmpeg_path: ff.to_string_lossy().into_owned(), ..Config::default()
+        };
+        let rec = Recorder::new(Arc::new(Mutex::new(cfg)), Arc::new(|_: &str, _: &str| {}));
+        let saved: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let s = saved.clone();
+        rec.set_events(Arc::new(move |e| if let RecEvent::SessionSaved(p) = e { s.lock().unwrap().push(p) }));
+        std::env::set_var("CLIPTOOL_TEST_FREE", (1u64 << 40).to_string());
+        rec.recover_sessions(&dir, SystemTime::now() + Duration::from_secs(60));
+        std::env::remove_var("CLIPTOOL_TEST_FREE");
+        let saved = saved.lock().unwrap().clone();
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(saved.len(), 1, "{names:?}");
+        assert!(crate::media::probe_duration(&ff, &saved[0]).unwrap() >= 1.5);
+        assert!(!ts.exists(), "{names:?}");
         drop(env);
         let _ = std::fs::remove_dir_all(&root);
     }

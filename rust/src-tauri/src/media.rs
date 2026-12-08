@@ -86,7 +86,7 @@ pub fn export_trim(ffmpeg: &Path, src: &Path, dst: &Path, start: f64, end: f64, 
         }
     }
     finish(dst, |tmp| {
-        let out = output(cmd.args(video_args).args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]).arg(tmp))?;
+        let out = output(cmd.args(crate::exports::calm(video_args)).args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]).arg(tmp))?;
         if out.status.success() {
             return Ok(());
         }

@@ -1079,6 +1079,7 @@ function checkAll(on) {
 
 function renderSelectBar() {
   const n = state.checked.size, on = choosing(), shown = state.shownList || [];
+  if (!on) state.lastCheck = null; // (Shift goes from a tile that can be seen ticked)
   $("#select-bar").classList.toggle("hidden", !on);
   gridEl.classList.toggle("selecting", on);
   $("#select-mode").classList.toggle("on", on);
@@ -1230,7 +1231,13 @@ function renderGrid() {
   setText($("#fav-filter i"), state.favOnly ? "\uE735" : "\uE734");
   state.shown = shown.length;
   state.shownList = shown.map((c) => c.path);
+  // Only ticks that can be seen count: after another filter or search, "send" and "delete" must not take clips along
+  // that are not shown.
+  const seen = new Set(state.shownList), before = state.checked.size;
+  [...state.checked].forEach((p) => seen.has(p) || state.checked.delete(p));
+  if (state.checked.size !== before) markTiles();
   const none = state.clips.length === 0;
+  if (none) state.selecting = false; // (nothing left to choose from)
   gridEl.classList.toggle("hidden", !shown.length);
   for (const id of ["#search-box", "#game-filter", "#sort", "#fav-filter", "#select-mode"]) $(id).classList.toggle("hidden", none);
   renderEmpty();
@@ -1269,7 +1276,10 @@ $("#sel-clear").onclick = () => {
   markTiles();
   renderSelectBar();
 };
+/** The ticked clips are being sent or put together: the choice stays as it is until that is done. */
+const selectBusy = () => $("#select-bar").classList.contains("busy");
 $("#select-mode").onclick = () => {
+  if (selectBusy()) return;
   if (choosing()) return $("#sel-clear").click();
   state.selecting = true;
   renderSelectBar();
@@ -1326,7 +1336,7 @@ async function sendChosen(act) {
   stopHover();
   const all = chosenClips(), videos = all.filter((c) => c.kind !== "image").map((c) => c.path);
   if (act === "phone") return phoneShare(all.reverse().map((c) => c.path)); // newest first, as on the phone
-  if (act === "copy") return copyFiles(all.map((c) => c.path), t("copied_many", { n: all.length }));
+  if (act === "copy") return copyFiles(all.map((c) => c.path), t(all.length === 1 ? "copied_one" : "copied_many", { n: all.length }));
   if (act === "discord") return forDiscord(videos);
   if (act === "send") return sendEach(videos);
   if (act === "share") return shareLinks(videos);
@@ -1362,7 +1372,7 @@ async function eachChosen(paths, text, work) {
       line.textContent = f;
       box.append(line);
     }
-    await modal({ title: t("some_failed", { n: failed.length, all: paths.length }), body: box, cancel: null });
+    await modal({ title: t(failed.length === 1 ? "some_failed_one" : "some_failed", { n: failed.length, all: paths.length }), body: box, cancel: null });
   }
   return done;
 }
@@ -1372,13 +1382,14 @@ async function forDiscord(paths) {
   const outs = await eachChosen(paths, t("exporting"), (p) => invoke("export_clip", { path: p, kind: "discord", start: 0, end: 1e9, x: 0.5 }));
   if (!outs.length) return;
   loadClips();
-  await copyFiles(outs, t(outs.length > 10 ? "discord_ready_ten" : "discord_ready_many", { n: outs.length }));
+  const key = outs.length > 10 ? "discord_ready_ten" : outs.length === 1 ? "discord_ready_one" : "discord_ready_many";
+  await copyFiles(outs, t(key, { n: outs.length }));
 }
 
 /** Each clip to the Discord channel of the webhook. */
 async function sendEach(paths) {
   const sent = await eachChosen(paths, t("sending"), (p) => invoke("share_discord", { path: p, start: 0, end: 1e9 }));
-  if (sent.length) toast(t("sent_many", { n: sent.length }));
+  if (sent.length) toast(t(sent.length === 1 ? "sent_one" : "sent_many", { n: sent.length }));
 }
 
 /** May clips be uploaded where the links lead? Asked once for each host. */
@@ -1405,20 +1416,24 @@ async function shareLinks(paths) {
     });
   } finally { stop(); }
   if (!links.length) return;
-  const text = links.join("\r\n");
-  const copied = await navigator.clipboard.writeText(text).then(() => true, () => false);
+  const text = links.join("\r\n"), one = links.length === 1;
+  // (Through ClipTool: after minutes of uploads its window is often in the background, where the page may not copy.)
+  const copy = () => invoke("copy_text", { text }).then(() => true, () => navigator.clipboard.writeText(text).then(() => true, () => false));
+  const copied = await copy();
+  const body = copied ? (one ? "share_done_body" : "share_many_body") : one ? "share_nocopy_body" : "share_nocopy_body_many";
   const box = document.createElement("div");
-  box.innerHTML = `<p>${esc(t(copied ? "share_many_body" : "share_nocopy_body", { n: links.length }))}</p><div class="share-urls"></div>
-    <div class="share-actions"><button class="ghost sh-copy"><i>&#xE8C8;</i>${esc(t(copied ? "share_copy" : "share_copy_first"))}</button></div>`;
+  box.innerHTML = `<p>${esc(t(body, { n: links.length }))}</p><div class="share-urls"></div>
+    <div class="share-actions"><button class="ghost sh-copy"><i>&#xE8C8;</i>${esc(t(copied ? "share_copy" : one ? "share_copy_first" : "share_copy_first_many"))}</button></div>`;
   for (const l of links) {
     const line = document.createElement("p");
     line.className = "share-url";
     line.textContent = l;
     box.querySelector(".share-urls").append(line);
   }
-  box.querySelector(".sh-copy").onclick = () => navigator.clipboard.writeText(text)
-    .then(() => toast(t("share_copied_many")), () => toast(t("share_nocopy"), { error: true }));
-  await modal({ title: t(copied ? "share_many_title" : "share_nocopy_title"), body: box, ok: t("done"), cancel: null });
+  box.querySelector(".sh-copy").onclick = () => copy()
+    .then((ok) => (ok ? toast(t(one ? "share_copied" : "share_copied_many")) : toast(t("share_nocopy"), { error: true })));
+  const title = copied ? (one ? "share_done_title" : "share_many_title") : one ? "share_nocopy_title" : "share_nocopy_title_many";
+  await modal({ title: t(title), body: box, ok: t("done"), cancel: null });
 }
 
 let phoneOpen = false;
@@ -1512,12 +1527,13 @@ addEventListener("keydown", (e) => {
     e.target.value = "";
     e.target.dispatchEvent(new Event("input"));
     e.target.blur();
-  } else if (k === "escape" && state.view === "clips" && choosing()) $("#sel-clear").click();
+  } else if (k === "escape" && state.view === "clips" && choosing() && !selectBusy()) $("#sel-clear").click();
   if (ctrl && k === "a" && state.view === "clips" && !e.target.matches("input, textarea, select") && state.shown) {
     e.preventDefault();
-    checkAll(true);
+    if (!selectBusy()) checkAll(true);
   }
-  if (k === "delete" && state.view === "clips" && state.checked.size && e.target.tagName !== "INPUT") $("#sel-delete").click();
+  // (Not while they are being sent: the clips under way would go to the recycle bin.)
+  if (k === "delete" && state.view === "clips" && state.checked.size && e.target.tagName !== "INPUT" && !selectBusy()) $("#sel-delete").click();
 }, true);
 // (Text fields keep theirs: paste a webhook or stream key with the mouse.)
 document.addEventListener("contextmenu", (e) => {
@@ -2196,7 +2212,19 @@ video.onloadedmetadata = () => {
 // A file that cannot be read (just being replaced, say) is tried once more; then it may be gone.
 video.onerror = () => {
   if (!video.getAttribute("src")) return;
-  if (tl.retried) return void clipGone();
+  if (tl.retried) {
+    // There, but not to be played here: HEVC or AV1 without what Windows needs to decode them (an old PC, or the HEVC
+    // extension missing). The player stayed black and said nothing. (3: cannot be decoded, 4: not supported; 4 is also
+    // what a file that is gone gives.)
+    const code = video.error && video.error.code, path = state.current;
+    if (code !== 3 && code !== 4) return void clipGone();
+    return void loadClips().then(() => {
+      if (!state.clips.some((c) => c.path === path)) return leaveGone();
+      if (state.current !== path) return;
+      toast(t("cannot_play"), { error: true, action: [t("open_external"),
+        () => invoke("clip_action", { action: "open", path }).catch((e) => toast(String(e), { error: true }))] });
+    }).catch(() => {});
+  }
   tl.retried = true;
   setTimeout(() => video.error && reloadVideo(), 500);
 };
@@ -4386,6 +4414,13 @@ Object.assign(STR.de, {
   share_first_body_many: "Die Clips werden zu {host} hochgeladen. Jeder mit einem Link kann den Clip ansehen. Es wird kein Konto gebraucht.",
   share_many_title: "Links kopiert", share_many_body: "Die {n} Links sind in der Zwischenablage – einfach mit Strg+V einfügen.",
   share_copied_many: "Links kopiert",
+  copied_one: "1 Datei kopiert – in Discord oder im Explorer mit Strg+V einfügen",
+  discord_ready_one: "Clip kopiert – in Discord mit Strg+V einfügen", sent_one: "1 Clip an Discord gesendet",
+  some_failed_one: "1 von {all} ging nicht",
+  share_nocopy_title_many: "Links erstellt", share_copy_first_many: "Links kopieren",
+  share_nocopy_body_many: "Kopieren ging nicht, die Zwischenablage ist gerade belegt. Hier sind die Links:",
+  cannot_play: "Dieser Clip lässt sich hier nicht abspielen. Für HEVC- und AV1-Clips braucht Windows die passende Erweiterung aus dem Microsoft Store (HEVC-Videoerweiterungen, AV1 Video Extension).",
+  open_external: "Mit anderem Player öffnen",
 });
 Object.assign(STR.en, {
   select_mode: "Select several", select_all: "Select all", select_none: "Select none", sel_send: "Send",
@@ -4397,6 +4432,13 @@ Object.assign(STR.en, {
   share_first_body_many: "The clips are uploaded to {host}. Anyone with a link can watch that clip. No account is needed.",
   share_many_title: "Links copied", share_many_body: "The {n} links are on the clipboard – just paste them with Ctrl+V.",
   share_copied_many: "Links copied",
+  copied_one: "1 file copied – paste into Discord or Explorer with Ctrl+V",
+  discord_ready_one: "Clip copied – paste into Discord with Ctrl+V", sent_one: "1 clip sent to Discord",
+  some_failed_one: "1 of {all} did not work",
+  share_nocopy_title_many: "Links created", share_copy_first_many: "Copy links",
+  share_nocopy_body_many: "They could not be copied, the clipboard is in use right now. Here are the links:",
+  cannot_play: "This clip cannot be played here. For HEVC and AV1 clips Windows needs the matching extension from the Microsoft Store (HEVC Video Extensions, AV1 Video Extension).",
+  open_external: "Open in another player",
 });
 
 // ------------------------------------------------------------------- init
