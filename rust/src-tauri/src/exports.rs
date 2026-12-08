@@ -417,14 +417,19 @@ pub(crate) fn beat_plan(durations: &[f64], overlaps: &[f64], beats: &[f64], down
 
 const MAX_PULSES: usize = 96;
 
-/// Zoom pulse on strong beats (`pulses`, seconds into the montage) for a picture of `w` x `h`.
-fn zoom_pulses(pulses: &[f64], w: u32, h: u32) -> Option<String> {
+/// Zoom pulse on strong beats (`pulses`, seconds into the montage): the picture grows around its middle, its
+/// size stays. A filter chain with one input and one output (labels zm, zs, zz of its own).
+fn zoom_pulses(pulses: &[f64]) -> Option<String> {
     if pulses.is_empty() {
         return None;
     }
     let terms: Vec<String> = pulses.iter().take(MAX_PULSES).map(|b| format!("if(between(t,{b:.3},{:.3}),exp(-(t-({b:.3}))*9),0)", b + 0.4)).collect();
-    let z = format!("1+0.06*({})", terms.join("+"));
-    Some(format!("scale=w='trunc(iw*({z})/2)*2':h='trunc(ih*({z})/2)*2':eval=frame,crop={w}:{h}"))
+    let grow = format!("0.06*({})", terms.join("+"));
+    // The larger picture laid over the picture, its middle on the middle. (Not crop: before ffmpeg 9 it cuts
+    // pictures larger than the first from the top left corner.) It grows by steps of 4 pixels: half of that is
+    // even, and overlay puts a picture with half as many colour pixels at even places only.
+    Some(format!("split[zm][zs];[zs]scale=w='iw+trunc(iw*{grow}/4)*4':h='ih+trunc(ih*{grow}/4)*4':eval=frame[zz];\
+                  [zm][zz]overlay=x='(W-w)/2':y='(H-h)/2':eval=frame"))
 }
 
 /// A clip in the filter graph of a montage.
@@ -495,7 +500,7 @@ fn shots_graph(shots: &[Shot], first: usize, room: bool, opts: &MontageOpts, fon
         v = vo;
         a = ao;
     }
-    match zoom_pulses(pulses, w, h) {
+    match zoom_pulses(pulses) {
         Some(z) => f += &format!("[{v}]{z},setsar=1[vout];"),
         None => f += &format!("[{v}]null[vout];"),
     }
@@ -770,7 +775,9 @@ mod tests {
         assert_eq!(beat_plan(&full, &[0.5, 0.5], &[], &[]), full.to_vec());
         let used = beat_plan(&[1.2, 4.0], &[0.0], &beats, &bars);
         assert!(used[0] <= 1.2 && used[0] >= 1.0, "{used:?}");
-        assert!(zoom_pulses(&[1.0, 3.0], 1920, 1080).unwrap().contains("eval=frame,crop=1920:1080"));
+        let zoom = zoom_pulses(&[1.0, 3.0]).unwrap();
+        assert!(zoom.contains("between(t,1.000,1.400)") && zoom.contains("between(t,3.000,3.400)") && zoom.ends_with("eval=frame"), "{zoom}");
+        assert_eq!(zoom_pulses(&[]), None);
     }
 
     #[test]
@@ -1050,8 +1057,8 @@ mod tests {
     fn zoom_pulses_keep_the_middle() {
         let Ok(ff) = crate::util::find_ffmpeg("") else { return };
         let (w, h) = (320usize, 180usize);
-        let chain = zoom_pulses(&[1.0], w as u32, h as u32).unwrap();
-        // A white square around (49.5, 29.5) on black; picture 60 is the one at the pulse (1.06 times as large).
+        let chain = zoom_pulses(&[1.0]).unwrap();
+        // A white square around (49.5, 29.5) on black; picture 60 is the one at the pulse (336 x 188 instead of 320 x 180).
         let out = hidden_command(&ff).args(["-v", "error", "-f", "lavfi", "-i",
             &format!("color=c=black:s={w}x{h}:r=60:d=1.5,drawbox=x=40:y=20:w=20:h=20:color=white:t=fill,format=gray"),
             "-filter_complex", &format!("[0:v]{chain}[v]"), "-map", "[v]", "-f", "rawvideo", "-pix_fmt", "gray", "-"]).output().unwrap().stdout;
@@ -1062,9 +1069,11 @@ mod tests {
             (lit.iter().map(|p| p.0).sum::<f64>() / lit.len() as f64, lit.iter().map(|p| p.1).sum::<f64>() / lit.len() as f64)
         };
         assert_eq!(centre(0), (49.5, 29.5));
-        // Around the middle (159.5, 89.5) it is at (42.9, 25.9); from the top left corner it would be at (52.5, 31.3).
+        // Around the middle (159.5, 89.5) it is at (44.0, 26.8); from the top left corner it would be at (52.0, 30.9).
         let (x, y) = centre(60);
-        assert!((x - 42.9).abs() < 1.0 && (y - 25.9).abs() < 1.0, "({x}, {y})");
+        assert!((x - 44.0).abs() < 0.6 && (y - 26.8).abs() < 0.6, "({x}, {y})");
+        // The pulse is over: as before.
+        assert_eq!(centre(89), (49.5, 29.5));
     }
 
     /// Clips whose sound goes on a little longer than their pictures (as in a recording, here through MPEG-TS): the

@@ -40,8 +40,9 @@ pub enum RecEvent {
     /// The clip folder cannot be used: the clip is in this one.
     OtherFolder(PathBuf),
     /// No encoder of the graphics card works: the processor encodes, at `fps` pictures per second instead
-    /// of `wanted` (see `recording_fps`).
-    CpuEncoder { wanted: u32, fps: u32 },
+    /// of `wanted` (see `recording_fps`). `driver`: the NVIDIA driver is too old for NVENC, this version or a
+    /// newer one would do (see `nvidia_driver_needed`).
+    CpuEncoder { wanted: u32, fps: u32, driver: Option<String> },
 }
 pub type EventFn = Arc<dyn Fn(RecEvent) + Send + Sync>;
 
@@ -56,6 +57,10 @@ const CPU_FPS: u32 = 60;
 /// The user was told once (per run of ClipTool) that the processor records with fewer pictures.
 static CPU_TOLD: AtomicBool = AtomicBool::new(false);
 
+/// NVENC did not work because the NVIDIA driver is too old: the version it needs at least (from the last test of
+/// the encoders).
+static NVIDIA_DRIVER_NEEDED: Mutex<Option<String>> = Mutex::new(None);
+
 /// The frame rate to record at: `fps` as set, unless the processor encodes because no encoder of the
 /// graphics card worked (`encoder` "auto", `family` "cpu"). A processor chosen by the user keeps it.
 fn recording_fps(encoder: &str, family: &str, fps: u32) -> u32 {
@@ -64,6 +69,28 @@ fn recording_fps(encoder: &str, family: &str, fps: u32) -> u32 {
     } else {
         fps
     }
+}
+
+/// The most lines of a game window when the processor encodes because no encoder of the graphics card worked:
+/// with fewer pixels it keeps up and leaves more of itself to the game.
+const CPU_LINES: u32 = 1080;
+
+/// Size of the pictures of a game window `(w, h)` to record: as it is, unless the processor encodes because no
+/// encoder of the graphics card worked (as in `recording_fps`) and the window is higher than CPU_LINES. Then
+/// CPU_LINES lines, of the same shape (an even width).
+fn recording_size(encoder: &str, family: &str, (w, h): (u32, u32)) -> (u32, u32) {
+    if encoder != "auto" || family != "cpu" || h <= CPU_LINES {
+        return (w, h);
+    }
+    let w = ((w as u64 * CPU_LINES as u64 + h as u64 / 2) / h as u64) as u32;
+    (w - w % 2, CPU_LINES)
+}
+
+/// NVENC failed (ffmpeg's messages `why`) because the NVIDIA driver is older than the NVENC of this ffmpeg needs:
+/// the driver version it names. None for any other reason.
+fn nvidia_driver_needed(why: &str) -> Option<String> {
+    let re = regex::Regex::new(r"(?i)minimum required nvidia driver for nvenc is ([0-9]+(?:\.[0-9]+)*)").ok()?;
+    re.captures(why).map(|c| c[1].to_string())
 }
 
 /// What went wrong with the stream, from ffmpeg's log line.
@@ -810,10 +837,12 @@ impl Recorder {
         let order: Vec<&str> =
             if cfg.encoder == "auto" { vec!["nvenc", "amf", "qsv", "cpu"] } else { vec![cfg.encoder.as_str()] };
         let order = order.into_iter().filter(|f| cfg.encoder != "auto" || only.as_deref().is_none_or(|o| o.split(',').any(|x| x == *f)));
+        let mut driver = None;
         for fam in order {
             let enc = encoder_for(fam, &cfg.codec);
             match Self::encoder_works(&ffmpeg, enc) {
                 Ok(()) => {
+                    *NVIDIA_DRIVER_NEEDED.lock().unwrap() = driver;
                     self.encoder_cache.lock().unwrap().insert(key, fam.to_string());
                     if !Self::way_out(fam) {
                         saved.insert(disk_key, fam.to_string());
@@ -823,9 +852,15 @@ impl Recorder {
                     log::info!("encoder: {enc}");
                     return Ok((fam.to_string(), enc.to_string()));
                 }
-                Err(why) => log::warn!("encoder {enc} does not work here: {why}"),
+                Err(why) => {
+                    if fam == "nvenc" {
+                        driver = nvidia_driver_needed(&why);
+                    }
+                    log::warn!("encoder {enc} does not work here: {why}");
+                }
             }
         }
+        *NVIDIA_DRIVER_NEEDED.lock().unwrap() = driver;
         Err(if cfg.encoder == "auto" {
             t("no_encoder").into()
         } else {
@@ -915,10 +950,22 @@ impl Recorder {
                 a.extend(s(&["-preset", preset, "-global_quality", &q, "-maxrate", &maxrate, "-bufsize", &bufsize]));
             }
             _ => {
-                let preset = if enc == "libsvtav1" {
-                    match profile { "performance" => "10", "quality" => "7", _ => "8" }
-                } else {
-                    match profile { "performance" => "superfast", "quality" => "faster", _ => "veryfast" }
+                // Only a way out (no encoder of the graphics card works, see `recording_fps`): the game needs the
+                // processor more than the clip needs its best picture, one step faster than chosen.
+                let way_out = cfg.encoder == "auto" && fam == "cpu";
+                let preset = match (enc == "libsvtav1", way_out, profile) {
+                    (true, false, "performance") => "10",
+                    (true, false, "quality") => "7",
+                    (true, false, _) => "8",
+                    (true, true, "performance") => "12",
+                    (true, true, "quality") => "8",
+                    (true, true, _) => "10",
+                    (false, false, "performance") => "superfast",
+                    (false, false, "quality") => "faster",
+                    (false, false, _) => "veryfast",
+                    (false, true, "performance") => "ultrafast",
+                    (false, true, "quality") => "veryfast",
+                    (false, true, _) => "superfast",
                 };
                 a.extend(s(&["-preset", preset, "-crf", &q, "-maxrate", &maxrate, "-bufsize", &bufsize]));
                 // A keyframe begins a chunk, and chunks are 2 s long: none of its own at a change of scene.
@@ -1259,12 +1306,14 @@ impl Recorder {
         cfg.fps = recording_fps(&cfg.encoder, &fam, wanted);
         self.fps_now.store(cfg.fps, Ordering::SeqCst);
         if cfg.fps != wanted {
-            log::warn!("no encoder of the graphics card works: {} FPS instead of {wanted} with {enc}", cfg.fps);
+            let driver = NVIDIA_DRIVER_NEEDED.lock().unwrap().clone();
+            log::warn!("no encoder of the graphics card works: {} FPS instead of {wanted} with {enc}{}", cfg.fps,
+                       driver.as_deref().map(|d| format!(" (the NVIDIA driver is too old for NVENC, {d} or newer would do)")).unwrap_or_default());
             if !CPU_TOLD.swap(true, Ordering::SeqCst) {
                 // In its own thread: telling the user may wait for the main thread, which may wait for the recording.
                 let (f, fps) = (self.events.lock().unwrap().clone(), cfg.fps);
                 if let Some(f) = f {
-                    std::thread::spawn(move || f(RecEvent::CpuEncoder { wanted, fps }));
+                    std::thread::spawn(move || f(RecEvent::CpuEncoder { wanted, fps, driver }));
                 }
             }
         }
@@ -1308,12 +1357,18 @@ impl Recorder {
         };
         let (grab, (w, h), frames) = match (Self::test_source(cfg.fps), window) {
             (Some((src, frames)), _) => (src, (1280, 720), frames),
-            (None, Some(hwnd)) => (
-                // (scale_aspect: a window that changes its size is seen as a whole until the recording starts again.)
-                format!("gfxcapture=hwnd={hwnd}:max_framerate={rate}:capture_cursor={cursor}:width=-2:height=-2:resize_mode=scale_aspect"),
-                display::window_size(hwnd).unwrap_or_else(|| display::size_of(monitor)),
-                Frames::D3d11,
-            ),
+            (None, Some(hwnd)) => {
+                let size = display::window_size(hwnd).unwrap_or_else(|| display::size_of(monitor));
+                // The processor gets fewer lines (`recording_size`), scaled down on the graphics card.
+                let fit = recording_size(&cfg.encoder, &fam, size);
+                let dims = if fit == size { "width=-2:height=-2".to_string() } else { format!("width={}:height={}", fit.0, fit.1) };
+                (
+                    // (scale_aspect: a window that changes its size is seen as a whole until the recording starts again.)
+                    format!("gfxcapture=hwnd={hwnd}:max_framerate={rate}:capture_cursor={cursor}:{dims}:resize_mode=scale_aspect"),
+                    fit,
+                    Frames::D3d11,
+                )
+            }
             (None, None) => (
                 format!("ddagrab=output_idx={monitor}:framerate={}:draw_mouse={cursor}{}", cfg.fps,
                         if hdr { ":output_fmt=10bit" } else { "" }),
@@ -2616,6 +2671,68 @@ mod marker_tests {
         assert_eq!(recording_fps("cpu", "cpu", 240), 240);
         for fam in ["nvenc", "nvenc-dl", "amf", "qsv"] {
             assert_eq!(recording_fps("auto", fam, 240), 240, "{fam}");
+        }
+    }
+
+    #[test]
+    fn processor_records_fewer_lines() {
+        // No encoder of the graphics card: at most 1080 lines, of the same shape, an even width.
+        assert_eq!(recording_size("auto", "cpu", (2560, 1440)), (1920, 1080));
+        assert_eq!(recording_size("auto", "cpu", (3840, 2160)), (1920, 1080));
+        assert_eq!(recording_size("auto", "cpu", (3440, 1440)), (2580, 1080));
+        assert_eq!(recording_size("auto", "cpu", (1858, 1281)), (1566, 1080), "rounded, even");
+        assert_eq!(recording_size("auto", "cpu", (1920, 1080)), (1920, 1080), "fewer stay");
+        assert_eq!(recording_size("auto", "cpu", (1280, 720)), (1280, 720));
+        // The processor chosen by the user, and every graphics card, keep what there is.
+        assert_eq!(recording_size("cpu", "cpu", (2560, 1440)), (2560, 1440));
+        for fam in ["nvenc", "nvenc-dl", "amf", "qsv"] {
+            assert_eq!(recording_size("auto", fam, (2560, 1440)), (2560, 1440), "{fam}");
+        }
+    }
+
+    #[test]
+    fn nvidia_driver_too_old() {
+        // What ffmpeg says when the driver is older than its NVENC needs (from a log of a user).
+        let why = "[h264_nvenc @ 000001b1cd1f5f80] Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0 | \
+                   [h264_nvenc @ 000001b1cd1f5f80] The minimum required Nvidia driver for nvenc is 610.00 or newer | \
+                   [vost#0:0/h264_nvenc @ 000001b1cd1f5d00] [enc:h264_nvenc @ 000001b1cd1cb140] Error while opening encoder";
+        assert_eq!(nvidia_driver_needed(why).as_deref(), Some("610.00"));
+        assert_eq!(nvidia_driver_needed("The minimum required Nvidia driver for nvenc is 570.0 or newer").as_deref(), Some("570.0"));
+        // Other reasons: no NVIDIA card, a card without NVENC, a busy one.
+        for other in ["Cannot load nvcuda.dll", "No capable devices found", "OpenEncodeSessionEx failed: out of memory (10)", "no answer within 10 s"] {
+            assert_eq!(nvidia_driver_needed(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn processor_as_way_out_is_faster() {
+        let preset = |encoder: &str, profile: &str, enc: &str| {
+            let cfg = Config { encoder: encoder.into(), perf_profile: profile.into(), ..Config::default() };
+            let a = Recorder::video_args(&cfg, "cpu", enc, 50, Frames::Soft, &[]);
+            a[a.iter().position(|x| x == "-preset").unwrap() + 1].clone()
+        };
+        // Chosen by the user: as before.
+        assert_eq!(preset("cpu", "balanced", "libx264"), "veryfast");
+        assert_eq!(preset("cpu", "performance", "libx264"), "superfast");
+        assert_eq!(preset("cpu", "quality", "libx264"), "faster");
+        assert_eq!(preset("cpu", "balanced", "libsvtav1"), "8");
+        // Only a way out: one step faster.
+        assert_eq!(preset("auto", "balanced", "libx264"), "superfast");
+        assert_eq!(preset("auto", "performance", "libx264"), "ultrafast");
+        assert_eq!(preset("auto", "quality", "libx264"), "veryfast");
+        assert_eq!(preset("auto", "balanced", "libx265"), "superfast");
+        assert_eq!(preset("auto", "balanced", "libsvtav1"), "10");
+        assert_eq!(preset("auto", "performance", "libsvtav1"), "12");
+        // Every preset is one the encoder knows.
+        if let Ok(ff) = find_ffmpeg("") {
+            for (enc, p) in [("libx264", "ultrafast"), ("libx264", "superfast"), ("libx265", "ultrafast"), ("libsvtav1", "12")] {
+                let o = hidden_command(&ff)
+                    .args(["-hide_banner", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=0.2", "-pix_fmt", "yuv420p",
+                           "-c:v", enc, "-preset", p, "-f", "null", "-"])
+                    .output()
+                    .unwrap();
+                assert!(o.status.success(), "{enc} {p}: {}", String::from_utf8_lossy(&o.stderr));
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 # Builds the Rust/Tauri ClipTool and its installer: rust\dist\ClipTool-Setup-<version>.exe
 # Needs: Rust (winget install Rustlang.Rustup), VS 2022 Build Tools with C++,
-#        FFmpeg (winget install Gyan.FFmpeg), Inno Setup 6 (winget install JRSoftware.InnoSetup).
+#        Inno Setup 6 (winget install JRSoftware.InnoSetup). The FFmpeg it ships comes from ffmpeg.ps1.
 # "Continue": cargo writes progress to stderr, which PowerShell 5.1 would turn into a
 # terminating error when output is redirected. Failures are checked via $LASTEXITCODE.
 $ErrorActionPreference = "Continue"
@@ -29,12 +29,9 @@ if ([Text.Encoding]::ASCII.GetString($exe).IndexOf($env:USERPROFILE, [StringComp
     Write-Warning "exe still contains the user profile path ($env:USERPROFILE)"
 }
 
-$ffmpeg = $env:CLIPTOOL_FFMPEG
-if (-not $ffmpeg) {
-    $ffmpeg = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Gyan.FFmpeg*\*\bin\ffmpeg.exe" -ErrorAction SilentlyContinue |
-        Select-Object -Last 1 -ExpandProperty FullName
-}
-if (-not $ffmpeg) { throw "ffmpeg.exe not found: set CLIPTOOL_FFMPEG or winget install Gyan.FFmpeg" }
+# The FFmpeg that ClipTool ships (which one and why: ffmpeg.ps1).
+$ffmpeg = & "$PSScriptRoot\ffmpeg.ps1"
+if (-not $ffmpeg -or -not (Test-Path $ffmpeg)) { throw "ffmpeg.exe not found (ffmpeg.ps1)" }
 
 $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") |
     Where-Object { Test-Path $_ } | Select-Object -First 1

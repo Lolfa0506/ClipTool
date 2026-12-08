@@ -91,6 +91,8 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("cpu_encoder_title", "Aufnahme mit dem Prozessor", "Recording with the processor"),
     ("cpu_encoder", "Kein Video-Encoder der Grafikkarte funktioniert. ClipTool nimmt deshalb mit dem Prozessor auf, mit höchstens {fps} statt {want} FPS. Oft hilft ein aktueller Grafiktreiber.",
      "No video encoder of the graphics card works, so ClipTool records with the processor, at {fps} FPS at most instead of {want}. An up-to-date graphics driver often helps."),
+    ("cpu_encoder_driver", "Dein NVIDIA-Treiber ist zu alt für die Aufnahme mit der Grafikkarte. ClipTool nimmt deshalb mit dem Prozessor auf, mit höchstens {fps} statt {want} FPS. Aktualisiere den Treiber (Version {driver} oder neuer) in der NVIDIA App oder auf nvidia.com und starte ClipTool neu.",
+     "Your NVIDIA driver is too old for recording with the graphics card, so ClipTool records with the processor, at {fps} FPS at most instead of {want}. Update the driver (version {driver} or newer) in the NVIDIA app or on nvidia.com and start ClipTool again."),
     ("ffmpeg_start", "ffmpeg konnte nicht starten: {e}", "ffmpeg could not start: {e}"),
     ("ffmpeg_died", "ffmpeg ist sofort beendet: {e}", "ffmpeg stopped right away: {e}"),
     ("rec_aborted", "Aufnahme abgebrochen: {e}", "Recording stopped: {e}"),

@@ -38,12 +38,9 @@ if (-not $makeappx) { throw "MakeAppx.exe not found: winget install Microsoft.Wi
 
 $exe = Join-Path $root "src-tauri\target\release\cliptool.exe"
 if (-not (Test-Path $exe)) { throw "app not built: run build.ps1 first" }
-$ffmpeg = $env:CLIPTOOL_FFMPEG
-if (-not $ffmpeg) {
-    $ffmpeg = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Gyan.FFmpeg*\*\bin\ffmpeg.exe" -ErrorAction SilentlyContinue |
-        Select-Object -Last 1 -ExpandProperty FullName
-}
-if (-not $ffmpeg) { throw "ffmpeg.exe not found: set CLIPTOOL_FFMPEG or winget install Gyan.FFmpeg" }
+# The FFmpeg that ClipTool ships (which one and why: ffmpeg.ps1).
+$ffmpeg = & (Join-Path $root "ffmpeg.ps1")
+if (-not $ffmpeg -or -not (Test-Path $ffmpeg)) { throw "ffmpeg.exe not found (ffmpeg.ps1)" }
 
 # --- staging folder: exactly what goes into the package
 $stage = Join-Path $root "dist\msix-staging"

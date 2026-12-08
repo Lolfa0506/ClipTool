@@ -1446,8 +1446,13 @@ fn recorder_event(app: &AppHandle, e: recorder::RecEvent) {
             notify(app, t("stream_title"), &tf("stream_failed", &[("e", &e)]));
             let _ = app.emit("stream-error", e);
         }
-        recorder::RecEvent::CpuEncoder { wanted, fps } => {
-            notify(app, t("cpu_encoder_title"), &tf("cpu_encoder", &[("fps", &fps.to_string()), ("want", &wanted.to_string())]));
+        recorder::RecEvent::CpuEncoder { wanted, fps, driver } => {
+            let (fps, want) = (fps.to_string(), wanted.to_string());
+            let text = match driver {
+                Some(d) => tf("cpu_encoder_driver", &[("fps", &fps), ("want", &want), ("driver", &d)]),
+                None => tf("cpu_encoder", &[("fps", &fps), ("want", &want)]),
+            };
+            notify(app, t("cpu_encoder_title"), &text);
         }
     }
 }

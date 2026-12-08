@@ -652,11 +652,13 @@ mod tests {
             assert!((off - off.round()).abs() < 0.02 && off.abs() < 9.0, "{what}: sound {dx} and {dy} s after the picture");
         }
         // Cut off in the middle of a frame: that one is left out, all the others are there.
-        let whole = ac[2].chunks(PKT).filter(|p| pid(p) == VIDEO_PID && payload_start(p)).count();
-        let ends: Vec<usize> = ac[2].chunks(PKT).enumerate().filter(|(_, p)| pid(p) == VIDEO_PID && payload_start(p)).map(|(i, _)| i).collect();
-        let big = (0..whole - 1).max_by_key(|i| ends[i + 1] - ends[*i]).unwrap(); // the frame with the most packets
+        let video: Vec<(usize, bool)> = ac[2].chunks(PKT).enumerate().filter(|(_, p)| pid(p) == VIDEO_PID).map(|(i, p)| (i, payload_start(p))).collect();
+        let ends: Vec<usize> = video.iter().filter(|v| v.1).map(|v| v.0).collect(); // where each frame begins
+        // Packets of the picture in frame i (not the sound between them: a small frame may fit in one).
+        let size = |i: usize| video.iter().filter(|v| v.0 >= ends[i] && v.0 < ends[i + 1]).count();
+        let big = (0..ends.len() - 1).max_by_key(|i| size(*i)).unwrap(); // the frame with the most packets
         let cut: Vec<u8> = ac[2][..(ends[big] + 1) * PKT].to_vec();
-        assert!(big == 0 || ends[big + 1] - ends[big] > 2, "the frame has more than a packet");
+        assert!(size(big) > 1, "the frame has more than a packet");
         save(&ff, &Src::Mem(ah.clone(), vec![ac[1].clone(), Arc::new(cut)]), Some(&dir), &out).unwrap();
         assert_eq!(times(&ff, &out)[0].len(), 120 + big, "120 frames and the whole ones of the second chunk");
         // Rubbish between the packets: found again at the next one.

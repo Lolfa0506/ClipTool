@@ -3347,6 +3347,29 @@ function wireMusic(p, get, set, onError = null) {
  *  Errors go to `onError(text)` if given, else into a dialog. */
 /** The most each command takes (as in main.rs). Asked before the file is read: it is read whole into memory. */
 const UPLOAD_MAX = { store_sticker: 20e6, store_sound: 50e6, store_music: 200e6, store_watermark: 20e6, store_background: 40e6 };
+/** Commands that keep the first picture of what they get. */
+const PICTURE_CMDS = new Set(["store_sticker", "store_watermark", "store_background"]);
+/** A moving WebP as its first picture, a PNG (the FFmpeg that ClipTool ships reads no moving WebP). Anything
+ *  else, and a WebP the page cannot read either, as it is. */
+async function stillPicture(file) {
+  if (!/\.webp$/i.test(file.name)) return file;
+  const h = new Uint8Array(await file.slice(0, 21).arrayBuffer());
+  const tag = (i) => String.fromCharCode(...h.subarray(i, i + 4));
+  // RIFF....WEBPVP8X, then the size of that part and its flags: 2 = moving.
+  if (h.length < 21 || tag(0) !== "RIFF" || tag(8) !== "WEBP" || tag(12) !== "VP8X" || !(h[20] & 2)) return file;
+  try {
+    const bmp = await createImageBitmap(file);
+    const c = document.createElement("canvas");
+    c.width = bmp.width;
+    c.height = bmp.height;
+    c.getContext("2d").drawImage(bmp, 0, 0);
+    bmp.close();
+    const png = await new Promise((done) => c.toBlob(done, "image/png"));
+    return png ? new File([png], file.name.replace(/\.webp$/i, ".png"), { type: "image/png" }) : file;
+  } catch {
+    return file;
+  }
+}
 async function uploadFile(cmd, file, onError = null) {
   if (onError) onError("");
   if (file.size > (UPLOAD_MAX[cmd] ?? Infinity)) {
@@ -3358,8 +3381,9 @@ async function uploadFile(cmd, file, onError = null) {
   const job = working(t("upload_busy"));
   try {
     return await holdPage(async () => {
-      const data = new Uint8Array(await file.arrayBuffer());
-      return invoke(cmd, data, { headers: { "x-name": encodeURIComponent(file.name) } });
+      const f = PICTURE_CMDS.has(cmd) ? await stillPicture(file) : file;
+      const data = new Uint8Array(await f.arrayBuffer());
+      return invoke(cmd, data, { headers: { "x-name": encodeURIComponent(f.name) } });
     });
   } catch (e) {
     job.end();

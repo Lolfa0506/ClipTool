@@ -38,22 +38,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: FFmpeg (the build ClipTool ships, checked against its SHA-256)
+      - name: FFmpeg (the build ClipTool ships, checked against its SHA-256; which one and why in rust/ffmpeg.ps1)
         shell: pwsh
         run: |
-          $zip = "$env:RUNNER_TEMP\ffmpeg.zip"
-          Invoke-WebRequest "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build.zip" -OutFile $zip
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
-          if ($hash -ne "F9A83BE8F97B8989A223A15E4AF234ACCD0842BACF7C126AF5A3AAE759785E48") { throw "ffmpeg zip checksum $hash" }
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
-          $entry = $archive.Entries | Where-Object FullName -like "*/bin/ffmpeg.exe" | Select-Object -First 1
-          $exe = "$env:RUNNER_TEMP\ffmpeg\ffmpeg.exe"
-          New-Item -ItemType Directory (Split-Path $exe) -Force | Out-Null
-          [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $exe, $true)
-          $archive.Dispose()
-          $exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash
-          if ($exeHash -ne "3AB4A9C404504EBFF6662D6A48661DB952F88EE7FB7D5949A711CAD7A763B2CF") { throw "ffmpeg.exe checksum $exeHash" }
+          $exe = & .\rust\ffmpeg.ps1
+          if (-not $exe -or -not (Test-Path $exe)) { throw "ffmpeg.exe missing" }
           "CLIPTOOL_FFMPEG=$exe" >> $env:GITHUB_ENV
 
       - name: Inno Setup
