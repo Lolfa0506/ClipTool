@@ -1447,12 +1447,19 @@ fn recorder_event(app: &AppHandle, e: recorder::RecEvent) {
             let _ = app.emit("stream-error", e);
         }
         recorder::RecEvent::CpuEncoder { wanted, fps, driver } => {
+            // (As many pictures as set: nothing to say about them.)
+            let fewer = fps < wanted;
             let (fps, want) = (fps.to_string(), wanted.to_string());
-            let text = match driver {
-                Some(d) => tf("cpu_encoder_driver", &[("fps", &fps), ("want", &want), ("driver", &d)]),
-                None => tf("cpu_encoder", &[("fps", &fps), ("want", &want)]),
+            let text = match (driver, fewer) {
+                (Some(d), true) => tf("cpu_encoder_driver", &[("fps", &fps), ("want", &want), ("driver", &d)]),
+                (Some(d), false) => tf("cpu_encoder_driver_same", &[("driver", &d)]),
+                (None, true) => tf("cpu_encoder", &[("fps", &fps), ("want", &want)]),
+                (None, false) => t("cpu_encoder_same").to_string(),
             };
             notify(app, t("cpu_encoder_title"), &text);
+        }
+        recorder::RecEvent::EncoderFallback { wanted, used } => {
+            notify(app, t("encoder_fallback_title"), &tf("encoder_fallback", &[("wanted", &wanted), ("used", &used)]));
         }
     }
 }
@@ -3579,6 +3586,13 @@ fn clip_action(app: AppHandle, action: String, path: String) -> Result<(), Strin
     Ok(())
 }
 
+/// Several clips on the clipboard as files, in one go (paste into Discord, Explorer, ...).
+#[tauri::command(async)]
+fn copy_clips(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
+    let list = paths.iter().map(|p| clip_path(&app, p)).collect::<Result<Vec<PathBuf>, String>>()?;
+    util::copy_files_to_clipboard(&list.iter().map(PathBuf::as_path).collect::<Vec<_>>())
+}
+
 /// Several clips into the recycle bin, in one go.
 #[tauri::command]
 async fn delete_clips(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
@@ -3971,7 +3985,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_info, get_config, get_encoder, list_devices, playing_apps, audio_levels, get_autostart, apply_settings, toggle_recording,
-            save_clip, hotkey_capture, list_clips, clip_meta, clip_action, delete_clips, rename_clip, trim_clip,
+            save_clip, hotkey_capture, list_clips, clip_meta, clip_action, copy_clips, delete_clips, rename_clip, trim_clip,
             preview_monitor, quit_app, list_monitors, check_update, install_update, export_clip, make_montage,
             share_discord, set_favorite, set_tags, cleanup_now, take_screenshot, render_edit, make_bestof,
             phone_share, phone_stop, upload_prepare, add_marker, find_highlights, get_stats, audio_tracks,

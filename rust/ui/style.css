@@ -431,6 +431,16 @@ body:has(.view.active .float-bar:not(.hidden)) .toast { bottom: 88px; }
   align-items: center; justify-content: center; box-shadow: 0 0 0 2px rgba(255, 255, 255, .9), 0 2px 8px rgba(0, 0, 0, .35); }
 .clip .check i { font-size: 12px; font-weight: 700; }
 .clip.checked .check { display: flex; }
+/* Not ticked: an empty ring on hover and while choosing, a click on it ticks the tile. */
+.clip:not(.checked) .check { background: rgba(8, 8, 12, .38); box-shadow: inset 0 0 0 2px rgba(255, 255, 255, .92), 0 2px 8px rgba(0, 0, 0, .35); cursor: pointer; }
+.clip:not(.checked) .check i { visibility: hidden; }
+.clip:not(.checked):hover .check, .grid.selecting .clip .check { display: flex; }
+.clip:not(.checked) .check:hover { background: rgba(8, 8, 12, .62); }
+.grid.selecting .clip { cursor: pointer; }
+#select-mode.on { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.float-bar .ghost.danger:hover:not(:disabled) { color: var(--rec); background: color-mix(in srgb, var(--rec) 12%, transparent); }
+#sel-all { color: var(--text-3); padding: 0 10px; }
+#sel-all:hover { color: var(--text); }
 .tag { font-size: 11px; padding: 0 8px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); line-height: 20px;
   font-weight: 500; box-shadow: inset 0 0 0 1px var(--line); }
 .float-bar { position: absolute; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 5; width: max-content; max-width: calc(100% - 48px);

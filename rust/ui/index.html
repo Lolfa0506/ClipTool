@@ -63,16 +63,18 @@
         <label id="search-box" class="search"><i>&#xE721;</i><input id="search" data-i18n-ph="search" spellcheck="false"></label>
         <select id="game-filter"></select>
         <select id="sort"></select>
+        <button id="select-mode" class="icon-btn" data-i18n-title="select_mode"><i>&#xE762;</i></button>
         <button id="fav-filter" class="icon-btn" data-i18n-title="only_favs"><i>&#xE734;</i></button>
         <button id="open-folder" class="icon-btn" data-i18n-title="open_folder"><i>&#xE838;</i></button>
       </header>
       <div id="grid" class="grid"></div>
       <div id="select-bar" class="float-bar hidden">
         <span id="select-count"></span>
+        <button id="sel-all" class="ghost"><span></span></button>
         <div class="spacer"></div>
-        <button id="sel-phone" class="ghost"><i>&#xE8EA;</i><span data-i18n="phone_send"></span></button>
-        <button id="sel-montage" class="primary"><span data-i18n="make_montage"></span></button>
-        <button id="sel-delete" class="ghost"><span data-i18n="p_delete"></span></button>
+        <button id="sel-send" class="primary"><i>&#xE72D;</i><span data-i18n="sel_send"></span></button>
+        <button id="sel-montage" class="ghost"><i>&#xE714;</i><span data-i18n="make_montage"></span></button>
+        <button id="sel-delete" class="ghost danger"><i>&#xE74D;</i><span data-i18n="p_delete"></span></button>
         <button id="sel-clear" class="ghost"><span data-i18n="cancel"></span></button>
       </div>
       <div id="empty" class="empty hidden">

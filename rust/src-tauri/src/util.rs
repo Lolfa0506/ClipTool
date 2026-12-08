@@ -602,13 +602,25 @@ pub fn recycle_bin_limit(path: &Path) -> Option<u64> {
 
 /// Put a file on the clipboard like Explorer does (paste into Discord, Explorer, ...).
 pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
-    set_clipboard(path, false)
+    set_clipboard(&[path], false)
+}
+
+/// Several files at once, as Explorer does when several are chosen.
+pub fn copy_files_to_clipboard(paths: &[&Path]) -> Result<(), String> {
+    set_clipboard(paths, false)
 }
 
 /// The file and also its path as text: Ctrl+V in a browser's "choose file" dialog pastes the
 /// path into the file name box (used for uploads).
 pub fn copy_file_and_path_to_clipboard(path: &Path) -> Result<(), String> {
-    set_clipboard(path, true)
+    set_clipboard(&[path], true)
+}
+
+/// The list of files of CF_HDROP: each path ends with a 0, the list with another one.
+fn drop_list(paths: &[&Path]) -> Vec<u16> {
+    let mut list: Vec<u16> = paths.iter().flat_map(|p| wide(p.as_os_str())).collect();
+    list.push(0);
+    list
 }
 
 /// Global memory block with `bytes` from `write` (owned by the clipboard once set).
@@ -658,11 +670,13 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     }
 }
 
-fn set_clipboard(path: &Path, with_text: bool) -> Result<(), String> {
+fn set_clipboard(paths: &[&Path], with_text: bool) -> Result<(), String> {
     const CF_UNICODETEXT: u32 = 13;
     const CF_HDROP: u32 = 15;
-    let mut list = wide(path.as_os_str());
-    list.push(0);
+    if paths.is_empty() {
+        return Err("no file".into());
+    }
+    let list = drop_list(paths);
     let header = std::mem::size_of::<DROPFILES>();
     unsafe {
         open_clipboard()?;
@@ -674,7 +688,7 @@ fn set_clipboard(path: &Path, with_text: bool) -> Result<(), String> {
         })
         .and_then(|block| give(CF_HDROP, block));
         if res.is_ok() && with_text {
-            let w = wide(path.as_os_str());
+            let w = wide(paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\r\n"));
             if let Ok(block) = global_block(w.len() * 2, |ptr| std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, ptr, w.len() * 2)) {
                 let _ = give(CF_UNICODETEXT, block);
             }
@@ -778,6 +792,14 @@ mod file_tests {
         let d = std::env::temp_dir().join(format!("cliptool-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn several_files_for_the_clipboard() {
+        let (a, b) = (Path::new(r"C:\Clips\a.mp4"), Path::new(r"D:\b ä.png"));
+        let text = |l: &[u16]| String::from_utf16_lossy(l).replace('\0', "|");
+        assert_eq!(text(&drop_list(&[a])), r"C:\Clips\a.mp4||");
+        assert_eq!(text(&drop_list(&[a, b])), r"C:\Clips\a.mp4|D:\b ä.png||");
     }
 
     #[test]

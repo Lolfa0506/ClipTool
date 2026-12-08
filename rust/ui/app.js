@@ -981,7 +981,7 @@ gridEl.addEventListener("click", (e) => {
   if (!el) return;
   const c = findClip(el.dataset.path);
   if (e.target.closest(".fav")) return toggleFavorite(c);
-  if (e.ctrlKey || e.shiftKey || state.checked.size) return toggleCheck(c);
+  if (e.target.closest(".check") || e.ctrlKey || e.shiftKey || choosing()) return toggleCheck(c, e.shiftKey);
   openItem(c, el);
 });
 gridEl.addEventListener("contextmenu", (e) => {
@@ -1054,18 +1054,41 @@ async function toggleFavorite(c) {
   loadClips().catch(() => {});
 }
 
-function toggleCheck(c) {
-  if (state.checked.has(c.path)) state.checked.delete(c.path); else state.checked.add(c.path);
-  if (cards.has(c.path)) cards.get(c.path).classList.toggle("checked", state.checked.has(c.path));
+/** Tiles are being chosen: the button in the head was pressed, or one is ticked. */
+const choosing = () => state.selecting || state.checked.size > 0;
+
+/** Ticks a tile or takes its tick away. `range` (Shift): every tile from the one clicked last to this one, in the order
+ *  they are shown, gets the same. */
+function toggleCheck(c, range = false) {
+  const on = !state.checked.has(c.path), order = state.shownList || [];
+  const a = range && state.lastCheck ? order.indexOf(state.lastCheck) : -1, b = order.indexOf(c.path);
+  const paths = a >= 0 && b >= 0 ? order.slice(Math.min(a, b), Math.max(a, b) + 1) : [c.path];
+  paths.forEach((p) => (on ? state.checked.add(p) : state.checked.delete(p)));
+  state.lastCheck = c.path;
+  for (const p of paths) if (cards.has(p)) cards.get(p).classList.toggle("checked", on);
+  renderSelectBar();
+}
+
+/** Ticks every tile that is shown (search and filters), or takes the ticks of all of them away. */
+function checkAll(on) {
+  (state.shownList || []).forEach((p) => (on ? state.checked.add(p) : state.checked.delete(p)));
+  state.selecting = true;
+  markTiles();
   renderSelectBar();
 }
 
 function renderSelectBar() {
-  const n = state.checked.size;
-  $("#select-bar").classList.toggle("hidden", n === 0);
-  $("#select-count").textContent = t("selected", { n });
-  const videos = [...state.checked].filter((p) => findClip(p).kind !== "image").length;
+  const n = state.checked.size, on = choosing(), shown = state.shownList || [];
+  $("#select-bar").classList.toggle("hidden", !on);
+  gridEl.classList.toggle("selecting", on);
+  $("#select-mode").classList.toggle("on", on);
+  setText($("#select-count"), t("selected", { n }));
+  const videos = state.clips.filter((c) => state.checked.has(c.path) && c.kind !== "image").length;
   $("#sel-montage").disabled = videos < 2;
+  $("#sel-send").disabled = $("#sel-delete").disabled = n === 0;
+  const all = shown.length > 0 && shown.every((p) => state.checked.has(p));
+  setText($("#sel-all span"), t(all ? "select_none" : "select_all"));
+  $("#sel-all").classList.toggle("hidden", !shown.length);
 }
 
 function openItem(c, el = null) {
@@ -1206,10 +1229,12 @@ function renderGrid() {
   $("#fav-filter").classList.toggle("on", state.favOnly);
   setText($("#fav-filter i"), state.favOnly ? "\uE735" : "\uE734");
   state.shown = shown.length;
+  state.shownList = shown.map((c) => c.path);
   const none = state.clips.length === 0;
   gridEl.classList.toggle("hidden", !shown.length);
-  for (const id of ["#search-box", "#game-filter", "#sort", "#fav-filter"]) $(id).classList.toggle("hidden", none);
+  for (const id of ["#search-box", "#game-filter", "#sort", "#fav-filter", "#select-mode"]) $(id).classList.toggle("hidden", none);
   renderEmpty();
+  renderSelectBar(); // ("select all" is about the tiles shown now)
 }
 
 /** What the page says when it has no tiles: no clips yet, or none that fit the search and filters. */
@@ -1237,7 +1262,34 @@ $("#search").oninput = () => { // at most once per frame, however fast someone t
 $("#game-filter").onchange = renderGrid;
 $("#sort").onchange = (e) => { state.sort = e.target.value; renderGrid(); };
 $("#fav-filter").onclick = () => { state.favOnly = !state.favOnly; renderGrid(); };
-$("#sel-clear").onclick = () => { state.checked.clear(); renderGrid(); renderSelectBar(); };
+$("#sel-clear").onclick = () => {
+  state.checked.clear();
+  state.selecting = false;
+  state.lastCheck = null;
+  markTiles();
+  renderSelectBar();
+};
+$("#select-mode").onclick = () => {
+  if (choosing()) return $("#sel-clear").click();
+  state.selecting = true;
+  renderSelectBar();
+};
+$("#sel-all").onclick = () => checkAll(!(state.shownList || []).every((p) => state.checked.has(p)));
+$("#sel-send").onclick = (e) => {
+  e.stopPropagation(); // (the click would close the menu again)
+  const chosen = chosenClips(), videos = chosen.some((c) => c.kind !== "image");
+  if (!chosen.length) return;
+  const webhook = state.cfg && state.cfg.discord_webhook, r = e.currentTarget.getBoundingClientRect();
+  popMenu(r.left, r.top, [
+    ["copy", "&#xE8C8;", t("menu_copy")],
+    ...(videos ? [["discord", "&#xE724;", t("exp_discord")]] : []),
+    ...(videos && webhook ? [["send", "&#xE725;", t("exp_send")]] : []),
+    ...(videos ? [["share", "&#xE71B;", t("share_menu")]] : []),
+    ["phone", "&#xE8EA;", t("phone_send")],
+  ], sendChosen);
+  const m = $("#menu");
+  m.style.top = `${Math.max(8, r.top - m.offsetHeight - 6)}px`; // above the bar
+};
 $("#sel-delete").onclick = async () => {
   const paths = [...state.checked];
   if (!(await modal({ title: t("p_delete"), body: t("delete_many", { n: paths.length }), ok: t("delete_ok") }))) return;
@@ -1265,10 +1317,109 @@ $("#sel-montage").onclick = async () => {
   await showResult(out, from, t("montage_done"));
 };
 $("#open-folder").onclick = () => invoke("clip_action", { action: "folder", path: "" });
-$("#sel-phone").onclick = () => {
-  const paths = state.clips.filter((c) => state.checked.has(c.path)).sort((a, b) => b.date - a.date).map((c) => c.path);
-  if (paths.length) phoneShare(paths);
-};
+
+/** The ticked clips, oldest first. */
+const chosenClips = () => state.clips.filter((c) => state.checked.has(c.path)).sort((a, b) => a.date - b.date);
+
+/** `act` of the menu "Send" with the ticked clips (the videos among them where only those fit). */
+async function sendChosen(act) {
+  stopHover();
+  const all = chosenClips(), videos = all.filter((c) => c.kind !== "image").map((c) => c.path);
+  if (act === "phone") return phoneShare(all.reverse().map((c) => c.path)); // newest first, as on the phone
+  if (act === "copy") return copyFiles(all.map((c) => c.path), t("copied_many", { n: all.length }));
+  if (act === "discord") return forDiscord(videos);
+  if (act === "send") return sendEach(videos);
+  if (act === "share") return shareLinks(videos);
+}
+
+/** Files on the clipboard as Explorer puts them there; `done`: what the message then says. */
+async function copyFiles(paths, done) {
+  try {
+    await invoke("copy_clips", { paths });
+    toast(done);
+  } catch (e) { toast(t("copy_failed", { e: String(e) }), { error: true }); }
+}
+
+/** `work(path, set)` for each of `paths`, one after the other, "text (i/n)" under way meanwhile (`set` changes the text).
+ *  The results of those that worked; those that did not are listed in one dialog at the end. */
+async function eachChosen(paths, text, work) {
+  const job = working(text), bar = $("#select-bar"), done = [], failed = [];
+  bar.classList.add("busy");
+  try {
+    for (const [i, p] of paths.entries()) {
+      const set = (s) => job.set(`${s} (${i + 1}/${paths.length})`);
+      set(text);
+      try { done.push(await work(p, set)); } catch (e) { failed.push(`${p.split("\\").pop()}: ${e}`); }
+    }
+  } finally {
+    job.end();
+    bar.classList.remove("busy");
+  }
+  if (failed.length) {
+    const box = document.createElement("div");
+    for (const f of failed) {
+      const line = document.createElement("p");
+      line.textContent = f;
+      box.append(line);
+    }
+    await modal({ title: t("some_failed", { n: failed.length, all: paths.length }), body: box, cancel: null });
+  }
+  return done;
+}
+
+/** Each clip below Discord's limit, then all of them on the clipboard. */
+async function forDiscord(paths) {
+  const outs = await eachChosen(paths, t("exporting"), (p) => invoke("export_clip", { path: p, kind: "discord", start: 0, end: 1e9, x: 0.5 }));
+  if (!outs.length) return;
+  loadClips();
+  await copyFiles(outs, t(outs.length > 10 ? "discord_ready_ten" : "discord_ready_many", { n: outs.length }));
+}
+
+/** Each clip to the Discord channel of the webhook. */
+async function sendEach(paths) {
+  const sent = await eachChosen(paths, t("sending"), (p) => invoke("share_discord", { path: p, start: 0, end: 1e9 }));
+  if (sent.length) toast(t("sent_many", { n: sent.length }));
+}
+
+/** May clips be uploaded where the links lead? Asked once for each host. */
+async function shareConsent(n = 1) {
+  const host = (state.cfg && state.cfg.share_host) === "catbox" ? "catbox" : "litterbox";
+  if (localStorage.getItem("share-ok") === host) return true;
+  const many = n > 1, ok = await modal({ title: t(many ? "share_first_title_many" : "share_first_title", { n }), ok: t("share_first_ok"),
+    body: t(many ? "share_first_body_many" : "share_first_body", { host: t(`host_${host}_short`) }) });
+  if (ok) localStorage.setItem("share-ok", host);
+  return !!ok;
+}
+
+/** A link for each clip, all of them on the clipboard at the end, one per line. */
+async function shareLinks(paths) {
+  if (!(await shareConsent(paths.length))) return;
+  let set = null;
+  const stop = await T.event.listen("share-progress", (e) =>
+    set && set(e.payload < 0 ? t("share_preparing") : t("share_uploading", { p: e.payload })));
+  let links;
+  try {
+    links = await eachChosen(paths, t("share_preparing"), (p, s) => {
+      set = s;
+      return invoke("share_link", { path: p, start: 0, end: 1e9 }).then((r) => (typeof r === "string" ? r : r.link));
+    });
+  } finally { stop(); }
+  if (!links.length) return;
+  const text = links.join("\r\n");
+  const copied = await navigator.clipboard.writeText(text).then(() => true, () => false);
+  const box = document.createElement("div");
+  box.innerHTML = `<p>${esc(t(copied ? "share_many_body" : "share_nocopy_body", { n: links.length }))}</p><div class="share-urls"></div>
+    <div class="share-actions"><button class="ghost sh-copy"><i>&#xE8C8;</i>${esc(t(copied ? "share_copy" : "share_copy_first"))}</button></div>`;
+  for (const l of links) {
+    const line = document.createElement("p");
+    line.className = "share-url";
+    line.textContent = l;
+    box.querySelector(".share-urls").append(line);
+  }
+  box.querySelector(".sh-copy").onclick = () => navigator.clipboard.writeText(text)
+    .then(() => toast(t("share_copied_many")), () => toast(t("share_nocopy"), { error: true }));
+  await modal({ title: t(copied ? "share_many_title" : "share_nocopy_title"), body: box, ok: t("done"), cancel: null });
+}
 
 let phoneOpen = false;
 /** Share files with a phone in the home network: QR code dialog, sharing ends when it closes. */
@@ -1361,7 +1512,11 @@ addEventListener("keydown", (e) => {
     e.target.value = "";
     e.target.dispatchEvent(new Event("input"));
     e.target.blur();
-  } else if (k === "escape" && state.view === "clips" && state.checked.size) $("#sel-clear").click();
+  } else if (k === "escape" && state.view === "clips" && choosing()) $("#sel-clear").click();
+  if (ctrl && k === "a" && state.view === "clips" && !e.target.matches("input, textarea, select") && state.shown) {
+    e.preventDefault();
+    checkAll(true);
+  }
   if (k === "delete" && state.view === "clips" && state.checked.size && e.target.tagName !== "INPUT") $("#sel-delete").click();
 }, true);
 // (Text fields keep theirs: paste a webhook or stream key with the mouse.)
@@ -3951,13 +4106,7 @@ function drawStickers(now, rect) {
 // --- share link
 $("#share-btn").onclick = () => state.current && shareLink(state.current);
 async function shareLink(path) {
-  const host = (state.cfg && state.cfg.share_host) === "catbox" ? "catbox" : "litterbox";
-  if (localStorage.getItem("share-ok") !== host) {
-    const ok = await modal({ title: t("share_first_title"), ok: t("share_first_ok"),
-      body: t("share_first_body", { host: t(`host_${host}_short`) }) });
-    if (!ok) return;
-    localStorage.setItem("share-ok", host);
-  }
+  if (!(await shareConsent())) return;
   stopHover();
   const [start, end] = exportRange(path);
   const job = working(t("share_preparing"));
@@ -4225,6 +4374,30 @@ function restoreView(page) {
     state.selected = page.selected || page.clip.path;
   } else showGridBack();
 }
+
+// ------------------------------------------------------------------- 2.19.5
+Object.assign(STR.de, {
+  select_mode: "Mehrere auswählen", select_all: "Alle auswählen", select_none: "Keine auswählen", sel_send: "Senden",
+  copied_many: "{n} Dateien kopiert – in Discord oder im Explorer mit Strg+V einfügen", copy_failed: "Kopieren ging nicht: {e}",
+  discord_ready_many: "{n} Clips kopiert – in Discord mit Strg+V einfügen",
+  discord_ready_ten: "{n} Clips kopiert – in Discord mit Strg+V einfügen. Discord nimmt höchstens 10 Dateien pro Nachricht.",
+  sent_many: "{n} Clips an Discord gesendet", some_failed: "{n} von {all} gingen nicht",
+  share_first_title_many: "{n} Clips öffentlich hochladen?",
+  share_first_body_many: "Die Clips werden zu {host} hochgeladen. Jeder mit einem Link kann den Clip ansehen. Es wird kein Konto gebraucht.",
+  share_many_title: "Links kopiert", share_many_body: "Die {n} Links sind in der Zwischenablage – einfach mit Strg+V einfügen.",
+  share_copied_many: "Links kopiert",
+});
+Object.assign(STR.en, {
+  select_mode: "Select several", select_all: "Select all", select_none: "Select none", sel_send: "Send",
+  copied_many: "{n} files copied – paste into Discord or Explorer with Ctrl+V", copy_failed: "Could not copy: {e}",
+  discord_ready_many: "{n} clips copied – paste into Discord with Ctrl+V",
+  discord_ready_ten: "{n} clips copied – paste into Discord with Ctrl+V. Discord takes at most 10 files per message.",
+  sent_many: "{n} clips sent to Discord", some_failed: "{n} of {all} did not work",
+  share_first_title_many: "Upload {n} clips publicly?",
+  share_first_body_many: "The clips are uploaded to {host}. Anyone with a link can watch that clip. No account is needed.",
+  share_many_title: "Links copied", share_many_body: "The {n} links are on the clipboard – just paste them with Ctrl+V.",
+  share_copied_many: "Links copied",
+});
 
 // ------------------------------------------------------------------- init
 try {
