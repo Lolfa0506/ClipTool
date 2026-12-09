@@ -22,7 +22,7 @@ use crate::display;
 use crate::games;
 use crate::i18n::{t, tf};
 use crate::perf::{FrameFeed, PerfSampler};
-use crate::util::{background_command, find_ffmpeg, foreground_app_name, hidden_command, kill_with_app};
+use crate::util::{background_command, find_ffmpeg, foreground_app_name, hidden_command, kill_with_app, recording_command};
 
 pub const SEGMENT_S: u32 = 2; // keyframe interval = segment length
 
@@ -1663,7 +1663,7 @@ impl Recorder {
         }).collect();
         let _ = writeln!(logf, "{} {}\n", ffmpeg.display(), shown.join(" "));
         log::info!("starting ffmpeg: {} {}", ffmpeg.display(), shown.join(" "));
-        let mut cmd = hidden_command(&ffmpeg);
+        let mut cmd = recording_command(&ffmpeg, fam != "cpu");
         if let Some(d) = &overlay_dir {
             cmd.current_dir(d);
         }
@@ -1679,7 +1679,10 @@ impl Recorder {
         if let Some(err) = child.stderr.take() {
             let (url, frames) = (stream.as_ref().map(|st| st.url.clone()), self.frames.clone());
             inner.messages = std::thread::Builder::new().name("ffmpeg-log".into())
-                .spawn(move || read_messages(err, logf, url.as_deref(), &frames)).ok();
+                .spawn(move || {
+                    crate::util::raise_reader_thread();
+                    read_messages(err, logf, url.as_deref(), &frames)
+                }).ok();
             if inner.messages.is_none() {
                 let _ = child.kill(); // nobody would read them, and ffmpeg would wait for that
             }
@@ -1692,7 +1695,10 @@ impl Recorder {
                 let mem = self.mem.clone();
                 let me = self.clone();
                 inner.reader = Some(std::thread::Builder::new().name("buffer-read".into())
-                    .spawn(move || Self::read_stream(&me, out, mem))
+                    .spawn(move || {
+                        crate::util::raise_reader_thread();
+                        Self::read_stream(&me, out, mem)
+                    })
                     .map_err(|e| e.to_string())?);
             }
         } else {

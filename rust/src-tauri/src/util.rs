@@ -46,6 +46,28 @@ pub fn hidden_command(program: impl AsRef<OsStr>) -> Command {
     c
 }
 
+const ABOVE_NORMAL_PRIORITY: u32 = 0x0000_8000;
+
+/// `hidden_command` for the ffmpeg that records. `raised` (the graphics card encodes): it runs ahead of normal
+/// programs. A game that keeps every processor busy runs threads above normal; a recording of normal priority then
+/// got no time for seconds, and those seconds were missing from the clip (the picture stood still, the sound went
+/// on). Without the encoding it needs little of the processor (about 13 % of one core at 240 FPS), so the game
+/// hardly notices. An encoder of the processor stays normal: it would take the game's time.
+pub fn recording_command(program: impl AsRef<OsStr>, raised: bool) -> Command {
+    let mut c = Command::new(program);
+    c.creation_flags(DETACHED_PROCESS | if raised { ABOVE_NORMAL_PRIORITY } else { 0 });
+    c
+}
+
+/// For a thread that reads what the recording ffmpeg writes: ffmpeg waits while its pipe is full, and its capture
+/// loses pictures meanwhile. Such a thread only reads and passes on.
+pub fn raise_reader_thread() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
 /// A game is in front or running (game detection): work in the background keeps out of its way.
 pub static GAME_RUNS: AtomicBool = AtomicBool::new(false);
 
@@ -918,6 +940,35 @@ mod security_tests {
         assert!(calm_on_game(&hidden_command("cmd"), &child).0.is_none(), "not one of background_command");
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    /// The recording runs ahead of normal programs when the graphics card encodes, else at normal priority; a
+    /// thread that reads it is raised.
+    #[test]
+    fn recording_runs_ahead_of_normal_programs() {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetPriorityClass, GetThreadPriority, SetThreadPriority, ABOVE_NORMAL_PRIORITY_CLASS,
+            NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+        };
+        for (raised, class) in [(true, ABOVE_NORMAL_PRIORITY_CLASS.0), (false, NORMAL_PRIORITY_CLASS.0)] {
+            let mut cmd = recording_command("cmd", raised);
+            cmd.args(["/c", "ping", "-n", "4", "127.0.0.1"]).stdout(Stdio::null()).stderr(Stdio::null());
+            let mut child = cmd.spawn().unwrap();
+            let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, child.id()) }.unwrap();
+            assert_eq!(unsafe { GetPriorityClass(h) }, class, "raised {raised}");
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        std::thread::spawn(|| {
+            raise_reader_thread();
+            assert_eq!(unsafe { GetThreadPriority(GetCurrentThread()) }, THREAD_PRIORITY_HIGHEST.0);
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+            }
+        }).join().unwrap();
     }
 
     #[test]
