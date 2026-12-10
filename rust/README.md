@@ -9,6 +9,10 @@ Die Rust-Version von ClipTool. Funktion und Aussehen wie Version 1 (Python), abe
 
 Einstellungen (`%APPDATA%\ClipTool\config.json`) und der Clip-Ordner bleiben gleich. Der Installer hat dieselbe App-ID und ersetzt eine installierte 1.x-Version direkt.
 
+## Neu in 2.19.6
+
+- **Keine Standbilder mehr, wenn das Spiel den Prozessor voll auslastet** (`recording_command`, `raise_reader_thread`): Im VALORANT-Clip eines Nutzers stand das Bild immer wieder bis zu 5 Sekunden still, der Ton lief weiter, und im Log stand alle paar Minuten „nothing to record for a while“. Laut den Leistungsdaten des Clips lief der Prozessor bei 100 %, die Grafikkarte nur bei 10–50 %. Die Threads des Spiels laufen mit erhöhter Priorität; das Aufnahme-FFmpeg lief mit normaler und bekam dann sekundenlang keine Zeit. Jetzt läuft es mit „Höher als normal“, wenn die Grafikkarte kodiert (es braucht dabei etwa 13 % eines Kerns bei 240 FPS). Die Threads in ClipTool, die seine Meldungen und den RAM-Puffer lesen, laufen ebenfalls höher: Eine volle Leitung hält FFmpeg sonst genauso an. Kodiert der Prozessor, bleibt FFmpeg bei normaler Priorität, damit es dem Spiel keine Zeit nimmt. Im Test (240 FPS, NVENC, 56 ausgelastete Threads höherer Priorität für 12 s) standen in einem 16-s-Clip vorher 4 bis 11 Sekunden still, jetzt höchstens 0,15 s.
+
 ## Neu in 2.19.5
 
 - **Mehrere Clips auf einmal** (`toggleCheck`, `sendChosen`): Der neue Knopf „Mehrere auswählen“ oben in der Clip-Liste, ein Klick auf den Kreis oben rechts in einer Kachel oder Strg/Umschalt + Klick startet die Auswahl. Umschalt + Klick wählt alle Kacheln dazwischen, Strg+A alle, die die Suche und die Filter gerade zeigen; Esc beendet die Auswahl. Die Leiste unten hat „Senden“ mit Kopieren (alle Dateien auf einmal in die Zwischenablage, `copy_clips`), Für Discord (jeder Clip unter 10 MB, dann alle kopiert), An Discord senden (mit Webhook), Link zum Teilen (ein Link pro Clip, alle zusammen kopiert) und Aufs Handy; dazu Montage und Löschen. Was bei einem Clip nicht klappt, steht am Ende in einem Dialog; die anderen laufen weiter.
