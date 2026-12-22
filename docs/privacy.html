@@ -23,7 +23,7 @@
     <a class="back" href="./">← ClipTool</a>
     <section lang="de">
       <h1>Datenschutz</h1>
-      <p>Stand: November 2026</p>
+      <p>Stand: Dezember 2026</p>
       <p>ClipTool sammelt keine persönlichen Daten und schickt von sich aus nichts an den Entwickler. Es gibt kein Konto, keine Werbung und keine Nutzungsstatistik.</p>
       <h2>Was auf deinem PC bleibt</h2>
       <p>Aufnahmen, Clips, Screenshots, Einstellungen und die Statistik werden nur auf deinem PC gespeichert. Die Statistik-Seite rechnet aus deinen Clip-Dateien, nichts davon verlässt den PC.</p>
@@ -31,7 +31,8 @@
       <ul>
         <li><b>Updates</b> (nur die Version von der Webseite): ClipTool fragt bei GitHub nach einer neuen Version. Dabei werden keine persönlichen Daten übertragen. Die Store-Version wird über den Microsoft Store aktualisiert.</li>
         <li><b>Discord-Webhook</b> (nur wenn du einen einträgst): Clips, die du selbst sendest, gehen an deinen Discord-Server.</li>
-        <li><b>YouTube und TikTok</b>: ClipTool öffnet nur die Upload-Seite im Browser. Hochladen machst du selbst.</li>
+        <li><b>YouTube</b>: ClipTool öffnet nur die Upload-Seite im Browser. Hochladen machst du selbst.</li>
+        <li><b>TikTok</b> (nur wenn du auf „TikTok“ klickst): Entweder öffnet ClipTool die Upload-Seite im Browser, oder du verbindest dein TikTok-Konto und ClipTool lädt das Video selbst hoch. Mehr dazu unten.</li>
         <li><b>Automatische Untertitel</b>: Beim ersten Mal wird ein Sprachmodell von Hugging Face geladen. Die Spracherkennung läuft danach auf deinem PC. Ton und Text werden nicht verschickt.</li>
         <li><b>Aufs Handy</b>: Das läuft nur im eigenen Heimnetz, solange der Dialog offen ist.</li>
         <li><b>Handy-App</b> (nur wenn du sie einschaltest): Im WLAN spricht dein Handy direkt mit deinem PC. Mit <b>„Unterwegs“</b> (ein eigener Schalter) laufen Anfragen und Clips über den ClipTool-Server. Er speichert davon nichts; sein Betreiber und dessen Hoster könnten sie beim Durchleiten aber technisch sehen, ebenso die Internet-Adressen von PC und Handy. Du kannst stattdessen einen eigenen Server eintragen.</li>
@@ -40,12 +41,21 @@
         <li><b>Teilen-Link</b> (nur wenn du auf „Link“ klickst): Der Clip wird zu Litterbox (nach 72 Stunden gelöscht) oder Catbox hochgeladen. Jeder mit dem Link kann ihn ansehen.</li>
         <li><b>Live-Stream</b> (nur wenn du live gehst): Das Bild geht an den Dienst, den du einstellst (Twitch, YouTube oder dein Server). Der Stream-Schlüssel bleibt auf deinem PC.</li>
       </ul>
+      <h2>Dein TikTok-Konto (nur wenn du es verbindest)</h2>
+      <ul>
+        <li>Du meldest dich auf der Seite von TikTok an und erlaubst ClipTool dort das Hochladen. Dein Passwort sieht ClipTool nicht.</li>
+        <li>ClipTool bekommt von TikTok deinen Anzeigenamen, deine Einstellungen fürs Posten (wer deine Videos sehen darf, ob Kommentare, Duet und Stitch erlaubt sind, wie lang ein Video sein darf) und Zugangsschlüssel zum Hochladen. Mehr fragt ClipTool nicht ab.</li>
+        <li>Name und Zugangsschlüssel liegen verschlüsselt nur auf deinem PC.</li>
+        <li>Beim Anmelden, beim Erneuern und beim Trennen gehen die Zugangsschlüssel kurz über den ClipTool-Server, weil TikTok es so verlangt. Er speichert und protokolliert sie nicht.</li>
+        <li>Videos und Texte gehen direkt von deinem PC zu TikTok, und nur, wenn du auf „Posten“ oder „Schicken“ klickst. Ab dann gilt die <a href="https://www.tiktok.com/legal/page/eea/privacy-policy/de">Datenschutzerklärung von TikTok</a>.</li>
+        <li>Trennen kannst du das Konto jederzeit unter Einstellungen → Teilen → TikTok. ClipTool löscht dann Name und Zugangsschlüssel. Auch in TikTok selbst kannst du ClipTool den Zugriff wieder nehmen.</li>
+      </ul>
       <h2>Kontakt</h2>
       <p>Fragen über <a href="https://github.com/Lolfa0506/ClipTool/issues">GitHub Issues</a>.</p>
     </section>
     <section lang="en">
       <h1>Privacy</h1>
-      <p>As of November 2026</p>
+      <p>As of December 2026</p>
       <p>ClipTool collects no personal data and sends nothing to its developer on its own. There is no account, no advertising and no usage tracking.</p>
       <h2>What stays on your PC</h2>
       <p>Recordings, clips, screenshots, settings and statistics are stored on your PC only. The statistics page is calculated from your clip files; none of it leaves the PC.</p>
@@ -53,7 +63,8 @@
       <ul>
         <li><b>Updates</b> (website version only): ClipTool asks GitHub for a new version. No personal data is sent. The Store version is updated by the Microsoft Store.</li>
         <li><b>Discord webhook</b> (only if you enter one): clips you send yourself go to your Discord server.</li>
-        <li><b>YouTube and TikTok</b>: ClipTool only opens the upload page in your browser; you upload yourself.</li>
+        <li><b>YouTube</b>: ClipTool only opens the upload page in your browser; you upload yourself.</li>
+        <li><b>TikTok</b> (only when you click “TikTok”): either ClipTool opens the upload page in your browser, or you connect your TikTok account and ClipTool uploads the video itself. More on that below.</li>
         <li><b>Automatic subtitles</b>: the first time, a speech model is downloaded from Hugging Face. Recognition then runs on your PC; sound and text are not sent anywhere.</li>
         <li><b>Send to phone</b>: works only within your home network while the dialog is open.</li>
         <li><b>Phone app</b> (only if you turn it on): on Wi-Fi your phone talks to your PC directly. With <b>“On the go”</b> (a switch of its own) requests and clips go through ClipTool's server. It stores none of it; its operator and their hosting provider could technically see it as it passes through, as well as the internet addresses of PC and phone. You can enter a server of your own instead.</li>
@@ -61,6 +72,15 @@
         <li><b>Twitch chat in the stream</b> (only if you turn it on): ClipTool reads your channel's public chat without logging in.</li>
         <li><b>Share link</b> (only when you click “Link”): the clip is uploaded to Litterbox (deleted after 72 hours) or Catbox. Anyone with the link can watch it.</li>
         <li><b>Live stream</b> (only when you go live): the picture goes to the service you set (Twitch, YouTube or your server). The stream key stays on your PC.</li>
+      </ul>
+      <h2>Your TikTok account (only if you connect it)</h2>
+      <ul>
+        <li>You sign in on TikTok's own page and allow ClipTool to upload there. ClipTool never sees your password.</li>
+        <li>From TikTok, ClipTool gets your display name, your posting settings (who can see your videos, whether comments, Duet and Stitch are allowed, how long a video may be) and access tokens for uploading. It asks for nothing else.</li>
+        <li>Your name and the access tokens are stored encrypted, on your PC only.</li>
+        <li>When you sign in, when access is renewed and when you disconnect, the access tokens pass through ClipTool's server for a moment, because TikTok requires it. It neither stores nor logs them.</li>
+        <li>Videos and texts go straight from your PC to TikTok, and only when you click “Post” or “Send”. From then on, <a href="https://www.tiktok.com/legal/page/eea/privacy-policy/en">TikTok's privacy policy</a> applies.</li>
+        <li>You can disconnect the account at any time under Settings → Share → TikTok. ClipTool then deletes your name and the access tokens. You can also withdraw ClipTool's access in TikTok itself.</li>
       </ul>
       <h2>Contact</h2>
       <p>Questions via <a href="https://github.com/Lolfa0506/ClipTool/issues">GitHub Issues</a>.</p>
